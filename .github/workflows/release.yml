@@ -1,0 +1,131 @@
+name: release
+
+# 推 tag（v0.1.0 / v1.2.3）就自动打包 mac / windows / linux 的二进制并发 Release
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            name: linux-x86_64
+            ext: ""
+            fmt: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            name: macos-arm64
+            ext: ""
+            fmt: tar.gz
+          - os: macos-14
+            target: x86_64-apple-darwin
+            name: macos-x86_64
+            ext: ""
+            fmt: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: windows-x86_64
+            ext: ".exe"
+            fmt: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: 编译（${{ matrix.target }}）
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: 打包
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME}"
+          STAGE="pii-graph-${VER}-${{ matrix.name }}"
+          mkdir -p "$STAGE/web"
+          cp "target/${{ matrix.target }}/release/pii-graph${{ matrix.ext }}" "$STAGE/"
+          cp README.md README.zh-CN.md "$STAGE/"
+          cp -r web/. "$STAGE/web/"
+          cat > "$STAGE/QUICKSTART.txt" <<'EOF'
+          解压后：
+            macOS / Linux:
+              chmod +x pii-graph
+              ./pii-graph gen-demo --out ./sample
+              ./pii-graph ingest --db ./db --reset --input ./sample --format auto
+              ./pii-graph serve  --db ./db --web ./web --port 8811
+              浏览器打开 http://127.0.0.1:8811/?q=赵六
+
+            Windows (PowerShell):
+              .\pii-graph.exe gen-demo --out .\sample
+              .\pii-graph.exe ingest --db .\db --reset --input .\sample --format auto
+              .\pii-graph.exe serve  --db .\db --web .\web --port 8811
+
+          完整用法见 README.md / README.zh-CN.md
+          EOF
+          if [ "${{ matrix.fmt }}" = "zip" ]; then
+            tar -a -c -f "${STAGE}.zip" "$STAGE"
+            echo "ASSET=${STAGE}.zip" >> "$GITHUB_ENV"
+          else
+            tar czf "${STAGE}.tar.gz" "$STAGE"
+            echo "ASSET=${STAGE}.tar.gz" >> "$GITHUB_ENV"
+          fi
+          ls -lh "${ASSET}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 列出产物
+        run: ls -lh dist
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ## 下载
+
+            | 平台 | 架构 | 文件 |
+            |---|---|---|
+            | Linux | x86_64 | `pii-graph-${{ github.ref_name }}-linux-x86_64.tar.gz` |
+            | macOS | Apple Silicon (arm64) | `pii-graph-${{ github.ref_name }}-macos-arm64.tar.gz` |
+            | macOS | Intel (x86_64) | `pii-graph-${{ github.ref_name }}-macos-x86_64.tar.gz` |
+            | Windows | x86_64 | `pii-graph-${{ github.ref_name }}-windows-x86_64.zip` |
+
+            解压后按包内 `QUICKSTART.txt` 三条命令即可跑起来；`serve` 需要同目录下的 `web/`。

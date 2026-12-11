@@ -146,6 +146,12 @@ enum Cmd {
         input: PathBuf,
         #[arg(long, default_value_t = 1)]
         threads: usize,
+        /// 读缓冲大小（MB）
+        #[arg(long, default_value_t = 4)]
+        buf_mb: usize,
+        /// 用固定大小分块读自己切行（不分块时走 BufRead::split，每行一次分配）
+        #[arg(long)]
+        chunked: bool,
     },
     /// 隐藏：裸 redb 写入基准
     #[command(hide = true)]
@@ -404,8 +410,8 @@ fn main() -> Result<()> {
         Cmd::SizeScan { db } => {
             size_scan(&db)?;
         }
-        Cmd::ParseRate { input, threads } => {
-            parse_rate(&input, threads)?;
+        Cmd::ParseRate { input, threads, buf_mb, chunked } => {
+            parse_rate(&input, threads, buf_mb, chunked)?;
         }
         Cmd::BenchKv { keys, vlen } => {
             bench_kv(keys, vlen)?;
@@ -424,9 +430,13 @@ fn main() -> Result<()> {
 
 const BKV: redb::TableDefinition<[u8; 8], &[u8]> = redb::TableDefinition::new("kv");
 
+fn memchr_nl(b: &[u8]) -> Option<usize> {
+    b.iter().position(|&c| c == b'\n')
+}
+
 /// 每个线程把文件完整跑一遍：只做读、切分、归一化、生成 RawRow，不碰数据库。
 /// 换存储引擎前先用它量清楚「解析」这一段的天花板。
-fn parse_rate(path: &std::path::Path, threads: usize) -> anyhow::Result<()> {
+fn parse_rate(path: &std::path::Path, threads: usize, buf_mb: usize, chunked: bool) -> anyhow::Result<()> {
     use std::io::BufRead;
     let bytes = std::fs::metadata(path)?.len();
     let rows = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -439,24 +449,63 @@ fn parse_rate(path: &std::path::Path, threads: usize) -> anyhow::Result<()> {
         let ents = ents.clone();
         hs.push(std::thread::spawn(move || -> anyhow::Result<()> {
             let f = std::fs::File::open(&path)?;
-            let rd = std::io::BufReader::with_capacity(4 << 20, f);
             let mut p = crate::parse::delimited::DelimParser::new(None);
             let mut r = 0u64;
             let mut e = 0u64;
-            for line in rd.split(b'\n') {
-                let line = line?;
+            let mut one = |p: &mut crate::parse::delimited::DelimParser,
+                           line: &[u8],
+                           r: &mut u64,
+                           e: &mut u64| {
                 if line.is_empty() {
-                    continue;
+                    return;
                 }
-                let s = crate::parse::decode_bytes(&line);
+                let s = crate::parse::decode_bytes(line);
                 let mut rows_v: Vec<crate::model::RawRow> = Vec::new();
                 if let Some(row) = p.feed(s.trim_end_matches('\r')) {
                     rows_v.push(row);
                 }
                 rows_v.extend(p.drain());
                 for row in rows_v {
-                    r += 1;
-                    e += row.ents.len() as u64;
+                    *r += 1;
+                    *e += row.ents.len() as u64;
+                }
+            };
+            if chunked {
+                // 固定大小分块读，块内自己按 \n 切：块尾残留搬到下一块开头。
+                let mut f = f;
+                let cap = buf_mb.max(1) << 20;
+                let mut buf = vec![0u8; cap];
+                let mut carry = 0usize;
+                loop {
+                    use std::io::Read;
+                    let n = f.read(&mut buf[carry..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    let end = carry + n;
+                    let mut start = 0usize;
+                    while let Some(pos) = memchr_nl(&buf[start..end]) {
+                        one(&mut p, &buf[start..start + pos], &mut r, &mut e);
+                        start += pos + 1;
+                    }
+                    if start > 0 {
+                        buf.copy_within(start..end, 0);
+                    }
+                    carry = end - start;
+                    if carry == cap {
+                        one(&mut p, &buf[..carry], &mut r, &mut e);
+                        carry = 0;
+                    }
+                }
+                if carry > 0 {
+                    let tail: Vec<u8> = buf[..carry].to_vec();
+                    one(&mut p, &tail, &mut r, &mut e);
+                }
+            } else {
+                let rd = std::io::BufReader::with_capacity(buf_mb.max(1) << 20, f);
+                for line in rd.split(b'\n') {
+                    let line = line?;
+                    one(&mut p, &line, &mut r, &mut e);
                 }
             }
             for row in p.finish() {
