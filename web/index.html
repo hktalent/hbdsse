@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PII Graph · 人员关系图谱</title>
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#111722cc; --line:#1f2937; --fg:#e5edf5; --dim:#8b9bb0;
+    --name:#4f9dff; --phone:#33c48d; --idcard:#f0a23b; --addr:#b07cff; --postal:#8892a6; --agent:#ff6b8b;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);
+    font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;overflow:hidden}
+  #app{display:grid;grid-template-columns:240px minmax(0,1fr) 300px;grid-template-rows:52px minmax(0,1fr);height:100%}
+  @media (max-width:1100px){#app{grid-template-columns:0 minmax(0,1fr) 280px}#left{display:none}}
+  @media (max-width:820px){#app{grid-template-columns:0 minmax(0,1fr) 0}#right{display:none}.stats{display:none}}
+  header{grid-column:1/4;grid-row:1;display:flex;align-items:center;gap:14px;padding:0 16px;
+    border-bottom:1px solid var(--line);background:#0e1420}
+  .brand{font-weight:700;letter-spacing:.5px;color:#cfe3ff}
+  .brand span{color:var(--name)}
+  #q{flex:1;max-width:460px;height:32px;border-radius:8px;border:1px solid var(--line);
+    background:#0a1018;color:var(--fg);padding:0 12px;outline:none}
+  #q:focus{border-color:#2f6fbf;box-shadow:0 0 0 3px #2f6fbf22}
+  button{background:#182234;color:var(--fg);border:1px solid var(--line);border-radius:8px;
+    padding:6px 12px;cursor:pointer}
+  button:hover{background:#1f2c42}
+  .stats{margin-left:auto;color:var(--dim);font-variant-numeric:tabular-nums}
+  #left{grid-column:1;grid-row:2}
+  #stage{grid-column:2;grid-row:2}
+  #right{grid-column:3;grid-row:2}
+  aside{overflow:auto;padding:12px;background:#0d131c;border-right:1px solid var(--line);min-width:0}
+  #right{border-right:none;border-left:1px solid var(--line)}
+  .sec{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:1px;margin:14px 0 8px}
+  .hit{padding:8px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+  .hit:hover{background:#141d2a;border-color:var(--line)}
+  .hit .t{font-weight:600}
+  .hit .m{color:var(--dim);font-size:12px}
+  .legend{display:flex;flex-direction:column;gap:6px}
+  .li{display:flex;align-items:center;gap:8px;cursor:pointer;padding:4px 6px;border-radius:6px}
+  .li:hover{background:#141d2a}
+  .dot{width:10px;height:10px;border-radius:50%}
+  .li.off{opacity:.35}
+  #stage{position:relative;overflow:hidden;min-width:0}
+  canvas{display:block;width:100%;height:100%;cursor:grab}
+  #hint{position:absolute;left:50%;top:46%;transform:translate(-50%,-50%);text-align:center;color:var(--dim)}
+  #hint b{color:#cfe3ff;font-size:16px;display:block;margin-bottom:6px}
+  #tip{position:absolute;pointer-events:none;background:#0a1018ee;border:1px solid var(--line);
+    border-radius:8px;padding:8px 10px;font-size:12px;max-width:280px;display:none;z-index:5}
+  #zoomhud{position:absolute;right:12px;bottom:12px;color:var(--dim);font-size:12px}
+  .kv{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px dashed #1a2331}
+  .kv b{font-weight:600}
+  .chip{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;margin-bottom:6px}
+  .nbr{display:flex;justify-content:space-between;gap:8px;padding:6px;border-radius:6px;cursor:pointer}
+  .nbr:hover{background:#141d2a}
+  .nbr .l{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .nbr .c{color:var(--dim);flex:none;font-variant-numeric:tabular-nums}
+  .grp{color:var(--dim);font-size:11px;margin:10px 0 4px}
+  .bar{height:4px;background:#182234;border-radius:2px;overflow:hidden;margin-top:6px}
+  .bar i{display:block;height:100%;background:linear-gradient(90deg,#2f6fbf,#4f9dff)}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand">PII <span>Graph</span></div>
+    <input id="q" autocomplete="yes" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
+    <button id="go">查询</button>
+    <button id="fit">适配</button>
+    <div class="stats" id="stats">加载中…</div>
+  </header>
+
+  <aside id="left">
+    <div class="sec">命中实体</div>
+    <div id="hits"><div style="color:var(--dim)">输入关键词开始</div></div>
+    <div class="sec">图例（点击可隐藏）</div>
+    <div class="legend" id="legend"></div>
+    <div class="sec">读图方式</div>
+    <div style="color:var(--dim);line-height:1.7">
+      节点标签后是<b>统计数</b>（人数 / 关联数）<br>
+      带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点<br>
+      单击节点展开下一层，最多 3 层<br>
+      拖拽移动，滚轮缩放，双击聚焦
+    </div>
+  </aside>
+
+  <div id="stage">
+    <canvas id="cv"></canvas>
+    <div id="hint"><b>输入「赵六」试试</b>同名多少人、关联哪些电话/地址/身份证，再逐层点开</div>
+    <div id="tip"></div>
+    <div id="zoomhud"></div>
+  </div>
+
+  <aside id="right">
+    <div class="sec">节点详情</div>
+    <div id="detail"><div style="color:var(--dim)">点一个节点看它的统计与邻居</div></div>
+  </aside>
+</div>
+
+<script>
+const KIND = {
+  name:    {color:'#4f9dff', label:'姓名'},
+  phone:   {color:'#33c48d', label:'电话'},
+  idcard:  {color:'#f0a23b', label:'身份证'},
+  address: {color:'#b07cff', label:'地址'},
+  postal:  {color:'#8892a6', label:'邮编'},
+  agent:   {color:'#ff6b8b', label:'经办人'},
+};
+const MAX_LEVEL = 3;
+
+const state = {
+  nodes: new Map(),      // id -> node
+  edges: [],             // {source,target,weight,family}
+  edgeSet: new Set(),
+  hiddenKinds: new Set(),
+  selected: null,
+  view: {x:0, y:0, k:1},
+  drag: null,
+  panning: null,
+  hover: null,
+};
+
+/* ---------- 画布 ---------- */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W=0, H=0, DPR=Math.min(devicePixelRatio||1, 2);
+
+function resize(){
+  const r = cv.parentElement.getBoundingClientRect();
+  W = r.width; H = r.height;
+  cv.width = W*DPR; cv.height = H*DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  draw();
+}
+addEventListener('resize', resize);
+
+/* ---------- 力导向 ---------- */
+function tick(n){
+  const nodes = [...state.nodes.values()];
+  const cx = W/2, cy = H/2;
+  // 斥力
+  for (let i=0;i<nodes.length;i++){
+    const a = nodes[i];
+    for (let j=i+1;j<nodes.length;j++){
+      const b = nodes[j];
+      let dx = b.x-a.x, dy = b.y-a.y;
+      let d2 = dx*dx+dy*dy || 0.01;
+      if (d2 > 250000) continue;
+      const d = Math.sqrt(d2);
+      const f = 1400 / d2;
+      const fx = dx/d*f, fy = dy/d*f;
+      a.vx -= fx; a.vy -= fy;
+      b.vx += fx; b.vy += fy;
+    }
+  }
+  // 弹簧
+  for (const e of state.edges){
+    const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
+    if (!a || !b) continue;
+    let dx = b.x-a.x, dy = b.y-a.y;
+    const d = Math.sqrt(dx*dx+dy*dy) || 0.01;
+    const target = 110 + 40*Math.min(3, Math.log2(1+(e.weight||1)));
+    const f = (d - target) * 0.012;
+    const fx = dx/d*f, fy = dy/d*f;
+    a.vx += fx; a.vy += fy;
+    b.vx -= fx; b.vy -= fy;
+  }
+  // 向心 + 阻尼
+  for (const p of nodes){
+    p.vx += (cx - p.x) * 0.0016;
+    p.vy += (cy - p.y) * 0.0016;
+    p.vx *= 0.86; p.vy *= 0.86;
+    const sp = Math.hypot(p.vx, p.vy);
+    const cap = 24;
+    if (sp > cap){ p.vx = p.vx/sp*cap; p.vy = p.vy/sp*cap; }
+    p.x += p.vx; p.y += p.vy;
+    if (n > 250) break;
+  }
+}
+
+let simLeft = 0;
+let autoFit = false;
+function runSim(ticks){ simLeft = Math.max(simLeft, ticks); if (!animating) loop(); }
+
+let animating = false;
+function loop(){
+  if (animating) return;
+  animating = true;
+  const step = () => {
+    if (simLeft > 0){ tick(6); simLeft -= 1; }
+    draw();
+    if (simLeft > 0 || state.drag || state.panning){ requestAnimationFrame(step); }
+    else {
+      if (autoFit){ autoFit = false; fitView(); }
+      animating = false;
+    }
+  };
+  requestAnimationFrame(step);
+}
+
+/* ---------- 绘制 ---------- */
+function radius(n){
+  return 7 + Math.min(16, Math.log2(1 + (n.hits||1)) * 2.2);
+}
+
+function visible(n){
+  return !state.hiddenKinds.has(n.kind);
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  ctx.save();
+  ctx.translate(state.view.x, state.view.y);
+  ctx.scale(state.view.k, state.view.k);
+
+  // 边
+  for (const e of state.edges){
+    const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
+    if (!a || !b || !visible(a) || !visible(b)) continue;
+    const w = Math.min(3, 0.6 + Math.log2(1+(e.weight||1))*0.45);
+    ctx.strokeStyle = e.family ? 'rgba(255,209,102,.42)' : 'rgba(120,150,190,.22)';
+    ctx.lineWidth = w;
+    ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
+  }
+
+  // 节点（先画大的，标签按面积占位做防重叠剔除）
+  const ordered = [...state.nodes.values()].filter(visible).sort((a,b)=>radius(b)-radius(a));
+  const boxes = [];
+  for (const n of ordered){
+    const r = radius(n);
+    const c = (KIND[n.kind]||{}).color || '#888';
+    const sel = state.selected === n.id;
+
+    if (sel){
+      ctx.beginPath(); ctx.arc(n.x, n.y, r+7, 0, 7);
+      ctx.fillStyle = 'rgba(79,157,255,.14)'; ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, 7);
+    ctx.fillStyle = c; ctx.globalAlpha = 0.92; ctx.fill(); ctx.globalAlpha = 1;
+    ctx.lineWidth = sel ? 3 : 1.4;
+    ctx.strokeStyle = sel ? '#ffffff' : 'rgba(8,12,18,.75)';
+    ctx.stroke();
+
+    // 标签（与已画标签碰撞则跳过，避免糊成一团）
+    const text = shortLabel(n);
+    ctx.font = (sel ? '600 ' : '') + '11px -apple-system,PingFang SC,sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    const tw = ctx.measureText(text).width;
+    const ty = n.y + r + 4;
+    const box = [n.x - tw/2 - 3, ty - 1, tw + 6, 14];
+    let clash = sel || state.hover === n.id ? false : boxes.some(b =>
+      !(box[0] > b[0]+b[2] || box[0]+box[2] < b[0] || box[1] > b[1]+b[3] || box[1]+box[3] < b[1]));
+    if (!clash || sel || state.hover === n.id){
+      boxes.push(box);
+      ctx.fillStyle = 'rgba(8,12,18,.7)';
+      ctx.fillRect(box[0], box[1], box[2], box[3]);
+      ctx.fillStyle = sel ? '#ffffff' : '#dbe7f3';
+      ctx.fillText(text, n.x, ty);
+    }
+
+    // 可展开提示：显示还能展开多少个子节点
+    const hidden = Math.max(0, (n.deg||0) - (n.childrenShown||0));
+    if (n.hasMore && (n.level||0) < MAX_LEVEL && hidden >= 2){
+      const bx = n.x + r*0.8, by = n.y - r*0.8;
+      ctx.beginPath(); ctx.arc(bx, by, 8, 0, 7);
+      ctx.fillStyle = 'rgba(255,209,102,.92)'; ctx.fill();
+      ctx.fillStyle = '#20160a'; ctx.font = '600 9px sans-serif';
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillText(hidden > 999 ? '999+' : String(hidden), bx, by+0.5);
+    }
+  }
+  ctx.restore();
+
+  document.getElementById('zoomhud').textContent =
+    `节点 ${state.nodes.size} · 边 ${state.edges.length} · ${Math.round(state.view.k*100)}%`;
+}
+
+function shortLabel(n){
+  const t = n.label || '';
+  const lim = n.kind === 'address' ? 9 : 12;
+  const shown = t.length > lim ? t.slice(0,lim)+'…' : t;
+  return `${shown}·${fmt(n.hits)}`;
+}
+function fmt(n){
+  n = n||0;
+  if (n >= 1e8) return (n/1e8).toFixed(1)+'亿';
+  if (n >= 1e4) return (n/1e4).toFixed(1)+'万';
+  return String(n);
+}
+
+/* ---------- 数据合并 ---------- */
+function mergeGraph(g){
+  const parentOf = new Map();
+  for (const e of g.edges){
+    if (state.nodes.has(e.source) && !state.nodes.has(e.target)) parentOf.set(e.target, e.source);
+    else if (state.nodes.has(e.target) && !state.nodes.has(e.source)) parentOf.set(e.source, e.target);
+  }
+  for (const n of g.nodes){
+    const old = state.nodes.get(n.id);
+    if (old){
+      old.hits = n.hits; old.deg = n.deg; old.degByKind = n.deg_by_kind;
+      old.childrenShown = Math.max(old.childrenShown||0, n.children_shown||0);
+      old.hasMore = n.has_more;
+      old.level = Math.min(old.level ?? 99, n.level);
+      old.expanded = old.expanded || !!n.children_shown;
+    } else {
+      const ang = Math.random()*Math.PI*2, rad = 90 + Math.random()*70;
+      const p = parentOf.get(n.id) ? state.nodes.get(parentOf.get(n.id)) : null;
+      const bx = p ? p.x : W/2, by = p ? p.y : H/2;
+      state.nodes.set(n.id, {
+        id:n.id, kind:n.kind, label:n.label, hits:n.hits, deg:n.deg,
+        degByKind:n.deg_by_kind, level:n.level, childrenShown:n.children_shown||0,
+        hasMore:n.has_more, expanded:false,
+        x: bx + Math.cos(ang)*rad, y: by + Math.sin(ang)*rad, vx:0, vy:0
+      });
+    }
+  }
+  for (const e of g.edges){
+    const key = e.source < e.target ? e.source+'|'+e.target : e.target+'|'+e.source;
+    if (state.edgeSet.has(key)) {
+      const ex = state.edges.find(x => (x.source<x.target?x.source+'|'+x.target:x.target+'|'+x.source) === key);
+      if (ex) ex.weight = Math.max(ex.weight, e.weight);
+      continue;
+    }
+    state.edgeSet.add(key);
+    state.edges.push({source:e.source, target:e.target, weight:e.weight, family:e.family});
+  }
+  document.getElementById('hint').style.display = state.nodes.size ? 'none' : 'block';
+}
+
+/* ---------- API ---------- */
+async function api(path){
+  const r = await fetch(path);
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+async function doSearch(kw){
+  if (!kw.trim()) return;
+  state.nodes.clear(); state.edges = []; state.edgeSet.clear(); state.selected = null;
+  const g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40`);
+  if (!g.nodes.length){ toastEmpty(kw); return; }
+  mergeGraph(g);
+  const seed = g.nodes.find(n => n.level === 0) || g.nodes[0];
+  state.selected = seed.id;
+  renderHits(seed);
+  autoFit = true;
+  runSim(200);
+  loadDetail(seed.id);
+}
+
+function toastEmpty(kw){
+  const h = document.getElementById('hint');
+  h.style.display = 'block';
+  h.innerHTML = `<b>没有命中「${kw}」</b>换个写法试试：姓名用全名，电话用 11 位，身份证 18 位`;
+}
+
+async function expand(id){
+  const n = state.nodes.get(id);
+  if (!n) return;
+  if ((n.level ?? 0) >= MAX_LEVEL) { flash('已到第 3 层，不再展开'); return; }
+  if (n.expanded && !n.hasMore) { flash('该节点已展开完毕'); return; }
+  n.expanded = true;
+  const g = await api(`/api/graph?seed=${id}&depth=1&fanout=40`);
+  mergeGraph(g);
+  const self = state.nodes.get(id);
+  if (self) { self.hasMore = false; }
+  autoFit = true;
+  runSim(160);
+}
+
+function flash(msg){
+  const t = document.getElementById('tip');
+  t.style.display='block'; t.style.left='50%'; t.style.top='16px'; t.style.transform='translateX(-50%)';
+  t.innerHTML = `<b>${msg}</b>`;
+  setTimeout(()=>{ t.style.display='none'; }, 1400);
+}
+
+/* ---------- 右侧详情 ---------- */
+async function loadDetail(id){
+  const d = await api(`/api/node/${id}`);
+  if (d.error) return;
+  const c = (KIND[d.kind]||{}).color || '#888';
+  const order = ['name','phone','idcard','address','postal','agent'];
+  let html = `<div class="chip" style="background:${c}22;color:${c}">${(KIND[d.kind]||{}).label||d.kind}</div>
+    <div style="font-size:16px;font-weight:700;word-break:break-all">${esc(d.label)}</div>
+    <div class="kv"><span>命中记录</span><b>${fmt(d.hits)} 条</b></div>
+    <div class="kv"><span>关联节点</span><b>${fmt(d.deg)} 个</b></div>`;
+
+  for (const k of order){
+    const cnt = d.counts[k] || 0;
+    if (!cnt) continue;
+    const arr = (d.neighbors[k] || []).slice(0, 12);
+    html += `<div class="grp" style="color:${(KIND[k]||{}).color}">${KIND[k].label} · ${cnt}</div>`;
+    for (const it of arr){
+      html += `<div class="nbr" data-id="${it.id}">
+        <span class="l">${esc(it.label)}${it.family?' <span style="color:#ffd166">家庭</span>':''}</span>
+        <span class="c">${fmt(it.hits)}</span></div>`;
+    }
+    if (cnt > arr.length) html += `<div class="grp">… 另有 ${fmt(cnt-arr.length)} 个未显示</div>`;
+  }
+  document.getElementById('detail').innerHTML = html;
+  document.querySelectorAll('.nbr').forEach(el=>{
+    el.onclick = () => { state.selected = el.dataset.id; loadDetail(el.dataset.id); expand(el.dataset.id); draw(); };
+  });
+}
+
+function renderHits(n){
+  const c = (KIND[n.kind]||{}).color || '#888';
+  document.getElementById('hits').innerHTML =
+    `<div class="hit"><div class="t" style="color:${c}">${esc(n.label)}</div>
+      <div class="m">${KIND[n.kind]?.label||n.kind} · 命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}</div></div>`;
+}
+
+function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+/* ---------- 交互 ---------- */
+function toWorld(px, py){
+  return {x:(px - state.view.x)/state.view.k, y:(py - state.view.y)/state.view.k};
+}
+function pick(px, py){
+  const p = toWorld(px, py);
+  let best = null, bd = 1e9;
+  for (const n of state.nodes.values()){
+    if (!visible(n)) continue;
+    const d = Math.hypot(n.x-p.x, n.y-p.y);
+    const tol = radius(n) + 8/Math.max(state.view.k, 0.2);
+    if (d < tol && d < bd){ bd = d; best = n; }
+  }
+  return best;
+}
+
+cv.addEventListener('mousedown', ev=>{
+  const r = cv.getBoundingClientRect();
+  const mx = ev.clientX-r.left, my = ev.clientY-r.top;
+  const n = pick(mx,my);
+  if (n){ state.drag = {id:n.id, dx:n.x-(mx-state.view.x)/state.view.k, dy:n.y-(my-state.view.y)/state.view.k, moved:false}; }
+  else { state.panning = {x:mx, y:my, ox:state.view.x, oy:state.view.y}; }
+});
+
+cv.addEventListener('mousemove', ev=>{
+  const r = cv.getBoundingClientRect();
+  const mx = ev.clientX-r.left, my = ev.clientY-r.top;
+  const tip = document.getElementById('tip');
+  if (state.drag){
+    const n = state.nodes.get(state.drag.id);
+    if (n){
+      n.x = (mx-state.view.x)/state.view.k + state.drag.dx;
+      n.y = (my-state.view.y)/state.view.k + state.drag.dy;
+      n.vx = n.vy = 0;
+      state.drag.moved = true;
+      draw();
+    }
+    return;
+  }
+  if (state.panning){
+    state.view.x = state.panning.ox + (mx-state.panning.x);
+    state.view.y = state.panning.oy + (my-state.panning.y);
+    draw(); return;
+  }
+  const n = pick(mx,my);
+  state.hover = n ? n.id : null;
+  cv.style.cursor = n ? 'pointer' : 'grab';
+  if (n && Date.now() - lastClickAt > 600){
+    tip.style.display='block';
+    tip.style.left = Math.min(mx+14, W-300)+'px';
+    tip.style.top = (my+14)+'px';
+    const dk = Object.entries(KIND).find(([k])=>k===n.kind);
+    tip.innerHTML = `<b style="color:${dk?dk[1].color:'#fff'}">${esc(n.label)}</b><br>
+      命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}${n.hasMore?' · <span style="color:#ffd166">可展开</span>':''}`;
+  } else tip.style.display='none';
+});
+
+addEventListener('mouseup', ev=>{
+  if (state.drag){
+    const moved = state.drag.moved;
+    const id = state.drag.id;
+    state.drag = null;
+    if (!moved){ selectNode(id); }
+  }
+  state.panning = null;
+});
+
+let lastClickAt = 0;
+function selectNode(id){
+  lastClickAt = Date.now();
+  document.getElementById('tip').style.display = 'none';
+  state.selected = id;
+  const n = state.nodes.get(id);
+  if (n){ renderHits(n); loadDetail(id); draw(); expand(id); }
+}
+
+cv.addEventListener('dblclick', ev=>{
+  const r = cv.getBoundingClientRect();
+  const n = pick(ev.clientX-r.left, ev.clientY-r.top);
+  if (n){ fitNode(n); }
+});
+
+cv.addEventListener('wheel', ev=>{
+  ev.preventDefault();
+  const r = cv.getBoundingClientRect();
+  const mx = ev.clientX-r.left, my = ev.clientY-r.top;
+  const before = toWorld(mx,my);
+  const k = Math.min(3, Math.max(0.15, state.view.k * (ev.deltaY < 0 ? 1.1 : 0.9)));
+  state.view.k = k;
+  state.view.x = mx - before.x*k;
+  state.view.y = my - before.y*k;
+  draw();
+}, {passive:false});
+
+function fitView(){
+  const ns = [...state.nodes.values()].filter(visible);
+  if (!ns.length) return;
+  let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
+  for (const n of ns){ minx=Math.min(minx,n.x); miny=Math.min(miny,n.y); maxx=Math.max(maxx,n.x); maxy=Math.max(maxy,n.y); }
+  const pad = 56;
+  const k = Math.min(2, Math.max(0.12, Math.min((W-pad*2)/(maxx-minx+1), (H-pad*2)/(maxy-miny+1))));
+  state.view.k = k;
+  state.view.x = W/2 - (minx+maxx)/2*k;
+  state.view.y = H/2 - (miny+maxy)/2*k;
+  draw();
+}
+
+function fitNode(n){
+  state.view.k = 1.3;
+  state.view.x = W/2 - n.x*1.3;
+  state.view.y = H/2 - n.y*1.3;
+  draw();
+}
+
+/* ---------- 初始化 ---------- */
+function renderLegend(){
+  const el = document.getElementById('legend');
+  el.innerHTML = Object.entries(KIND).map(([k,v])=>
+    `<div class="li" data-k="${k}"><span class="dot" style="background:${v.color}"></span>${v.label}</div>`).join('');
+  el.querySelectorAll('.li').forEach(li=>{
+    li.onclick = ()=>{
+      const k = li.dataset.k;
+      if (state.hiddenKinds.has(k)) state.hiddenKinds.delete(k); else state.hiddenKinds.add(k);
+      li.classList.toggle('off');
+      draw();
+    };
+  });
+}
+
+window.__pii = { state, doSearch, expand, selectNode, fitView, draw };
+
+document.getElementById('go').onclick = ()=> doSearch(document.getElementById('q').value);
+document.getElementById('q').addEventListener('keydown', e=>{ if (e.key==='Enter') doSearch(e.target.value); });
+document.getElementById('fit').onclick = fitView;
+
+(async () => {
+  renderLegend();
+  resize();
+  try{
+    const s = await api('/api/stats');
+    const per = Object.entries(s.per_kind||{}).map(([k,v])=>`${KIND[k]?.label||k} ${fmt(v)}`).join(' · ');
+    document.getElementById('stats').innerHTML = `记录 ${fmt(s.records)} · 节点 ${fmt(s.nodes)} · 边 ${fmt(s.edges)}<br><span style="font-size:11px">${per}</span>`;
+  }catch(e){ document.getElementById('stats').textContent = '统计加载失败'; }
+  const p = new URLSearchParams(location.search);
+  if (p.get('q')){
+    document.getElementById('q').value = p.get('q');
+    await doSearch(p.get('q'));
+    // 分享用：?expand=phone,address 自动展开首层里指定类型的第一个节点
+    const want = (p.get('expand')||'').split(',').map(x=>x.trim()).filter(Boolean);
+    for (const kind of want){
+      const kid = [...state.nodes.values()].find(n => n.level === 1 && n.kind === kind && !n.expanded);
+      if (kid) { await expand(kid.id); await new Promise(r => setTimeout(r, 350)); }
+    }
+  }
+})();
+</script>
+</body>
+</html>

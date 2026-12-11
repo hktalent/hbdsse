@@ -1,0 +1,208 @@
+//! 数据清洗与校验：全角转半角、姓名/电话/身份证/地址/邮编归一化 + 校验位。
+
+/// 全角转半角 + 去首尾空白 + 归并空白
+pub fn norm_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = false;
+    for ch in s.chars() {
+        let c = match ch {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            '\u{3000}' => ' ',
+            '\t' | '\r' | '\n' => ' ',
+            other => other,
+        };
+        if c == ' ' {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(c);
+            last_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2FA1F)
+}
+
+/// 姓名归一化：只保留汉字/字母/间隔号「·」，去掉空格与标点
+pub fn norm_name(s: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in norm_text(s).chars() {
+        if is_cjk(ch) || ch == '·' || ch == '•' || ch.is_ascii_alphabetic() {
+            out.push(if ch == '•' { '·' } else { ch });
+        }
+    }
+    let len = out.chars().count();
+    if (2..=20).contains(&len) && !out.chars().all(|c| c.is_ascii_alphabetic()) {
+        Some(out)
+    } else if (1..=20).contains(&len) {
+        // 单字少数民族名 / 全拼名字也收，但要求不是纯数字（前面已过滤）
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 电话归一化：统一成「纯数字」形态
+/// - 手机：11 位，1 开头
+/// - 座机：0 开头带区号（10~12 位）；或 7~8 位无区号
+pub fn norm_phone(s: &str) -> Option<(String, bool)> {
+    let t = norm_text(s);
+    let mut digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    // 去掉国际区号
+    for p in ["0086", "086", "86"] {
+        if digits.len() > p.len() + 6 && digits.starts_with(p) {
+            digits = digits[p.len()..].to_string();
+            break;
+        }
+    }
+    if digits.len() == 11 && digits.starts_with('1') {
+        let second = digits.as_bytes()[1] as char;
+        if ('3'..='9').contains(&second) {
+            return Some((digits, true)); // 手机
+        }
+    }
+    if (7..=8).contains(&digits.len()) {
+        return Some((digits, false)); // 未带区号的座机
+    }
+    if (10..=12).contains(&digits.len()) && digits.starts_with('0') {
+        return Some((digits, false)); // 带区号座机
+    }
+    // 400/800 客服号等
+    if (9..=12).contains(&digits.len()) {
+        return Some((digits, false));
+    }
+    None
+}
+
+/// 18 位身份证校验（ISO 7064 MOD 11-2）
+pub fn id_checksum_ok(id: &str) -> bool {
+    if id.len() != 18 {
+        return false;
+    }
+    let w = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+    let code = ['1', '0', 'X', '9', '8', '7', '6', '5', '4', '3', '2'];
+    let bytes = id.as_bytes();
+    let mut sum = 0u32;
+    for i in 0..17 {
+        let d = match bytes[i] {
+            b @ b'0'..=b'9' => (b - b'0') as u32,
+            _ => return false,
+        };
+        sum += d * w[i];
+    }
+    let expect = code[(sum % 11) as usize];
+    let last = bytes[17] as char;
+    last.to_ascii_uppercase() == expect
+}
+
+/// 身份证归一化：支持 15 位旧号、18 位（末位 X 大写）；
+/// 返回 (号码, 校验位是否通过)
+pub fn norm_id(s: &str) -> Option<(String, bool)> {
+    let t = norm_text(s);
+    let mut id: String = t
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    // 去掉可能的 "身份证" 前缀残留
+    if id.len() > 18 && id.ends_with(|c: char| c.is_ascii_digit()) {
+        let cut = id.len() - 18;
+        let cand = &id[cut..];
+        if cand.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            id = cand.to_string();
+        }
+    }
+    if id.len() == 18 && id.chars().all(|c| c.is_ascii_digit() || c == 'X') {
+        let ok = id_checksum_ok(&id);
+        return Some((id, ok));
+    }
+    if id.len() == 15 && id.chars().all(|c| c.is_ascii_digit()) {
+        return Some((id, true));
+    }
+    None
+}
+
+/// 地址归一化：去空白、统一标点、去掉"中国"前缀之类的噪声
+pub fn norm_addr(s: &str) -> Option<String> {
+    let t = norm_text(s);
+    let mut out = String::new();
+    for (i, ch) in t.chars().enumerate() {
+        let c = match ch {
+            '，' => ',',
+            '。' => '.',
+            '、' => ',',
+            '（' | '）' | '(' | ')' => ' ',
+            '"' | '\'' | '“' | '”' => ' ',
+            _ => ch,
+        };
+        if c == ' ' {
+            continue;
+        }
+        if i == 0 && c == ',' {
+            continue;
+        }
+        out.push(c);
+    }
+    let out = out.trim_matches(',').to_string();
+    let out = out
+        .trim_start_matches("中华人民共和国")
+        .trim_start_matches("中国")
+        .to_string();
+    if out.chars().count() >= 4 && out.chars().any(is_cjk) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 邮编：6 位数字，首位 0-9 且不能全 0
+pub fn norm_postal(s: &str) -> Option<String> {
+    let digits: String = norm_text(s).chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 6 && digits != "000000" {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// 拆分一个字段里的多个值（家庭成员的多个姓名、多个电话、多个地址）
+pub fn split_multi(s: &str) -> Vec<&str> {
+    s.split(|c| matches!(c, ',' | '，' | '、' | ';' | '；' | '/' | '|' | ' ' | '　'))
+        .map(|x| x.trim())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_phone() {
+        assert_eq!(norm_phone("13800138000").unwrap(), ("13800138000".into(), true));
+        assert_eq!(norm_phone("+86 138-0013-8000").unwrap(), ("13800138000".into(), true));
+        assert_eq!(norm_phone("028-8888 6666").unwrap(), ("02888886666".into(), false));
+        assert!(norm_phone("12345").is_none());
+    }
+
+    #[test]
+    fn t_id() {
+        assert!(id_checksum_ok("11010519491231002X"));
+        assert!(norm_id("110105194912310021").is_some());
+        assert!(norm_id("110105194912310021").unwrap().1 == false);
+    }
+
+    #[test]
+    fn t_fullwidth() {
+        assert_eq!(norm_text("李　刚（成都）"), "李 刚(成都)");
+        assert_eq!(norm_name("李 刚").unwrap(), "赵六");
+    }
+}

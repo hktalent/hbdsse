@@ -1,0 +1,572 @@
+//! pii-graph: 海量人员信息 → 实体去重图 → 3 层可视化探查
+
+mod api;
+mod demo;
+mod graph;
+mod ingest;
+mod model;
+mod normalize;
+mod parse;
+mod scan;
+mod store;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "pii-graph", version, about = "海量人员数据去重建图 + Web 关系图谱探查")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 导入 txt / sql 数据
+    Ingest {
+        #[arg(long, default_value = "./data/db")]
+        db: PathBuf,
+        /// 文件或目录，可重复
+        #[arg(long = "input", short = 'i', num_args = 1..)]
+        input: Vec<PathBuf>,
+        /// auto | labeled | delimited | sql | regex
+        #[arg(long, default_value = "auto")]
+        format: String,
+        /// 配合 --format regex 使用，需带命名捕获组
+        #[arg(long)]
+        pattern: Option<String>,
+        /// 0 = 自动（每盘 per_disk × 磁盘数，受 CPU 约束）
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+        /// 每块物理磁盘的并发读线程数（SSD 4~8，机械盘 2）
+        #[arg(long, default_value_t = 2)]
+        per_disk: usize,
+        /// 断点落盘间隔（秒）
+        #[arg(long, default_value_t = 5)]
+        ckpt_secs: u64,
+        /// 每批落盘阈值（键数量）
+        #[arg(long, default_value_t = 200_000)]
+        batch: usize,
+        /// 只导前 N 条，调试用
+        #[arg(long)]
+        limit: Option<u64>,
+        /// 断点续传：跳过已完成的文件
+        #[arg(long, default_value_t = true)]
+        resume: bool,
+        /// 每批提交都 fsync（最安全；默认只在断点/收尾时 fsync，快得多）
+        #[arg(long)]
+        durable_immediate: bool,
+        /// 清空数据库后重新导入
+        #[arg(long)]
+        reset: bool,
+    },
+    /// 诊断：不写库，看文件能不能读、列怎么切、每行产出几个实体
+    Scan {
+        /// 文件或目录，可重复
+        #[arg(long = "input", short = 'i', num_args = 1..)]
+        input: Vec<PathBuf>,
+        /// 每个文件抽样多少行
+        #[arg(long, default_value_t = 20000)]
+        limit: u64,
+        /// 打印前几行原文
+        #[arg(long, default_value_t = 5)]
+        show: usize,
+    },
+    /// 排查：某条数据为什么没进库（定位原文 + 各解析器结果 + 库里是否存在）
+    Why {
+        #[arg(long = "input", short = 'i', num_args = 1..)]
+        input: Vec<PathBuf>,
+        /// 要查的字串，例如 王小明
+        #[arg(long)]
+        text: String,
+        /// 最多显示几处命中
+        #[arg(long, default_value_t = 5)]
+        max: usize,
+        /// 顺便检查该字串在库里是否存在
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// 启动 Web 服务
+    Serve {
+        #[arg(long, default_value = "./data/db")]
+        db: PathBuf,
+        #[arg(long, default_value = "./web")]
+        web: PathBuf,
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+    },
+    /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
+    Stop {
+        #[arg(long, default_value = "./data/db")]
+        db: PathBuf,
+    },
+    /// 看统计
+    Stats {
+        #[arg(long, default_value = "./data/db")]
+        db: PathBuf,
+    },
+    /// 命令行快速查一个人
+    Query {
+        #[arg(long, default_value = "./data/db")]
+        db: PathBuf,
+        #[arg(long, short)]
+        q: String,
+        #[arg(long, default_value_t = 2)]
+        depth: u32,
+        #[arg(long, default_value_t = 20)]
+        fanout: usize,
+    },
+    /// 造演示数据
+    /// 隐藏：探测某节点
+    #[command(hide = true)]
+    Probe {
+        #[arg(long, default_value = "./data/db")]
+        db: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// 隐藏：整理数据库（回收空洞）
+    #[command(hide = true)]
+    Compact {
+        #[arg(long, default_value = "./data/db")]
+        db: PathBuf,
+    },
+    /// 隐藏：统计库内真实数据量（键+值字节）
+    #[command(hide = true)]
+    SizeScan {
+        #[arg(long, default_value = "./data/db")]
+        db: PathBuf,
+    },
+    /// 隐藏：只解析不落库，测「读+切+归一化」的纯吞吐
+    #[command(hide = true)]
+    ParseRate {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
+    },
+    /// 隐藏：裸 redb 写入基准
+    #[command(hide = true)]
+    BenchKv {
+        #[arg(long, default_value_t = 1000000)]
+        keys: u64,
+        #[arg(long, default_value_t = 40)]
+        vlen: usize,
+    },
+    GenDemo {
+        #[arg(long, default_value = "./data/sample")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 4000)]
+        rows: usize,
+        /// 按「户」结构生成单个大 txt（重复度接近真实人口/卡口数据），用于压测
+        #[arg(long, default_value_t = false)]
+        flat: bool,
+        #[arg(long, default_value = "PART.A01")]
+        name: String,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Ingest { db, input, format, pattern, workers, per_disk, ckpt_secs, batch, limit, resume, durable_immediate, reset } => {
+            // 先确认「真的能读到文件」，再决定要不要清库。
+            // 否则路径写错或没权限时，--reset 会先把旧库删掉，然后读不到任何东西，白删一次。
+            let files = match ingest::collect_files(&input) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("❌ 遍历输入失败：{e}");
+                    eprintln!("   路径：{}", input.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
+                    eprintln!("   macOS 请确认「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里给了终端/豆包。");
+                    eprintln!("   数据库没有被动过：{}", db.display());
+                    return Ok(());
+                }
+            };
+            if files.is_empty() {
+                eprintln!("❌ 这些路径下一个可解析的文件都没有：");
+                for p in &input {
+                    eprintln!("     {}", p.display());
+                }
+                eprintln!("   收的后缀：txt csv tsv psv dsv dat log lst data sql xls xlsx xlsm xlsb ods，以及无扩展名文件。");
+                eprintln!("   先跑一次诊断：pii-graph scan --input <路径>");
+                eprintln!("   数据库没有被动过：{}", db.display());
+                return Ok(());
+            }
+            println!("输入确认：{} 个文件", files.len());
+            let input_display = std::env::args()
+                .skip_while(|a| a != "--input" && a != "-i")
+                .skip(1)
+                .take_while(|a| !a.starts_with('-'))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if reset && db.exists() {
+                std::fs::remove_dir_all(&db)?;
+                println!("已清空 {}", db.display());
+            }
+            let t = std::time::Instant::now();
+            let s = ingest::run(ingest::IngestOpts {
+                db,
+                inputs: input,
+                format: parse::Format::parse(&format),
+                pattern,
+                workers,
+                per_disk,
+                batch,
+                limit,
+                resume,
+                durable_immediate,
+                ckpt_secs,
+            })?;
+            let el = s.elapsed.as_secs_f64().max(1e-3);
+            println!(
+                "完成：读到 {} 条，入库 {} 条（重复数据自动丢弃 {} 条），{} 个文件，{} 个错误，{} 个续传，节点 {}，边 {}",
+                s.records,
+                s.records.saturating_sub(s.dups),
+                s.dups,
+                s.files,
+                s.errors,
+                s.resumed_files,
+                s.nodes,
+                s.edges
+            );
+            println!(
+                "吞吐：{:.1} MB/s · {:.0} 条/秒 · 耗时 {:.1}s",
+                s.bytes as f64 / 1e6 / el,
+                s.records as f64 / el,
+                el
+            );
+            let _ = t.elapsed();
+
+            if s.records == 0 && s.skipped_files == 0 {
+                eprintln!();
+                eprintln!("⚠️ 一个文件都读到了，但没有解析出任何记录。");
+                eprintln!("   大概率是列没认出来（编码/分隔符/列序不对）。下一步：");
+                eprintln!("     pii-graph scan --input {} --limit 20000", input_display);
+                eprintln!("   它会打印前几行原文 + 每行切出几个实体，照结果调整 --format 或 --pattern。");
+            }
+            if s.skipped_files > 0 {
+                eprintln!();
+                eprintln!(
+                    "注意：有 {} 个文件因为断点标记「已完成」被整份跳过。",
+                    s.skipped_files
+                );
+                eprintln!("   如果这些文件当初是用旧版本解析的，库里的数据可能不完整（旧版有过标签漏识别的问题）。");
+                eprintln!("   想要确定性的全量结果：加 --reset 从零重建。");
+            }
+            if !s.empty_files.is_empty() {
+                let n = s.empty_files.len();
+                eprintln!();
+                eprintln!("⚠️ 有 {} 个文件读到 0 条记录（格式没认出来 / 空文件）：", n);
+                for (p, size) in s.empty_files.iter().take(40) {
+                    let show = p.strip_prefix("ckpt:").unwrap_or(p);
+                    eprintln!("     {}  ({:.2} MB)", show, *size as f64 / 1048576.0);
+                }
+                if n > 40 {
+                    eprintln!("     …… 另有 {} 个", n - 40);
+                }
+                eprintln!("   逐个查：pii-graph scan --input <上面某个文件>");
+            }
+            if s.records > 0 && s.records == s.dups {
+                eprintln!();
+                eprintln!("⚠️ 读到的 {} 条全部是重复数据（库里已有），所以新增 0 条。", s.records);
+                eprintln!("   如果这不是预期，加 --reset 从空库重建。");
+            }
+        }
+        Cmd::Serve { db, web, port } => {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(api::serve(db, web, port))?;
+        }
+        Cmd::Scan { input, limit, show } => {
+            scan::run(scan::ScanOpts { inputs: input, limit, show })?;
+        }
+        Cmd::Why { input, text, max, db } => {
+            scan::why(scan::WhyOpts { inputs: input, text, max, db })?;
+        }
+        Cmd::Stop { db } => {
+            let pid_file = pid_path(&db);
+            let mut pids: Vec<i32> = Vec::new();
+            if let Ok(txt) = std::fs::read_to_string(&pid_file) {
+                if let Ok(p) = txt.trim().parse::<i32>() {
+                    pids.push(p);
+                }
+            }
+            // pid 文件不在（旧版本起的服务）就按命令行找
+            if pids.is_empty() {
+                let pat = format!("{} serve --db {}", env!("CARGO_PKG_NAME"), db.display());
+                if let Ok(out) = std::process::Command::new("pgrep").arg("-f").arg(&pat).output() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        if let Ok(p) = line.trim().parse::<i32>() {
+                            pids.push(p);
+                        }
+                    }
+                }
+            }
+            if pids.is_empty() {
+                println!("没有在跑的服务（{}）", db.display());
+                let _ = std::fs::remove_file(&pid_file);
+                return Ok(());
+            }
+            for pid in &pids {
+                let _ = std::process::Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+            }
+            // 最多等 3 秒，让 redb 正常释放锁
+            for _ in 0..30 {
+                if !pids.iter().any(|p| alive(*p)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            for pid in &pids {
+                if alive(*pid) {
+                    eprintln!("{pid} 3 秒内没响应 TERM，改用 KILL（redb 的锁由内核释放，不会残留）");
+                    let _ = std::process::Command::new("kill")
+                        .arg("-KILL")
+                        .arg(pid.to_string())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            for pid in &pids {
+                println!("{} {pid}", if alive(*pid) { "仍在运行" } else { "已停止" });
+            }
+            let _ = std::fs::remove_file(&pid_file);
+        }
+        Cmd::Stats { db } => {
+            let s = store::Store::open(&db)?;
+            println!("{}", serde_json::to_string_pretty(&s.stats()?)?);
+        }
+        Cmd::Query { db, q, depth, fanout } => {
+            let s = store::Store::open(&db)?;
+            let hits = graph::search(&s, &q, None, 10)?;
+            if hits.is_empty() {
+                println!("没有命中：{q}");
+                return Ok(());
+            }
+            println!("命中 {} 个实体：", hits.len());
+            for h in &hits {
+                // 邻居数是「有上限的采样值」，抽到上限时用 ≥ 标注
+                let mark = if h.has_more && h.deg >= 1200 { "≥" } else { "" };
+                println!(
+                    "  [{}] {}  记录数={} 邻居={}{} {:?}",
+                    h.kind, h.label, h.hits, mark, h.deg, h.deg_by_kind
+                );
+            }
+            let seeds: Vec<u64> = hits.iter().filter_map(|h| graph::unhex(&h.id)).collect();
+            let g = graph::subgraph(&s, &seeds, depth, fanout)?;
+            println!("\n子图：{} 个节点 / {} 条边", g.nodes.len(), g.edges.len());
+            for n in g.nodes.iter().take(60) {
+                println!(
+                    "  L{} [{}] {} 记录={} 度数={} 展开={}{}",
+                    n.level,
+                    n.kind,
+                    n.label.chars().take(40).collect::<String>(),
+                    n.hits,
+                    n.deg,
+                    n.children_shown,
+                    if n.has_more { " (还有更多)" } else { "" }
+                );
+            }
+        }
+        Cmd::Probe { db, id } => {
+            let st = crate::store::Store::open(&db)?;
+            let nid = u64::from_str_radix(&id, 16)?;
+            let r = st.db.begin_read()?;
+            let pt = r.open_table(crate::store::POST)?;
+            let lo = crate::store::post_chunk_key(nid, 0);
+            let hi = crate::store::post_chunk_key(nid, u16::MAX);
+            let mut chunks = 0;
+            let mut recs = 0;
+            for item in pt.range(lo.as_slice()..hi.as_slice())? {
+                let (_, v) = item?;
+                chunks += 1;
+                recs += v.value().len() / 4;
+            }
+            println!("id={id} 倒排块 {chunks} 记录 {recs}");
+            let (deg, capped) = st.deg_of(nid, 500)?;
+            println!("deg {:?} capped={}", deg, capped);
+        }
+        Cmd::Compact { db } => {
+            let mut st = crate::store::Store::open(&db)?;
+            let before = std::fs::metadata(db.join("graph.redb")).map(|m| m.len()).unwrap_or(0);
+            let t0 = std::time::Instant::now();
+            st.db.compact()?;
+            let after = std::fs::metadata(db.join("graph.redb")).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "整理完成：{:.1} GB -> {:.1} GB，耗时 {:.0}s",
+                before as f64 / 1e9,
+                after as f64 / 1e9,
+                t0.elapsed().as_secs_f32()
+            );
+        }
+        Cmd::SizeScan { db } => {
+            size_scan(&db)?;
+        }
+        Cmd::ParseRate { input, threads } => {
+            parse_rate(&input, threads)?;
+        }
+        Cmd::BenchKv { keys, vlen } => {
+            bench_kv(keys, vlen)?;
+        }
+        Cmd::GenDemo { out, rows, flat, name } => {
+            if flat {
+                demo::generate_flat(&out, rows, &name)?;
+            } else {
+                demo::generate(&out, rows)?;
+            }
+            println!("样本已生成到 {}", out.display());
+        }
+    }
+    Ok(())
+}
+
+const BKV: redb::TableDefinition<[u8; 8], &[u8]> = redb::TableDefinition::new("kv");
+
+/// 每个线程把文件完整跑一遍：只做读、切分、归一化、生成 RawRow，不碰数据库。
+/// 换存储引擎前先用它量清楚「解析」这一段的天花板。
+fn parse_rate(path: &std::path::Path, threads: usize) -> anyhow::Result<()> {
+    use std::io::BufRead;
+    let bytes = std::fs::metadata(path)?.len();
+    let rows = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ents = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let t0 = std::time::Instant::now();
+    let mut hs = Vec::new();
+    for _ in 0..threads.max(1) {
+        let path = path.to_path_buf();
+        let rows = rows.clone();
+        let ents = ents.clone();
+        hs.push(std::thread::spawn(move || -> anyhow::Result<()> {
+            let f = std::fs::File::open(&path)?;
+            let rd = std::io::BufReader::with_capacity(4 << 20, f);
+            let mut p = crate::parse::delimited::DelimParser::new(None);
+            let mut r = 0u64;
+            let mut e = 0u64;
+            for line in rd.split(b'\n') {
+                let line = line?;
+                if line.is_empty() {
+                    continue;
+                }
+                let s = crate::parse::decode_bytes(&line);
+                let mut rows_v: Vec<crate::model::RawRow> = Vec::new();
+                if let Some(row) = p.feed(s.trim_end_matches('\r')) {
+                    rows_v.push(row);
+                }
+                rows_v.extend(p.drain());
+                for row in rows_v {
+                    r += 1;
+                    e += row.ents.len() as u64;
+                }
+            }
+            for row in p.finish() {
+                r += 1;
+                e += row.ents.len() as u64;
+            }
+            rows.fetch_add(r, std::sync::atomic::Ordering::Relaxed);
+            ents.fetch_add(e, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }));
+    }
+    for h in hs {
+        h.join().unwrap()?;
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    let r = rows.load(std::sync::atomic::Ordering::Relaxed);
+    let e = ents.load(std::sync::atomic::Ordering::Relaxed);
+    println!(
+        "{threads} 线程 × {:.0} MB：{:.0} MB/s 解析 · {:.0} 行/秒 · 每行 {:.1} 实体 · {:.2}s",
+        bytes as f64 / 1048576.0,
+        bytes as f64 * threads as f64 / 1048576.0 / dt,
+        r as f64 / dt,
+        e as f64 / r.max(1) as f64,
+        dt
+    );
+    Ok(())
+}
+
+fn bench_kv(keys: u64, vlen: usize) -> anyhow::Result<()> {
+    use std::time::Instant;
+    let dir = std::env::temp_dir().join("pii-kvbench");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let db = redb::Database::create(dir.join("kv.redb"))?;
+    let val = vec![7u8; vlen];
+    let t0 = Instant::now();
+    let w = db.begin_write()?;
+    {
+        let mut t = w.open_table(BKV)?;
+        for i in 0..keys {
+            let h = crate::store::eid(1, 0, &i.to_string());
+            t.insert(h.to_be_bytes(), val.as_slice())?;
+        }
+    }
+    w.commit()?;
+    let el = t0.elapsed().as_secs_f64();
+    let size = std::fs::metadata(dir.join("kv.redb"))?.len();
+    println!(
+        "裸 redb 随机键 {} 条：{:.2}s = {:.0} 条/s，文件 {:.1} MB（每条 {:.0} B）",
+        keys,
+        el,
+        keys as f64 / el,
+        size as f64 / 1e6,
+        size as f64 / keys as f64
+    );
+    Ok(())
+}
+
+fn size_scan(dir: &std::path::Path) -> anyhow::Result<()> {
+    let s = crate::store::Store::open(dir)?;
+    let r = s.db.begin_read()?;
+    let mut total = 0u64;
+    let mut report: Vec<(String, u64, u64)> = Vec::new();
+    macro_rules! scan {
+        ($t:expr, $name:expr, $ty:ty) => {{
+            let t = r.open_table($t)?;
+            let mut n = 0u64;
+            let mut b = 0u64;
+            for item in t.range::<$ty>(..)? {
+                let (k, v) = item?;
+                n += 1;
+                b += k.value().len() as u64 + v.value().len() as u64;
+            }
+            total += b;
+            report.push(($name.to_string(), n, b));
+        }};
+    }
+    scan!(crate::store::NODES, "nodes", &[u8]);
+    {
+        let t = r.open_table(crate::store::NODES)?;
+        let mut c = 0u64;
+        for item in t.range::<&[u8]>(..)? { let _ = item?; c += 1; if c == 1 { println!("nodes 有数据"); } }
+        println!("nodes 二次计数 = {}", c);
+    }
+    scan!(crate::store::REC, "rec", &[u8]);
+    scan!(crate::store::POST, "post", &[u8]);
+    scan!(crate::store::POSTM, "postm", &[u8]);
+    scan!(crate::store::VIDX, "vidx", &str);
+    scan!(crate::store::META, "meta", &str);
+    println!("{:<8} {:>14} {:>14}", "表", "条目", "净字节");
+    for (name, n, b) in &report {
+        println!("{:<8} {:>14} {:>12.1} MB", name, n, *b as f64 / 1e6);
+    }
+    let f = std::fs::metadata(dir.join("graph.redb")).map(|m| m.len()).unwrap_or(0);
+    println!("净数据合计 {:.1} MB  文件 {:.1} MB  放大 {:.1}x", total as f64 / 1e6, f as f64 / 1e6, f as f64 / total as f64);
+    Ok(())
+}
+
+/// pid 文件与库目录同级：./data/db3 -> ./data/db3.pid
+fn pid_path(db: &std::path::Path) -> PathBuf {
+    let mut p = db.as_os_str().to_owned();
+    p.push(".pid");
+    PathBuf::from(p)
+}
+
+fn alive(pid: i32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}

@@ -1,0 +1,217 @@
+//! 查询引擎：关键词检索 + 子图展开（层数 / 扇出可控）。
+//!
+//! 关键设计：节点记录里已经带好「各类型邻居数」，所以前端能 O(1) 知道
+//! 某个节点还有没有子节点、还有多少个，不需要先取数据才知道能不能展开。
+
+use anyhow::Result;
+use serde::Serialize;
+
+use crate::model::Kind;
+use crate::store::{NodeRec, Store};
+
+#[derive(Serialize, Clone, Debug)]
+pub struct NodeView {
+    pub id: String,
+    pub kind: &'static str,
+    pub label: String,
+    /// 命中记录数（"这个名字有多少人"）
+    pub hits: u64,
+    /// 邻居总数
+    pub deg: u32,
+    /// 按类型邻居数：{name:1, phone:3, ...}
+    pub deg_by_kind: Vec<u32>,
+    /// 层号（种子=0），前端据此限制最多 3 层
+    pub level: u32,
+    /// 本次返回里带上来的子节点数
+    pub children_shown: u32,
+    /// 是否还有没返回的子节点（>0 说明可以继续点开）
+    pub has_more: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct EdgeView {
+    pub source: String,
+    pub target: String,
+    pub weight: u32,
+    pub family: bool,
+    pub agent: bool,
+}
+
+#[derive(Serialize, Debug)]
+pub struct SubGraph {
+    pub nodes: Vec<NodeView>,
+    pub edges: Vec<EdgeView>,
+    pub truncated: bool,
+}
+
+pub fn hex(id: u64) -> String {
+    format!("{id:016x}")
+}
+
+pub fn unhex(s: &str) -> Option<u64> {
+    u64::from_str_radix(s.trim(), 16).ok()
+}
+
+impl NodeView {
+    pub fn new(id: u64, rec: &NodeRec, level: u32) -> NodeView {
+        Self::new_with_deg(id, rec, level, rec.deg, false)
+    }
+
+    /// 用外部算出的（有上限的）度数构造节点视图
+    pub fn new_with_deg(
+        id: u64,
+        rec: &NodeRec,
+        level: u32,
+        deg: [u32; crate::model::KIND_COUNT],
+        capped: bool,
+    ) -> NodeView {
+        let total: u32 = deg.iter().copied().fold(0u32, u32::saturating_add);
+        NodeView {
+            id: hex(id),
+            kind: Kind::from_u8(rec.kind).as_str(),
+            label: rec.value.clone(),
+            hits: rec.hits,
+            deg: total,
+            deg_by_kind: deg.to_vec(),
+            level,
+            children_shown: 0,
+            has_more: total > 0 || capped,
+        }
+    }
+}
+
+/// 关键词检索：先精确命中所有类型，再按需做前缀补全
+pub fn search(store: &Store, q: &str, kind: Option<Kind>, limit: usize) -> Result<Vec<NodeView>> {
+    let q = q.trim();
+    let mut out: Vec<NodeView> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // 1) 精确命中：按类型分别归一化后直接算 ID
+    let kinds: Vec<Kind> = match kind {
+        Some(k) => vec![k],
+        None => vec![Kind::Name, Kind::Phone, Kind::IdCard, Kind::Address, Kind::Postal, Kind::Agent],
+    };
+    for k in kinds {
+        let key = match k {
+            Kind::Name | Kind::Agent => crate::normalize::norm_name(q),
+            Kind::Phone => crate::normalize::norm_phone(q).map(|(p, _)| p),
+            Kind::IdCard => crate::normalize::norm_id(q).map(|(i, _)| i),
+            Kind::Address => crate::normalize::norm_addr(q),
+            Kind::Postal => crate::normalize::norm_postal(q),
+        };
+        if let Some(key) = key {
+            if let Some((id, rec)) = store.find_exact(k, &key)? {
+                if seen.insert(id) {
+                    let (deg, capped) = store.deg_of(id, 500)?;
+                    out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped));
+                }
+            }
+            // 前缀补全（姓名/地址才有意义）
+            if matches!(k, Kind::Name | Kind::Address | Kind::Agent) {
+                for (id, rec) in store.prefix(k, &key, limit)? {
+                    if seen.insert(id) {
+                        let (deg, capped) = store.deg_of(id, 500)?;
+                        out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.hits.cmp(&a.hits));
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// 从若干种子出发做 BFS，最多 depth 层、每节点最多 fanout 个子节点
+pub fn subgraph(store: &Store, seeds: &[u64], depth: u32, fanout: usize) -> Result<SubGraph> {
+    use std::collections::{HashMap, VecDeque};
+
+    let mut level: HashMap<u64, u32> = HashMap::new();
+    let mut nodes: Vec<NodeView> = Vec::new();
+    let mut edges: Vec<EdgeView> = Vec::new();
+    let mut edge_seen: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut queue: VecDeque<(u64, u32)> = VecDeque::new();
+    let mut truncated = false;
+
+    for &s in seeds {
+        if level.contains_key(&s) {
+            continue;
+        }
+        if let Some(rec) = store.get_node(s)? {
+            level.insert(s, 0);
+            nodes.push(NodeView::new(s, &rec, 0));
+            queue.push_back((s, 0));
+        }
+    }
+
+    while let Some((id, lvl)) = queue.pop_front() {
+        if lvl >= depth {
+            continue;
+        }
+        // 按类型分组取候选（每类取权重最高的若干），再轮转挑选，
+        // 避免「经办人 / 邮编」这种弱关联把姓名、电话、地址挤掉
+        let (by_kind, _scanned) = store.neighbors_grouped(id, fanout, 20_000)?;
+        let total = nodes.iter().find(|x| x.id == hex(id)).map(|x| x.deg).unwrap_or(0);
+        let mut picked: Vec<crate::store::Neighbor> = Vec::with_capacity(fanout);
+        let mut depth_i = 0usize;
+        'outer: while picked.len() < fanout {
+            let mut progressed = false;
+            for k in [0u8, 1, 2, 3, 4, 5] {
+                if let Some(v) = by_kind.get(&k) {
+                    if let Some(item) = v.get(depth_i) {
+                        picked.push(item.clone());
+                        progressed = true;
+                        if picked.len() >= fanout {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+            depth_i += 1;
+        }
+
+        let mut shown = 0u32;
+        for n in picked {
+            let (a, b) = if id <= n.id { (id, n.id) } else { (n.id, id) };
+            if edge_seen.insert((a, b)) {
+                edges.push(EdgeView {
+                    source: hex(a),
+                    target: hex(b),
+                    weight: n.weight,
+                    family: n.flags & crate::model::FLAG_FAMILY != 0,
+                    agent: n.flags & crate::model::FLAG_AGENT != 0,
+                });
+            }
+            shown += 1;
+            match level.get(&n.id).copied() {
+                Some(existing) if existing <= lvl + 1 => {}
+                _ => {
+                    level.insert(n.id, lvl + 1);
+                    let rec = NodeRec {
+                        kind: n.kind,
+                        hits: n.hits,
+                        deg: n.deg_by_kind,
+                        value: n.value.clone(),
+                    };
+                    nodes.push(NodeView::new(n.id, &rec, lvl + 1));
+                    queue.push_back((n.id, lvl + 1));
+                }
+            }
+        }
+        let total_u = total as u32;
+        if let Some(v) = nodes.iter_mut().find(|x| x.id == hex(id)) {
+            v.children_shown = shown;
+            v.has_more = total_u > shown;
+        }
+        if total_u > shown {
+            truncated = true;
+        }
+    }
+
+    // 度数大的排前面，画图更稳
+    nodes.sort_by(|a, b| a.level.cmp(&b.level).then(b.deg.cmp(&a.deg)));
+    Ok(SubGraph { nodes, edges, truncated })
+}

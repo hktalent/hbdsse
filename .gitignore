@@ -1,0 +1,10 @@
+# build output
+/target
+
+# databases and generated sample data: never commit these
+/data
+*.redb
+*.redb.lock
+
+# macOS
+.DS_Store

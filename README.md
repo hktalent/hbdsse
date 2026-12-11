@@ -1,0 +1,567 @@
+# PII Graph
+
+**English** · [简体中文](README.zh-CN.md)
+
+A Rust engine that turns tens of terabytes of messy `txt` / `csv` / `sql` dumps of
+people's basic information (name, family members, national ID, phone, home & work
+address, postcode, case handler) into **one deduplicated entity graph**, then answers
+"who is connected to whom" over HTTP with an interactive 3-layer force-directed view.
+
+> One row of input ≠ one node. Every distinct name / phone / ID / address is stored
+> **exactly once**, and each source record is stored once as a link set. Import the same
+> data ten times and the database does not grow.
+
+---
+
+## Contents
+
+- [Why not a vector database](#why-not-a-vector-database)
+- [Screenshots](#screenshots)
+- [Features](#features)
+- [Architecture](#architecture)
+- [How each file's format is decided](#how-each-files-format-is-decided)
+- [Data model & deduplication](#data-model--deduplication)
+- [Measured performance](#measured-performance)
+- [Build](#build)
+- [Run](#run)
+- [Usage](#usage)
+- [Limitations](#limitations)
+- [Repository layout](#repository-layout)
+
+---
+
+## Why not a vector database
+
+**We do not use one — and that is a deliberate decision, not an omission.**
+
+| | Vector DB (HNSW / IVF) | This project (content-addressed KV graph) |
+|---|---|---|
+| Match semantics | approximate nearest neighbour, top-k | **exact**: same normalised value ⇒ same ID ⇒ same node |
+| "Is this the same ID card?" | a distance threshold you have to tune | equality on a hash, collision resolved by re-reading the value |
+| Storage for 10 GB of text | ~10⁸ entities × 1024-d fp32 ≈ **400 GB** of vectors alone, ×1.3–2 for the index | ≈ **15 GB** net, **20–30 GB** on disk |
+| Cost of one more duplicate row | new vector + index entry | one lookup in a fingerprint table, then discarded |
+| Query "all phones connected to this name" | still needs a graph layer on top | one posting-list join |
+
+PII work is an **identity-resolution + joins** problem, not a similarity problem. A
+1024-dimension embedding of `510104199003078214` carries no information the string does
+not already have, costs 4 KB, and *cannot* guarantee an exact hit. So the storage engine
+here is a pure-Rust embedded B-tree KV (`redb`) with:
+
+- **content-addressed IDs** — `id = fnv1a64(kind, salt, normalised_value)`, so dedup is
+  free and deterministic across machines and re-imports;
+- **posting lists** — entity → sorted record IDs, which is exactly the adjacency a graph
+  traversal needs;
+- **an append-only record table** — record ID → the 7 entity IDs in that row.
+
+If you later want fuzzy search (typos, pinyin, homophones), add an *auxiliary* index
+(minhash / simhash / embedding) beside the graph. It should never be the source of truth.
+
+## Screenshots
+
+Root query — `/?q=赵六` on a 3,000,000-record database. 41 nodes, one hop. Every node
+carries its statistics (`kind · record count`) and a `+N` badge counting the children that
+are still collapsed.
+
+![overview](docs/demo-1-overview.png)
+
+Second layer — `/?q=赵六&expand=phone,address`. Expanding a phone node and an address node
+reveals the *other* people who share them: 94 nodes / 102 edges. Click to go deeper, hard
+stop at level 3.
+
+![expand](docs/demo-2-expand.png)
+
+## Features
+
+- **Multi-format streaming parsers** — **Excel / ODS** (`xls` `xlsx` `xlsm` `xlsb` `ods`) via
+  pure-Rust `calamine` (no Office needed, every sheet, header detection or column sniffing),
+  labelled text (`姓名：赵六 身份证：…`), delimited
+  CSV/TSV/pipe with header detection or column sniffing, MySQL/PostgreSQL dumps
+  (`CREATE TABLE` column order, multi-row `INSERT`, backtick/escape handling), and a regex
+  fallback with named capture groups. Encoding auto-detection (UTF-8 / GBK).
+- **Normalisation + validation** — full-width → half-width, `+86`/spaces/dashes stripped
+  from phones, 15-digit legacy IDs upgraded, MOD 11-2 checksum verified, addresses
+  de-noised, family-member names merged into the same name space.
+- **Idempotent ingestion** — entity IDs are content hashes; records are de-duplicated by an
+  8-byte fingerprint of their sorted entity set. Importing the same file twice stores
+  nothing new (measured below).
+- **Crash-safe checkpoints** — each file's byte offset is committed in the *same* redb
+  transaction as its data, so `kill -9` never loses or over-counts rows; the next run
+  resumes mid-file.
+- **Per-device parallelism** — files are grouped by `st_dev`; each physical disk gets its
+  own worker pool (`--per-disk`), so an SSD and a spinning disk do not fight each other.
+- **3-layer graph API + zero-dependency UI** — one HTML file, hand-written canvas
+  force-directed layout, per-kind colours, collision-free labels, `+N` badges, live stats.
+- **Operational tooling** — `stats`, `size-scan` (real bytes per table), `compact`
+  (reclaim B-tree holes), `bench-kv` (raw engine throughput).
+
+## Architecture
+
+```
+   txt / csv / sql dump (tens of TB, GBK or UTF-8, arbitrary dirt)
+                 │
+        ┌────────┴────────┐   N workers per physical disk (grouped by st_dev)
+        │  labeled parser  │   locate the label, then read the value
+        │  delimited parser│   CSV/TSV/pipe, header or content sniffing
+        │  sql parser      │   streaming statement split, CREATE TABLE → column order
+        │  regex parser    │   user-supplied named capture groups
+        └────────┬────────┘
+                 │  normalise + validate
+                 ▼
+        single writer · in-batch interning · keys sorted before landing
+                 │  data + checkpoint committed in one transaction
+                 ▼
+   ┌────────────────────────────────────────────────────┐
+   │ redb (pure Rust · single file · ACID · prefix scan) │
+   │  nodes  8B id      → kind, hits, value              │
+   │  rec    record id  → entity IDs of that row         │
+   │  post   [id|chunk] → record ID list (chunked)       │
+   │  fp     8B print   → record dedup                   │
+   │  vidx   "k\1value" → id  (prefix search)            │
+   └────────────────────────────────────────────────────┘
+                 │
+                 ▼
+        axum API + single-page canvas force-directed graph
+```
+
+## How each file's format is decided
+
+Every file is decided **on its own** — the walk does not carry one decision across files, because
+in a real corpus the split convention changes from file to file (`a.txt` pipe, `b.csv` comma,
+`c.tsv` tab + an extra `备注` column, `d.txt` `姓名：… 电话：…` labels).
+
+1. **File level (labeled vs delimited).** Up to 2000 head lines are trial-parsed by both parsers,
+   plus 3 samples of 300 lines taken at ~35% / 70% / 95% of the file for anything over 4 MB.
+   Whichever parser produces more valid rows wins. Those mid/tail samples are used for the vote
+   only — they are not imported twice.
+2. **Delimiter.** Not "the character that appears most on the first line" any more. Every candidate
+   (tab, comma, pipe, semicolon, `\x01`, full-width comma) is split over the buffered sample, and
+   the one that yields the most rows with ≥2 entities wins. A file that starts with a prose line
+   (`本文件为2023年社区登记数据，请勿外传`) no longer poisons the whole file into single-column mode.
+3. **Columns.** The first 8–40 rows are buffered and each column is voted: id-card-shaped cells →
+   `idcard`, phone-shaped → `phone`, address keywords → `address`, 6-digit → `postal`, and so on.
+   A single unusual row (empty address, a note in the first line) can no longer shift every column.
+   Column order does not matter: `电话,姓名,身份证` is recognised as well as `姓名,身份证,电话`.
+   Two shapes are deliberately loose, because being strict drops a *whole column* rather than one row:
+   id cards are accepted at 14–22 alphanumerics (real exports carry prefixes, or hold 19/20-digit
+   junk), and names accept `张0` / `赵六2` style sequence suffixes. Headerless files whose IDs are
+   20 digits used to import with `name` and `idcard` silently empty — that is fixed.
+4. **Header rows.** A row is treated as a header only if it has ≥3 recognisable column names *and*
+   no id/phone-shaped cell, and it is then **skipped**. Earlier builds could turn the literal text
+   `姓名` into a person node.
+5. **End of file.** Buffered rows are flushed when the file ends, so a 2-line file imports 2 rows
+   instead of 0.
+
+A row that yields fewer than 2 entities is dropped — that is the one place where data can still go
+missing silently. If `scan` shows rows like that, pin them with a regex:
+
+```bash
+pii-graph ingest --db ./data/db3 --reset \
+  --input /path/to/weird.txt --format regex \
+  --pattern '(?P<name>[^,]+),(?P<phone>1\d{10})'
+```
+
+Files that produce **0 rows** are listed at the end of every ingest run, with their size, so you
+never have to guess whether a file was read:
+
+```
+⚠️ 有 1 个文件读到 0 条记录（格式没认出来 / 空文件）：
+     /path/to/junk.txt  (0.00 MB)
+```
+
+### Concurrency model
+
+| Stage | Threads | Default | Knob |
+|---|---|---|---|
+| Read + parse | one per physical disk × N | **2 per disk** | `--per-disk N` (SSD 4–8, HDD 2) |
+| Write / dedupe | exactly 1 | 1 | not configurable — redb is single-writer |
+
+Files are grouped by `st_dev`, so two directories on the same SSD are **one** group: `sg1` + `sg2`
+give 2 reader threads, not 4. `--workers N` sets the total directly and now overrides `--per-disk`
+(previously it was silently clamped to `per_disk`).
+
+Reader → writer is a **bounded** `sync_channel` of `per_dev × disks × 2 + 4` messages (8 slots with
+2 readers). Each message is up to 4096 rows. When the writer falls behind, `send` blocks and the
+readers stall — backpressure instead of an unbounded memory queue.
+
+The writer commits a redb transaction when the interning table reaches `--batch` keys (default
+200 000) or every 10 s, and also before every checkpoint (every `--ckpt-secs`, default 5 s), so a
+checkpoint can never land ahead of the data it describes.
+
+**Dedupe lives entirely inside the writer's transaction**, which is why readers need no locks:
+`nodes` is probed by `eid(kind, salt, normalised_value)` with collision re-check, and `fp` holds
+`rec_fingerprint(sorted entity ids)` — identical record ⇒ already present ⇒ dropped, `dup += 1`.
+The same check covers duplicates inside one batch, across batches, across files and across threads.
+
+Measured on 8 cores / one APFS SSD, 500 k rows: 2 threads 16 455 rows/s, 8 threads 16 057 rows/s —
+no gain, because the single writer is the ceiling. Raising `--per-disk` past 4 only helps when the
+corpus sits on several physical disks.
+
+## Data model & deduplication
+
+Six entity kinds: `name / phone / idcard / address / postal / agent`. Family-member names
+join the `name` space, so the same person appearing as subject in one row and as a relative
+in another collapses into one node.
+
+Per record we write **1 record row + 7 posting appends** — *not* the 21 pairwise edges
+(×2 directions = 42 writes) of the naive model, which explodes to 10× the input size.
+
+| Table | Contents | Cost per record |
+|---|---|---|
+| `nodes` | one row per distinct normalised value + hit count | only newly seen entities |
+| `rec` | record ID → its 7 entity IDs (sorted) | 1 row, ~56 B |
+| `post` | entity ID → chunked list of record IDs (4,096 per chunk) | 7 appends |
+| `fp` | `rec_fingerprint(sorted entity IDs)` → ∅ | 1 lookup + 1 insert |
+
+Three levels of "store only once":
+
+1. **Entity level** — identical `姓名 / 电话 / 地址 / 身份证` always hash to the same ID.
+   A phone number shared by 5,000 people is one node with 5,000 links.
+2. **Record level** — two rows with the same entity set (regardless of column order) get the
+   same fingerprint; the second is dropped before it is written.
+3. **File level** — a finished file is skipped on re-run via its byte-offset checkpoint.
+
+Measured idempotency (two byte-identical 100,000-row files in one import):
+
+```
+完成：读到 200000 条，入库 100000 条（重复数据自动丢弃 100000 条），2 个文件，…
+{ "records": 100000, "nodes": 241460, "edges": 917986 }
+```
+
+## Measured performance
+
+Machine: Mac, 8 cores, internal SSD (APFS). Dataset: household-structured synthetic data
+whose duplication ratio resembles population data (one row per person; a household shares
+address / landline / postcode; IDs and mobiles are mostly unique).
+
+| Input | Records | Time | Throughput | Net data | DB file |
+|---|---|---|---|---|---|
+| 92 MB | 400 k | 20 s | 20 k rows/s · 4.5 MB/s | ≈ 150 MB | 0.5 GB |
+| 690 MB | 3 M | 425–580 s | 5–7 k rows/s · 1.2–1.6 MB/s | 1.10 GB | 6.4 GB → 4.5 GB after `compact` |
+
+Throughput decays as the tree grows (4.5 MB/s cold → 1.2 MB/s at 3 M records) because each
+landing touches more pages. Net data works out to ≈ **367 B per record**
+(nodes 135 + rec 77 + post 57 + postm 24 + vidx 74).
+
+**Extrapolation to 10 GB** (≈ 230 B/row ⇒ ≈ 43 M records):
+
+| | Estimate |
+|---|---|
+| Read + parse + ingest | **≈ 2–4 h** on one machine with 4 threads (two disks × 4 threads: 1.4–1.8× faster) |
+| Net data (deduplicated entities + records + postings) | **≈ 15 GB** |
+| Actual disk usage | **≈ 20–30 GB** (B-tree page overhead + holes; `compact` brings it near the low end) |
+
+To get below 1× of the input size, three things are not implemented yet (ordered by
+payoff): skip `vidx` for numeric kinds (≈ 20 %), fold chunk metadata into the chunk header
+(≈ 7 %), zstd-dictionary the value strings (≈ 25–35 %).
+
+## Build
+
+Requires a recent stable Rust toolchain (edition 2021, `cargo` 1.75+).
+
+```bash
+git clone <this repo> pii-graph && cd pii-graph
+cargo build --release          # binary at ./target/release/pii-graph
+cargo test --release           # 10 unit tests
+```
+
+No C dependencies, no external services, one static binary.
+
+## Run
+
+```bash
+# 1) Real data — resumable, per-disk parallel, one command
+./run-real.sh ./data/real-db
+
+# 2) Generate a dirty sample (full-width chars, missing fields, +86, 15-digit IDs,
+#    same name different people, SQL dump) and import it
+./target/release/pii-graph gen-demo --out ./data/sample --rows 4000
+./target/release/pii-graph ingest --db ./data/sample-db --input ./data/sample --format auto
+
+# 3) Large synthetic benchmark (household structure, one big txt)
+./target/release/pii-graph gen-demo --flat --rows 3000000 --out ./data/real
+./target/release/pii-graph ingest --db ./data/big-db --input ./data/real --per-disk 4
+
+# 4) Inspect
+./target/release/pii-graph stats     --db ./data/big-db
+./target/release/pii-graph size-scan --db ./data/big-db
+./target/release/pii-graph compact   --db ./data/big-db
+
+# 5) Serve (redb takes an exclusive lock: stop ingest before serving)
+./target/release/pii-graph serve --db ./data/big-db --web ./web --port 8811
+open "http://127.0.0.1:8811/?q=赵六"
+```
+
+`ingest` flags: `--input` (repeatable), `--format auto|labeled|delimited|sql|regex`,
+`--pattern`, `--workers 0` (0 = auto), `--per-disk 2`, `--ckpt-secs 5`, `--batch 200000`,
+`--limit N`, `--resume`, `--reset`.
+
+Disk tuning: NVMe/SSD `--per-disk 4~8`; spinning disk `--per-disk 2`. The flag applies per
+physical device, not globally.
+
+## Usage
+
+### Web UI
+
+| Action | Effect |
+|---|---|
+| type a name / phone / ID / address → Enter | exact hit + prefix suggestions, seeds the graph |
+| click a node | expand one more level (hard stop at 3) |
+| `+N` badge | how many children are still collapsed |
+| drag / wheel / double-click | pan / zoom / focus |
+| `?q=赵六&expand=phone,address` | shareable link that auto-expands the first child of each kind |
+
+### HTTP API
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/search?q=赵六&limit=20&kind=name` | exact + prefix match, with per-kind degree |
+| `GET /api/graph?q=赵六&depth=3&fanout=40` | subgraph from a keyword (depth ≤ 3) |
+| `GET /api/graph?seed=<hex id>&depth=1&fanout=40` | subgraph from a node (click-to-expand) |
+| `GET /api/node/{hex}` | node detail + grouped neighbours |
+| `GET /api/neighbors/{hex}?kind=phone&limit=50&offset=0` | paged neighbours |
+| `GET /api/stats` | totals per kind, record count, link count |
+| `GET /api/health` | liveness |
+
+### Debug a single missing person
+
+`grep` finds a name in the dump, the web UI does not. `why` prints the raw line, what each
+parser makes of it, which one `auto` would pick, and whether the name exists in the DB:
+
+```bash
+./target/release/pii-graph why --input /path/to/sg1 --text 王小明 --db ./data/db3
+```
+
+```
+-- /path/to/sg1/PART.A01.txt:188423 --
+   原文：姓名：王小明 身份证：510107199001011234 电话：13900002222 地址：…
+   标签式 → 4 个实体：name=王小明  idcard=510107199001011234  phone=13900002222  address=…
+   分隔符 → 不成立
+   auto 走的是：标签式
+   ✅ 会入库
+```
+
+If it says `❌ 被丢弃`, the row genuinely never reached the store. If it says `✅ 会入库` but
+the name is not in the DB, the file was processed by an older build (or skipped via a
+checkpoint) — rebuild with `--reset`.
+
+### Diagnose "0 records"
+
+`ingest` can read a directory, exit cleanly, and still store nothing. `scan` shows why,
+without writing to any database:
+
+```bash
+./target/release/pii-graph scan --input /path/to/dir --limit 20000
+```
+
+Per file it prints: size, extension, encoding (UTF-8 / GB18030), the first few raw lines
+with Tab and `|` made visible, how many candidate delimiters the first line contains, which
+shape it picked (labelled / delimited / SQL), three parsed rows with their entities, and how
+many of the sampled lines produced ≥ 2 entities. If nothing parses, the last line of the
+report says so and prints the dropped sample.
+
+Three failure modes and what they look like:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `❌ 遍历输入失败：Permission denied` | macOS TCC blocks the directory for this app | grant Full Disk Access to the terminal / Doubao, then restart it |
+| `0 个文件` | extension not in the whitelist, or wrong path | `scan` lists the extensions it accepts |
+| files found, `0 条` | rows parsed to < 2 entities — wrong delimiter, wrong column order, or a fixed-width layout | `scan` prints the raw lines; then `--format delimited` or `--format regex --pattern` |
+
+`--reset` no longer deletes anything until the input has been collected successfully, so a
+typo or a permission error leaves the existing database untouched.
+
+### Stop the server
+
+```bash
+./target/release/pii-graph stop --db ./data/db3      # graceful TERM, then KILL after 3 s
+pkill -9 -f "pii-graph serve"                        # or force it
+```
+
+`serve` writes its PID to `<db>.pid`, so `stop` never has to guess. It sends SIGTERM
+first; if the process does not exit within 3 s it escalates to SIGKILL (redb's file lock
+is released by the kernel, so nothing goes stale).
+
+**Why plain `pkill -f "pii-graph serve"` can silently do nothing.** When the server is
+launched from a non-interactive parent — `nohup`, a supervisor script, a background job
+wrapper, an IDE task — the child can inherit `SIG_IGN` for SIGTERM/SIGINT. Signal
+dispositions are inherited across `exec`, so the process starts out *ignoring* SIGTERM,
+and `pkill` (which sends SIGTERM) has no effect at all, with no error message. Current
+builds install their own SIGTERM/SIGINT handlers, which overrides the inherited ignore;
+for older binaries, or any case where the signal is filtered by a sandbox, `kill -9` is
+the only guaranteed option.
+
+### Wipe data
+
+```bash
+./target/release/pii-graph stop --db ./data/big-db   # a running server holds an exclusive lock
+rm -rf ./data/big-db              # hard delete: the whole database
+# or, keep the DB directory and rebuild from scratch on the next import:
+./target/release/pii-graph ingest --db ./data/big-db --input ./data/real --reset
+```
+
+`--reset` deletes the database directory before importing, so nodes, records,
+postings and checkpoints all start empty.
+
+### Resume, skip, and when to use `--reset`
+
+Checkpoints live **inside the database** (`META`, key `ckpt:<absolute path>`), so they travel with
+the data and are committed in the same transaction — a crash can never leave a checkpoint ahead of
+the rows it describes.
+
+Running the same command again **without** `--reset` resumes by default (no `--resume` flag needed):
+
+| Situation | What happens |
+|---|---|
+| File fully processed last time | **skipped whole**, counted in `跳过已完成 N 个` |
+| Killed mid-file | reopens at the last checkpoint byte offset, `断点：N 个文件从中间继续` |
+| File changed (size or mtime differs) | checkpoint ignored, **re-read from byte 0** |
+| `--reset` | deletes the DB directory → data **and** checkpoints gone, full re-import |
+
+Verified by `kill -9` at 192 k of 500 k rows: the rerun read only the remaining 233 760 rows and the
+final `stats` still reported exactly 500 000 records — no gap, no duplicate.
+
+Two consequences worth knowing:
+
+- A skipped file is skipped **even if the parser has improved since**. If you upgraded and want the
+  new parsing to apply, you must `--reset` (or delete the DB). The CLI says so explicitly.
+- Re-reading without a checkpoint is safe but wasteful: identical records are dropped by the
+  fingerprint table (`重复数据自动丢弃 N 条`), so the result is correct, it just costs the I/O again.
+
+### Which files a directory walk picks up
+
+`--input <dir>` is recursive and accepts: `txt csv tsv psv dsv dat log lst data sql
+xls xlsx xlsm xlsb ods`, plus files without an extension. Anything else (images, archives,
+`.md`, executables) is skipped instead of being parsed as text.
+
+### CLI
+
+```bash
+./target/release/pii-graph query --db ./data/big-db --q 赵六 --depth 2 --fanout 20
+```
+
+### Spreadsheet formats: what is actually verified
+
+| Format | Container | Verified end-to-end on PII rows |
+|---|---|---|
+| `.xlsx` | OOXML zip | ✅ 500 rows, multi-sheet workbook (500 + 200) |
+| `.xlsm` | OOXML zip | ✅ 80 rows |
+| `.xls` | BIFF8 binary (OLE2) | ✅ 120 rows |
+| `.ods` | ODF zip | ✅ 60 rows |
+| `.xlsb` | OOXML **binary** zip | ⚠️ reader-level only: a real 19 KB workbook opens, 6 sheets, string and numeric cells read correctly (`ab`, `test`, `a`/`b`/`c`), no PII-shaped fixture available to run the full pipeline |
+
+All five share one code path (`src/parse/sheet.rs`, pure-Rust `calamine`, no Office
+install): every sheet is read, a header row is detected when ≥3 known column names are
+recognised (any column order), otherwise column types are sniffed from the first data row.
+Rows that yield fewer than two entities are dropped. Sheets are read by streaming iterator,
+so memory stays flat; the header row is skipped rather than imported as data.
+
+Inspect any workbook before importing:
+
+```bash
+cargo run --release --example dump_sheet -- /path/to/file.xlsb 8
+```
+
+
+### Where the time actually goes
+
+`sample` on a live import shows the reader threads parked in `sync_channel::send`
+(`semaphore_wait_trap`) almost all the time: parsing is **not** the bottleneck, the single writer is.
+Inside the writer, the stack is redb's copy-on-write B-tree: `insert_helper`, `LeafMutator::insert`,
+`PagedCachedFile::write`, plus `get_page_extended` when redb's page cache is too small for the
+database. Measured on this machine (8 cores, one NVMe, 32 GB RAM, machine otherwise busy):
+
+| case | old build | current build |
+|---|---|---|
+| 500 k rows (39 MB) | 22 601 rows/s · 1.8 MB/s | 24 215 rows/s · 1.9 MB/s |
+| 2 M rows (194 MB), 2 GB cache | 11 982 rows/s · 1.2 MB/s | 12 691 rows/s · 1.3 MB/s |
+| 2 M rows, cache = RAM/4 (8 GB) | — | **13 744 rows/s · 1.4 MB/s** |
+
+So the realistic ceiling of the single-file design on this box is **13–14 k records/s ≈ 1.4 MB/s of
+text**. Three things actually moved the needle, in order of size:
+
+1. **A hidden allocation in the sorter (17 % of writer time).** New entities were sorted with a
+   comparator that called `vidx_key()`, which does `format!` — millions of `String` allocations per
+   batch. Sorting by `(kind, value)` directly removed it. This was in the original code, not in the
+   import path you would suspect.
+2. **Page cache sized to the machine.** Default is now ¼ of physical RAM, clamped to 512 MB–8 GB
+   (`PII_CACHE_MB` still overrides). Going 2 GB → 8 GB on a 5 GB+ database cut `get_page_extended`
+   calls and gave ~8 %.
+3. **`Eventual` durability + 1 M-row batches** (both defaults): 10–20 % on an idle machine, and it
+   stops the 5 s checkpoint from forcing `F_FULLFSYNC` on every batch.
+
+And one thing that looked right on paper but wasn't: **sorting fingerprints before insert** and
+**not rewriting `NODES.hits`**. Fingerprint sorting added an O(n log n) pass for zero locality gain;
+`hits` is now computed from the `POSTM` block counters at query time (cheap: one lookup per returned
+node), which does save a random write per existing entity per batch, but in isolation it is worth
+roughly a rounding error — the earlier "2.3 MB/s" swings were contaminated by a concurrent import on
+the same disk.
+
+Consequences:
+
+- More readers do nothing. `--per-disk 1|2|4` measured identical for a single large file.
+- `--durable-immediate` restores fsync-per-commit; use it only if the machine may lose power.
+- Past ~14 k rows/s the only lever left is **N independent databases written by N processes**
+  (sharding). The entity ID is a deterministic hash of `(kind, normalised value)`, so the same person
+  gets the same 8-byte ID in every shard and query-time merging is a union by ID — but hot nodes are
+  then split across shards, so `hits`/degree become sums of partial views. Not enabled by default;
+  30 TB at 1.4 MB/s is ~8 months, so it is the only way to finish such a corpus in weeks.
+
+## Limitations
+
+- **Not a person-level resolver.** The graph joins *entities*, not identities. "赵六 born
+  1970" and "赵六 born 1990" remain two branches under one name node unless you add a rule
+  that groups name + ID card into a person vertex. This is deliberate: the requested query
+  ("how many people carry this name, and what do they connect to") works today.
+- **`deg` is a sampled lower bound.** Degree is computed at query time with a cap (300
+  records for a child, 20 k records per expansion, 1.2 k distinct peers for the badge). Hot
+  nodes (a case handler appearing 800 k times) get `≥` semantics; the badge may under-count,
+  it never fabricates.
+- **Record IDs are `u32`** — the ceiling is 4.29 B stored records (≈ 1 TB of text). Beyond
+  that the record-ID width must grow.
+- **Single writer.** Parsing is parallel, landing is serialised by design (redb is
+  single-writer). On one NVMe, 4 workers saturate it; more workers do not help.
+- **B-tree write amplification.** redb costs ~1.5–2× page overhead and double-grows the
+  file; run `compact` after a large import.
+- **One DB per process.** `ingest` and `serve` cannot share a database file (exclusive
+  lock). Serving during an import means importing into a second DB and swapping.
+- **A whole worksheet is loaded into memory.** `calamine` has no streaming reader for
+  xlsx/xlsb, so peak RSS is proportional to the largest single sheet (≈ 10× the
+  uncompressed sheet XML). A 1 GB `.xlsx` can need several GB of RAM — convert such
+  monsters to CSV/TSV with `in2csv` or Excel "Save as CSV" for large-scale ingestion.
+- **Sheet checkpoints are `(sheet, row)`, and resuming re-parses the workbook header.**
+  The offset is exact and the data written before a crash is never re-written (dedup
+  absorbs the overlap), but the container must be opened again from row 0, so the
+  skip-ahead saving is smaller than for text files.
+- **Format auto-detection can guess wrong.** Each file is decided on its own (see above), but a
+  single file that mixes conventions — half the lines labeled `姓名：…`, half pure pipe rows —
+  gets one global decision plus a per-line fallback; the minority style in that file may still be
+  dropped. Split such files, or use `--format regex` with named groups.
+- **Rows yielding fewer than 2 entities are dropped** (`row_from_fields`). A line with only a name
+  and nothing else cannot form an edge, so it is not stored. `scan` shows the count per file.
+- **No access control, no TLS, no audit log.** The HTTP server is meant for a trusted
+  network. PII at this scale is regulated — put it behind auth before exposing it.
+- **10 GB is verified by extrapolation, not by a full run.** The real 3.86 GB files are still
+  blocked by macOS TCC in the development environment; the numbers above are measured on
+  690 MB and scaled linearly.
+
+## Repository layout
+
+```
+src/
+  main.rs          CLI (ingest / serve / stats / query / gen-demo / compact / size-scan)
+  model.rs         entity kinds, flags
+  normalize.rs     full-width, phone, ID checksum, address cleanup
+  parse/           labeled / delimited / sql / regex parsers + header mapping
+  ingest.rs        workers, checkpoints, interning, flush, fingerprint dedup
+  store.rs         redb schema, ID hashing, posting join, prefix search
+  graph.rs         BFS subgraph, node views, search
+  api.rs           axum routes
+  demo.rs          dirty-sample and household-benchmark generators
+web/index.html     single-page canvas force-directed UI (no dependencies)
+docs/              screenshots
+run-real.sh        one-command real-data import
+```
+
+## License
+
+Internal / unlicensed unless stated otherwise.

@@ -1,0 +1,409 @@
+//! CSV / TSV / 竖线等分隔文本解析：有表头按表头，无表头按内容嗅探。
+
+use super::{field_to_entities, map_header, Field};
+use crate::model::RawRow;
+use crate::normalize::norm_text;
+
+pub struct DelimParser {
+    /// 0 = 自动；0xFF = 中文逗号
+    delim: u8,
+    cols: Option<Vec<Field>>,
+    /// 定列/定分隔符之前缓冲的原始行
+    pending: Vec<String>,
+    pending_bytes: usize,
+    /// 定列后统一回放的已解析行
+    replay: Vec<RawRow>,
+}
+
+const WARM_MIN: usize = 8; // 至少攒这么多行再定案
+const WARM_MAX: usize = 40; // 最多攒这么多行
+const WARM_BYTES: usize = 96 * 1024;
+
+impl DelimParser {
+    pub fn new(delim: Option<u8>) -> Self {
+        DelimParser {
+            delim: delim.unwrap_or(0),
+            cols: None,
+            pending: Vec::new(),
+            pending_bytes: 0,
+            replay: Vec::new(),
+        }
+    }
+
+    /// 取出已解析但还没交给调用方的行（预热阶段回放的行）
+    pub fn drain(&mut self) -> Vec<RawRow> {
+        if self.replay.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.replay)
+        }
+    }
+
+    /// 文件读完时调用：把预热缓冲里剩下的行定案并吐出来
+    pub fn finish(&mut self) -> Vec<RawRow> {
+        if self.cols.is_none() && !self.pending.is_empty() {
+            self.decide();
+        }
+        self.drain()
+    }
+
+    fn split_with(delim: u8, line: &str) -> Vec<String> {
+        if delim == 0xFF {
+            return line.split('，').map(|s| s.trim().to_string()).collect();
+        }
+        let d = delim as char;
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_q = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if in_q {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        cur.push('"');
+                        chars.next();
+                    } else {
+                        in_q = false;
+                    }
+                } else {
+                    cur.push(c);
+                }
+            } else if c == '"' {
+                in_q = true;
+            } else if c == d {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            } else {
+                cur.push(c);
+            }
+        }
+        out.push(cur.trim().to_string());
+        out
+    }
+
+    /// 表头行 → 列映射（已知列名 ≥3 且不含身份证/电话形态，避免把数据行当表头）
+    fn header_cols(rows: &[Vec<String>]) -> Option<(Vec<Field>, usize)> {
+        for (idx, r) in rows.iter().take(3).enumerate() {
+            let mapped: Vec<Field> = r.iter().map(|v| map_header(v)).collect();
+            let known = mapped
+                .iter()
+                .filter(|f| !matches!(f, Field::Unknown | Field::Ignore))
+                .count();
+            let data_like = r.iter().filter(|v| looks_like_id(v) || looks_like_phone(v)).count();
+            if known >= 3 && data_like == 0 {
+                return Some((mapped, idx));
+            }
+        }
+        None
+    }
+
+    /// 定分隔符 + 定列：所有候选分隔符各跑一遍，取「切出有效行最多」的那个
+    fn decide(&mut self) {
+        let lines = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        let cands: &[u8] = if self.delim != 0 { &[self.delim] } else { &[b'\t', b',', b'|', b';', 0x01, 0xFF] };
+
+        let mut best: Option<(u8, Vec<Field>, usize, Vec<Vec<String>>, usize)> = None;
+        for &c in cands {
+            let mut rows: Vec<Vec<String>> = Vec::with_capacity(lines.len());
+            for l in &lines {
+                let v = Self::split_with(c, l);
+                if v.len() >= 2 && !v.iter().all(|x| x.is_empty()) {
+                    rows.push(v);
+                }
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let mut skip = 0usize;
+            let cols = match Self::header_cols(&rows) {
+                Some((m, idx)) => {
+                    skip = idx + 1;
+                    m
+                }
+                None => vote_columns(&rows),
+            };
+            let usable = cols.iter().filter(|f| !matches!(f, Field::Unknown | Field::Ignore)).count();
+            if usable < 2 {
+                continue;
+            }
+            let score = rows
+                .iter()
+                .skip(skip)
+                .filter(|v| Self::row_of(&cols, v).is_some())
+                .count();
+            if best.as_ref().map_or(true, |(_, _, s, _, _)| score > *s) {
+                best = Some((c, cols, score, rows, skip));
+            }
+        }
+
+        let Some((c, cols, _score, rows, skip)) = best else {
+            // 没有任何分隔符切得开：这一批只能放弃
+            self.cols = Some(Vec::new());
+            return;
+        };
+        self.delim = c;
+        self.cols = Some(cols.clone());
+        // 表头行必须跳过，否则「姓名」两个字会被当成一个人的名字入库
+        for v in rows.iter().skip(skip) {
+            if let Some(r) = Self::row_of(&cols, v) {
+                self.replay.push(r);
+            }
+        }
+    }
+
+    pub fn feed(&mut self, raw_line: &str) -> Option<RawRow> {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            return None;
+        }
+        if self.cols.is_some() {
+            let vals = Self::split_with(self.delim, line);
+            if vals.len() < 2 {
+                return None;
+            }
+            let cols = self.cols.as_ref().unwrap();
+            return Self::row_of(cols, &vals);
+        }
+
+        // 预热：先攒行，攒够一次定案
+        self.pending_bytes += line.len();
+        self.pending.push(line.to_string());
+        if self.pending.len() >= WARM_MAX || self.pending_bytes >= WARM_BYTES {
+            self.decide();
+            return None;
+        }
+        if self.pending.len() >= WARM_MIN {
+            // 早期就能稳定切出大半行，就别再等了
+            let lines = self.pending.clone();
+            let cand = Self::trial(&lines);
+            if cand >= self.pending.len() * 3 / 4 {
+                self.decide();
+            }
+        }
+        None
+    }
+
+    /// 试跑一遍，返回「按最佳候选能切出的有效行数」
+    fn trial(lines: &[String]) -> usize {
+        let mut best = 0usize;
+        for &c in &[b'\t', b',', b'|', b';', 0x01, 0xFF] {
+            let mut rows = Vec::new();
+            for l in lines {
+                let v = Self::split_with(c, l);
+                if v.len() >= 2 {
+                    rows.push(v);
+                }
+            }
+            if rows.len() * 2 < lines.len() {
+                continue;
+            }
+            let cols = match Self::header_cols(&rows) {
+                Some((m, _)) => m,
+                None => vote_columns(&rows),
+            };
+            let usable = cols.iter().filter(|f| !matches!(f, Field::Unknown | Field::Ignore)).count();
+            if usable < 2 {
+                continue;
+            }
+            let n = rows.iter().filter(|v| Self::row_of(&cols, v).is_some()).count();
+            best = best.max(n);
+        }
+        best
+    }
+
+    fn row_of(cols: &[Field], vals: &[String]) -> Option<RawRow> {
+        if cols.is_empty() {
+            return None;
+        }
+        let mut ents = Vec::with_capacity(vals.len());
+        for (i, v) in vals.iter().enumerate() {
+            let f = cols.get(i).copied().unwrap_or(Field::Unknown);
+            field_to_entities(f, v, &mut ents);
+        }
+        if ents.len() < 2 {
+            return None;
+        }
+        Some(RawRow { ents, src: 0 })
+    }
+}
+
+fn looks_like_id(v: &str) -> bool {
+    let t = norm_text(v);
+    // 15 位（老身份证）、18 位（现行）是标准，但真实语料里常见被拼上前缀/后缀、
+    // 或直接是 19–20 位的脏数据。只认 15/18 会让整列被判成 Unknown，整列的人全部丢掉，
+    // 这比「多认一点」的代价大得多，所以放宽到 14–22 位。
+    let n = t.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    (14..=22).contains(&n) && t.chars().any(|c| c.is_ascii_digit())
+}
+
+fn looks_like_phone(v: &str) -> bool {
+    let t = norm_text(v);
+    let d = t.chars().filter(|c| c.is_ascii_digit()).count();
+    let other: usize = t.chars().filter(|c| !c.is_ascii_digit() && !matches!(c, '-' | '+' | ' ')).count();
+    other == 0 && (7..=12).contains(&d) && !t.starts_with('0') || (11..=13).contains(&d) && t.starts_with('0')
+}
+
+fn looks_like_addr(v: &str) -> bool {
+    ["省", "市", "区", "县", "路", "街", "巷", "号", "小区", "苑", "栋", "单元", "室", "村", "镇"]
+        .iter()
+        .filter(|k| v.contains(*k))
+        .count()
+        >= 2
+}
+
+fn looks_like_postal(v: &str) -> bool {
+    let t = norm_text(v);
+    t.len() == 6 && t.chars().all(|c| c.is_ascii_digit()) && !t.starts_with('0')
+}
+
+fn field_from_index(i: usize) -> Field {
+    match i {
+        0 => Field::Name,
+        1 => Field::Family,
+        2 => Field::IdCard,
+        3 => Field::Phone,
+        4 => Field::AddrHome,
+        5 => Field::AddrWork,
+        6 => Field::Postal,
+        7 => Field::Agent,
+        8 => Field::Ignore,
+        _ => Field::Unknown,
+    }
+}
+
+/// 多行投票定列：每列取「出现最多的非 Unknown 类型」
+pub(crate) fn vote_columns(rows: &[Vec<String>]) -> Vec<Field> {
+    let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(width);
+    for i in 0..width {
+        let mut counts: [u32; 10] = [0; 10];
+        for r in rows {
+            if let Some(v) = r.get(i) {
+                if v.trim().is_empty() {
+                    continue;
+                }
+                let f = sniff_columns(std::slice::from_ref(v))
+                    .first()
+                    .copied()
+                    .unwrap_or(Field::Unknown);
+                counts[f as usize] += 1;
+            }
+        }
+        let (best_i, best_n) = counts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != Field::Unknown as usize)
+            .max_by_key(|(_, n)| **n)
+            .map(|(i, n)| (i, *n))
+            .unwrap_or((Field::Unknown as usize, 0));
+        let total: u32 = counts.iter().sum();
+        // 命中率过低（< 40%）说明这列类型不稳定，宁可不认
+        let f = if best_n == 0 || (best_n as f64) < total as f64 * 0.4 {
+            Field::Unknown
+        } else {
+            field_from_index(best_i)
+        };
+        out.push(f);
+    }
+    out
+}
+
+pub(crate) fn sniff_columns(vals: &[String]) -> Vec<Field> {
+    let mut out = vec![Field::Unknown; vals.len()];
+    let mut name_seen = false;
+    for (i, v) in vals.iter().enumerate() {
+        let v = v.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("null") {
+            continue;
+        }
+        if looks_like_id(v) {
+            out[i] = Field::IdCard;
+        } else if looks_like_addr(v) {
+            out[i] = Field::AddrHome;
+        } else if looks_like_postal(v) {
+            out[i] = Field::Postal;
+        } else if looks_like_phone(v) {
+            out[i] = Field::Phone;
+        } else {
+            let cjk = v.chars().filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c)).count();
+            let len = v.chars().count();
+            let digits = v.chars().filter(|c| c.is_ascii_digit()).count();
+            // 姓名：2–4 个汉字；也接受「1 个汉字 + 少量数字/字母」（导出系统会给重名加序号，
+            // 如 张0 / 张1 / 赵六2），否则这类列会整列判成 Unknown。
+            if (cjk >= 2 && len <= 4) || (cjk >= 1 && len <= 6 && digits + len - cjk <= 3) {
+                if !name_seen {
+                    out[i] = Field::Name;
+                    name_seen = true;
+                } else if cjk >= 2 && len <= 12 {
+                    out[i] = Field::Family;
+                }
+            } else if cjk >= 2 && len <= 12 {
+                out[i] = Field::Family;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Kind;
+
+    #[test]
+    fn csv_with_header() {
+        let mut p = DelimParser::new(None);
+        assert!(p.feed("姓名,家庭成员,身份证,电话,地址,邮编,经办人").is_none());
+        assert!(p
+            .feed("张三,李四,510108199712200260,18200000009,四川省成都市金牛区示例大道北段1号样板里10栋6单元123室,610090,王五")
+            .is_none());
+        let rows = p.finish();
+        assert_eq!(rows.len(), 1, "表头要跳过，数据行要留下");
+        let kinds: Vec<Kind> = rows[0].ents.iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&Kind::IdCard), "身份证没进来: {:?}", kinds);
+        assert!(kinds.contains(&Kind::Name));
+        assert!(kinds.contains(&Kind::Phone));
+        assert!(kinds.contains(&Kind::Address));
+        // 表头文字不能变成人名
+        assert!(!rows[0].ents.iter().any(|e| e.raw == "姓名" || e.raw == "家庭成员"));
+    }
+
+    #[test]
+    fn prose_first_line_then_pipe() {
+        // 首行是说明文字、没有分隔符：不能因为首行就把整份文件判成逗号
+        let mut p = DelimParser::new(None);
+        assert!(p.feed("本文件为2023年社区登记数据，请勿外传").is_none());
+        let mut rows = Vec::new();
+        for i in 0..10 {
+            let line = format!("四川省成都市金牛区天府大道北段{i}号|王小明|1390000{i:04}|5101041990030782{i:02}");
+            if let Some(r) = p.feed(&line) {
+                rows.push(r);
+            }
+            rows.extend(p.drain());
+        }
+        rows.extend(p.finish());
+        assert_eq!(rows.len(), 10);
+        assert!(rows.iter().any(|r| r.ents.iter().any(|e| e.raw == "王小明")));
+    }
+
+    #[test]
+    fn column_order_phone_first() {
+        // 列序不是「姓名在前」也要认对：电话,姓名,身份证
+        let mut p = DelimParser::new(None);
+        let mut rows = Vec::new();
+        for i in 0..10 {
+            let line = format!("1391111{i:04},赵六,5101051991010112{i:02}");
+            if let Some(r) = p.feed(&line) {
+                rows.push(r);
+            }
+            rows.extend(p.drain());
+        }
+        rows.extend(p.finish());
+        assert_eq!(rows.len(), 10);
+        let kinds: Vec<Kind> = rows[0].ents.iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&Kind::Phone));
+        assert!(kinds.contains(&Kind::IdCard));
+        assert!(rows[0].ents.iter().any(|e| e.kind == Kind::Name && e.raw == "赵六"));
+    }
+}
