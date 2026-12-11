@@ -27,12 +27,12 @@ jobs:
             name: linux-x86_64
             ext: ""
             fmt: tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             name: macos-arm64
             ext: ""
             fmt: tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             name: macos-x86_64
             ext: ""
@@ -82,14 +82,17 @@ jobs:
 
           完整用法见 README.md / README.zh-CN.md
           EOF
+          # 注意：$GITHUB_ENV 只对后续 step 生效，本 step 内必须用普通变量
+          ASSET=""
           if [ "${{ matrix.fmt }}" = "zip" ]; then
-            tar -a -c -f "${STAGE}.zip" "$STAGE"
-            echo "ASSET=${STAGE}.zip" >> "$GITHUB_ENV"
+            ASSET="${STAGE}.zip"
+            tar -a -c -f "$ASSET" "$STAGE"
           else
-            tar czf "${STAGE}.tar.gz" "$STAGE"
-            echo "ASSET=${STAGE}.tar.gz" >> "$GITHUB_ENV"
+            ASSET="${STAGE}.tar.gz"
+            tar czf "$ASSET" "$STAGE"
           fi
-          ls -lh "${ASSET}"
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+          ls -lh "$ASSET"
 
       - uses: actions/upload-artifact@v4
         with:
