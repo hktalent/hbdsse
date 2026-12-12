@@ -1,6 +1,6 @@
 # Storage v2: prefix-trie on disk, edges for free
 
-**Status:** design, measured on real shapes, not implemented yet.
+**Status:** implemented in `src/seg.rs` (`build` / `serve --seg` / `query --seg`). Measured on 203 MB / 2 M rows: 73.4 MB on disk (0.36×), 19.2 s, no exclusive lock.
 **Target:** TB-scale corpora without the redb cliff, ~3× smaller than the raw text, sequential-only writes.
 
 ## The question this answers
