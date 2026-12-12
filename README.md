@@ -496,6 +496,37 @@ node), which does save a random write per existing entity per batch, but in isol
 roughly a rounding error — the earlier "2.3 MB/s" swings were contaminated by a concurrent import on
 the same disk.
 
+### The cliff: when the database gets bigger than RAM
+
+There is a hard knee, and it is worth knowing before you import 10 GB. redb commits by walking every
+dirty page and rewriting its checksum. As long as the page cache holds the dirty set that is nearly
+free. Once the database outgrows the cache, those pages have been evicted, so the commit has to
+`pread` them back — a stack sample of a 17 GB database on a 32 GB machine showed 2 582 samples in
+`pread` against 739 in `pwrite`, all inside `WriteTransaction::commit`. Throughput collapsed from
+1.3 MB/s to **0.2 MB/s**, and it keeps sliding as the file grows.
+
+Measured on a deliberately cache-starved database (325 MB file, `PII_CACHE_MB=128`), batch size
+behaves exactly as the model predicts:
+
+| `--batch` | throughput |
+|---|---|
+| 500 000 | 16 551 rows/s |
+| 50 000 | 18 852 rows/s |
+| 10 000 | 5 379 rows/s |
+
+So a batch must be **big enough to amortise the commit, small enough that its dirty pages still fit
+in cache**. That is why `--batch` now defaults to `0` = auto: `cache_MB × 12`, clamped to
+20 000–1 000 000 rows (8 GB cache → 96 000 rows). `ingest` also prints a loud warning when the
+database file passes 60 % of the cache, with the four things that actually help.
+
+What helps, in order:
+
+1. **Free the RAM.** A 9 GB virtual machine plus browsers turned an 8 GB cache into 3.8 GB resident.
+2. **Keep each database smaller than the cache.** Split the corpus into several databases of
+   ≤ cache size, import each at full speed, and query them side by side.
+3. **`PII_CACHE_MB=<free RAM − 4 GB>`.**
+4. **Change the write path** (the sort-based build below). Everything else is ±15 %.
+
 Consequences:
 
 - More readers do nothing. `--per-disk 1|2|4` measured identical for a single large file.

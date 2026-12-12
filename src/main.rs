@@ -46,8 +46,8 @@ enum Cmd {
         /// 断点落盘间隔（秒）
         #[arg(long, default_value_t = 5)]
         ckpt_secs: u64,
-        /// 每批落盘阈值（键数量）
-        #[arg(long, default_value_t = 200_000)]
+        /// 每批落盘阈值（行数）。0 = 按页缓存自动算（推荐）
+        #[arg(long, default_value_t = 0)]
         batch: usize,
         /// 只导前 N 条，调试用
         #[arg(long)]
@@ -178,6 +178,17 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Ingest { db, input, format, pattern, workers, per_disk, ckpt_secs, batch, limit, resume, durable_immediate, reset } => {
+            let batch = if batch == 0 {
+                let b = crate::store::auto_batch_rows();
+                println!(
+                    "批大小：自动 {} 行（页缓存 {} MB）",
+                    b,
+                    crate::store::cache_mb()
+                );
+                b
+            } else {
+                batch
+            };
             // 先确认「真的能读到文件」，再决定要不要清库。
             // 否则路径写错或没权限时，--reset 会先把旧库删掉，然后读不到任何东西，白删一次。
             let files = match ingest::collect_files(&input) {

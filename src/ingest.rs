@@ -119,6 +119,25 @@ pub fn run(opts: IngestOpts) -> Result<Summary> {
     let store = crate::store::Store::open(&opts.db)?;
     let db = Arc::new(store.db);
 
+    // 库比页缓存还大的时候，redb 在 commit 阶段要把脏页从磁盘读回来算校验和，
+    // 速度会从一个正常值掉到 1/5~1/10（实测 17 GB 库 + 3.8 GB 常驻 → 0.2 MB/s）。
+    // 这种事必须显式喊出来，否则只会看到「莫名其妙越来越慢」。
+    let db_bytes = std::fs::metadata(opts.db.join("graph.redb"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let cap = crate::store::cache_mb() as u64 * 1024 * 1024;
+    if cap > 0 && db_bytes > cap * 6 / 10 {
+        let gb = |b: u64| b as f64 / 1e9;
+        eprintln!(
+            "⚠️  库 {:.1} GB 已经接近/超过页缓存 {:.1} GB，commit 会反复把脏页读回来，速度会掉一个量级。",
+            gb(db_bytes),
+            gb(cap)
+        );
+        eprintln!("   现在能做的：① 关掉其它吃内存的程序（虚拟机、浏览器、编辑器），让缓存真正装得下库；");
+        eprintln!("   ② PII_CACHE_MB=<可用内存-4G> 重跑；③ 把语料按目录分成几个 ≤ 缓存大小的库分别导；");
+        eprintln!("   ④ 根治要把落库方式换成「先排序再建索引」（见 README 的 Where the time actually goes）。");
+    }
+
     let files = collect_files(&opts.inputs)?;
     if files.is_empty() {
         anyhow::bail!("没有找到输入文件: {:?}", opts.inputs);

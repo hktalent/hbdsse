@@ -189,10 +189,7 @@ impl Store {
             .with_context(|| format!("创建数据库目录失败: {}", path.display()))?;
         // 缓存越大，B 树页的重复读写越少（导入时热点实体反复被改）。
         // 默认取物理内存的 1/4，夹在 512MB–8GB 之间；PII_CACHE_MB 可覆盖。
-        let cache_mb: usize = std::env::var("PII_CACHE_MB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(default_cache_mb);
+        let cache_mb: usize = cache_mb();
         let mut builder = Database::builder();
         builder.set_cache_size(cache_mb * 1024 * 1024);
         let db = builder.create(path.join("graph.redb"))?;
@@ -520,6 +517,20 @@ fn hits_from_postm(pm: &redb::ReadOnlyTable<&[u8], &[u8]>, id: u64) -> Option<u6
     let chunk = u16::from_be_bytes([b[0], b[1]]) as u64;
     let fill = u16::from_be_bytes([b[2], b[3]]) as u64;
     Some(chunk * POST_CHUNK as u64 + fill)
+}
+
+/// 当前生效的页缓存（MB）：PII_CACHE_MB 优先，否则按物理内存算。
+pub fn cache_mb() -> usize {
+    std::env::var("PII_CACHE_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(default_cache_mb)
+}
+
+/// 一批多少行才合适：一批改动的脏页必须装得下页缓存，否则 commit 会把脏页从磁盘读回来算校验和，
+/// 速度掉一个数量级。一行大约碰 5 个页（4KB），所以 rows ≈ 缓存MB × 1024 × 1024 / (4 × 5 × 4096)。
+pub fn auto_batch_rows() -> usize {
+    (cache_mb().saturating_mul(12)).clamp(20_000, 1_000_000)
 }
 
 /// 默认页缓存：物理内存的 1/4，夹在 512MB–8GB。redb 的缓存是它自己管的页表，
