@@ -1732,6 +1732,132 @@ pub struct SegDb {
     files: Vec<String>,
 }
 
+/// 记录表游标：1MB 一块按需读，按记录号前进或跳转
+struct RefCursor<'a> {
+    db: &'a SegDb,
+    buf: Vec<u8>,
+    p: usize,
+    /// buf[0] 在文件里的绝对偏移
+    start_abs: u64,
+    /// 下一次从文件读的位置
+    read_pos: u64,
+    /// 当前组（buf[p] 起）的记录号；pending_delta=false 表示这个记录号来自 refs.idx 锚点
+    cur_rec: u64,
+    pending_delta: bool,
+    eof: bool,
+    /// 已经从这个文件读了多少字节（用于在"顺序扫"和"按锚点跳"之间做预算）
+    bytes_read: u64,
+}
+
+impl<'a> RefCursor<'a> {
+    fn new(db: &'a SegDb, rec: u32) -> Self {
+        let (off, rec0) = db.ref_anchor(rec);
+        RefCursor {
+            db,
+            buf: Vec::new(),
+            p: 0,
+            start_abs: off,
+            read_pos: off,
+            cur_rec: rec0,
+            pending_delta: false,
+            eof: false,
+            bytes_read: 0,
+        }
+    }
+
+    fn reset(&mut self, rec: u32) {
+        let (off, rec0) = self.db.ref_anchor(rec);
+        self.buf.clear();
+        self.p = 0;
+        self.start_abs = off;
+        self.read_pos = off;
+        self.cur_rec = rec0;
+        self.pending_delta = false;
+        self.eof = false;
+        self.bytes_read = 0;
+    }
+
+    fn fill(&mut self) -> Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        // 64KB 一块：一次跳转只碰 64KB，而不是 1MB
+        let mut chunk = vec![0u8; 1 << 16];
+        let n = self.db.refs.read_at(&mut chunk, self.read_pos)?;
+        if n == 0 {
+            self.eof = true;
+            return Ok(false);
+        }
+        self.read_pos += n as u64;
+        self.bytes_read += n as u64;
+        self.buf.extend_from_slice(&chunk[..n]);
+        Ok(true)
+    }
+
+    /// 解出一组：(该组的记录号, 实体列表)。文件读完返回 None
+    fn next_group(&mut self) -> Result<Option<(u64, Vec<(u8, u32)>)>> {
+        loop {
+            let mut q = self.p;
+            let parsed = (|| -> Option<(u64, Vec<(u8, u32)>, usize)> {
+                let d = get_vu_ck(&self.buf, &mut q)?;
+                if q >= self.buf.len() {
+                    return None;
+                }
+                let cnt = self.buf[q] as usize;
+                q += 1;
+                let mut ents = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let k = *self.buf.get(q)?;
+                    q += 1;
+                    let idx = get_vu_ck(&self.buf, &mut q)?;
+                    ents.push((k, idx as u32));
+                }
+                Some((d, ents, q))
+            })();
+            match parsed {
+                Some((d, ents, q2)) => {
+                    if self.pending_delta {
+                        self.cur_rec += d;
+                    } else {
+                        self.pending_delta = true;
+                    }
+                    self.p = q2;
+                    if self.p > (4 << 20) {
+                        self.buf.drain(..self.p);
+                        self.start_abs += self.p as u64;
+                        self.p = 0;
+                    }
+                    return Ok(Some((self.cur_rec, ents)));
+                }
+                None => {
+                    if !self.fill()? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_at(&mut self, rec: u32) -> Result<Vec<(u8, u32)>> {
+        let t = rec as u64;
+        // 目标往回跳，或离得太远（>4096 组），直接按锚点重定位
+        if t < self.cur_rec || t - self.cur_rec > 4096 {
+            self.reset(rec);
+        }
+        loop {
+            let Some((r, ents)) = self.next_group()? else {
+                return Ok(Vec::new());
+            };
+            if r == t {
+                return Ok(ents);
+            }
+            if r > t {
+                return Ok(Vec::new());
+            }
+        }
+    }
+}
+
 /// 指向"当前生效的那一代"的文件名。build 写完新的一代后原子替换它，
 /// 正在跑的 serve 仍然拿着旧一代的文件句柄（unix 下 unlink 也不影响已打开的文件），
 /// 于是「边导入边服务」不需要停机，也不会读到写了一半的数据。
@@ -2007,83 +2133,51 @@ impl SegDb {
         }
     }
 
-    /// 顺序读若干条记录（recs 必须升序）
+    /// 读若干条记录（recs 升序）。两种策略按代价选：
+    /// - 命中少、跨度大（身份证/手机号）：按 refs.idx 锚点逐个跳，4 次命中只碰几次 64KB
+    /// - 命中多、跨度小（邮编/常见地址）：从第一个锚点顺序扫一遍，比跳 2 万次便宜得多
+    /// 以前固定"一个大窗口一次读完"，跨度超过 256MB 就直接返回空 ——
+    /// 表现正是"查身份证没有任何关联数据"。
     fn read_records(&self, recs: &[u32]) -> Result<Vec<Vec<(u8, u32)>>> {
-        if recs.is_empty() {
-            return Ok(Vec::new());
+        let n = recs.len();
+        let mut out: Vec<Vec<(u8, u32)>> = vec![Vec::new(); n];
+        if n == 0 {
+            return Ok(out);
         }
-        let (off0, rec0) = self.ref_anchor(recs[0]);
-        let mut size: u64 = 1 << 18;
-        loop {
-            let mut buf = vec![0u8; size as usize];
-            let got = self.refs.read_at(&mut buf, off0)?;
-            buf.truncate(got);
-            let eof = (got as u64) < size;
-            let (out, done) = self.scan_recs(&buf, rec0, recs);
-            if done || eof {
-                return Ok(out);
+        let span = (recs[n - 1] as u64).saturating_sub(recs[0] as u64);
+        let jump_cost = (n as u64).saturating_mul(1 << 16);
+        let seq_cost = span.saturating_mul(24);
+        if jump_cost <= seq_cost {
+            let mut cur = RefCursor::new(self, recs[0]);
+            for (i, &r) in recs.iter().enumerate() {
+                out[i] = cur.read_at(r)?;
             }
-            size = size.saturating_mul(4);
-            if size > (1u64 << 28) {
-                return Ok(Vec::new());
-            }
+            return Ok(out);
         }
-    }
 
-    /// 从缓冲区里顺序解码记录组，挑出 targets 指定的记录
-    fn scan_recs(
-        &self,
-        buf: &[u8],
-        rec0: u64,
-        targets: &[u32],
-    ) -> (Vec<Vec<(u8, u32)>>, bool) {
-        let mut out: Vec<Vec<(u8, u32)>> = Vec::with_capacity(targets.len());
-        let mut p = 0usize;
-        let mut cur = rec0;
-        let mut first = true;
-        let mut want = 0usize;
-        loop {
-            if want >= targets.len() {
-                return (out, true);
-            }
-            if p >= buf.len() {
-                return (out, false);
-            }
-            let Some(d) = get_vu_ck(buf, &mut p) else {
-                return (out, false);
-            };
-            // 窗口起点那一组的记录号已经从 refs.idx 拿到了，不能再加一次它的增量
-            if first {
-                first = false;
-            } else {
-                cur += d;
-            }
-            if p >= buf.len() {
-                return (out, false);
-            }
-            let n = buf[p] as usize;
-            p += 1;
-            let mut ents = Vec::with_capacity(n);
-            for _ in 0..n {
-                if p >= buf.len() {
-                    return (out, false);
+        // 顺序扫：预算 768MB，超了就把剩下的改成跳读
+        let budget: u64 = 64 << 20;
+        let mut cur = RefCursor::new(self, recs[0]);
+        let mut i = 0usize;
+        while i < n {
+            if cur.bytes_read > budget {
+                let mut c2 = RefCursor::new(self, recs[i]);
+                while i < n {
+                    out[i] = c2.read_at(recs[i])?;
+                    i += 1;
                 }
-                let k = buf[p];
-                p += 1;
-                let Some(idx) = get_vu_ck(buf, &mut p) else {
-                    return (out, false);
-                };
-                ents.push((k, idx as u32));
+                break;
             }
-            while want < targets.len() && (targets[want] as u64) < cur {
-                out.push(Vec::new());
-                want += 1;
+            let Some((r, ents)) = cur.next_group()? else { break };
+            while i < n && (recs[i] as u64) < r {
+                i += 1;
             }
-            if want < targets.len() && targets[want] as u64 == cur {
-                out.push(ents);
-                want += 1;
+            if i < n && recs[i] as u64 == r {
+                out[i] = ents;
+                i += 1;
             }
         }
+        Ok(out)
     }
 
     pub fn record(&self, rec: u32) -> Result<Vec<(u8, u32)>> {
@@ -2178,6 +2272,8 @@ impl SegDb {
     }
 
     pub fn deg_of(&self, id: u64, cap: usize) -> Result<([u32; KIND_COUNT], bool)> {
+        // 度数只用来给前端判断"这个节点还值不值得点开"，不需要精确到个位数
+
         let (counts, _, capped) = self.co_occur(id, cap)?;
         let mut deg = [0u32; KIND_COUNT];
         for (pid, _) in counts.iter().take(1200) {
@@ -2195,7 +2291,8 @@ impl SegDb {
         per_kind: usize,
         scan_cap: usize,
     ) -> Result<(std::collections::HashMap<u8, Vec<Neighbor>>, u32)> {
-        let (counts, scanned, _) = self.co_occur(id, scan_cap)?;
+        let (counts, _scanned, _) = self.co_occur(id, scan_cap)?;
+        let total = counts.len() as u32;
         let mut bucket: std::collections::HashMap<u8, Vec<(u64, u32)>> = Default::default();
         let mut pairs: Vec<(u64, u32)> = counts.into_iter().collect();
         pairs.sort_by(|a, b| b.1.cmp(&a.1));
@@ -2210,7 +2307,12 @@ impl SegDb {
             let mut out = Vec::with_capacity(list.len());
             for (pid, w) in list {
                 let Some(rec) = self.rec_of(pid) else { continue };
-                let (deg, capped) = self.deg_of(pid, 300)?;
+                // 这里过去对每个邻居都跑一次 co_occur 求精确度数，
+                // 展开 3 层时要跑上万次，一次查询两分钟。度数只用于前端判断
+                // "还要不要点开"，用记录数近似即可；点开时再算精确值。
+                let mut deg = [0u32; KIND_COUNT];
+                deg[rec.kind as usize] = rec.hits.min(u32::MAX as u64) as u32;
+                let capped = false;
                 out.push(Neighbor {
                     id: pid,
                     kind: rec.kind,
@@ -2225,7 +2327,7 @@ impl SegDb {
             }
             groups.insert(kind, out);
         }
-        Ok((groups, scanned as u32))
+        Ok((groups, total))
     }
 
     pub fn neighbors(

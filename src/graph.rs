@@ -199,8 +199,8 @@ pub fn subgraph(store: &dyn GraphStore, seeds: &[u64], depth: u32, fanout: usize
         }
         // 按类型分组取候选（每类取权重最高的若干），再轮转挑选，
         // 避免「经办人 / 邮编」这种弱关联把姓名、电话、地址挤掉
-        let (by_kind, _scanned) = store.neighbors_grouped(id, fanout, 20_000)?;
-        let total = nodes.iter().find(|x| x.id == hex(id)).map(|x| x.deg).unwrap_or(0);
+        let (by_kind, total_neighbors) = store.neighbors_grouped(id, fanout, 4_000)?;
+        let total = total_neighbors as usize;
         let mut picked: Vec<crate::store::Neighbor> = Vec::with_capacity(fanout);
         let mut depth_i = 0usize;
         'outer: while picked.len() < fanout {
