@@ -310,38 +310,101 @@ fn field_from_index(i: usize) -> Field {
 }
 
 /// 多行投票定列：每列取「出现最多的非 Unknown 类型」
+/// 按整列多数投票判定列类型（表头缺失或表头认不出时用）。
+/// 唯一的实现：表格和文本都走它，避免两套阈值得出不同结论。
 pub(crate) fn vote_columns(rows: &[Vec<String>]) -> Vec<Field> {
     let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    let mut out = Vec::with_capacity(width);
-    for i in 0..width {
-        let mut counts: [u32; 10] = [0; 10];
-        for r in rows {
-            if let Some(v) = r.get(i) {
-                if v.trim().is_empty() {
-                    continue;
+    sniff_columns_voted(rows, width)
+}
+
+/// 像不像一个「人名」（用于没有表头、只能靠内容判列的场景）。
+///
+/// 关键是否定词表：漏了它，`工作单位` 列里的「青羊分局」「金牛分局」会被判成姓名，
+/// 于是查某个手机号会冒出两个"姓名"——一个真的、一个单位名。
+pub(crate) fn looks_like_person_name(v: &str) -> bool {
+    let t = v.trim();
+    if t.is_empty() {
+        return false;
+    }
+    // 组织机构 / 状态 / 备注 的常见尾巴，命中就不当人名
+    const NOT_NAME: [&str; 42] = [
+        "分局", "派出所", "公安局", "公安", "公司", "集团", "银行", "医院", "学校", "学院", "大学",
+        "中心", "街道", "社区", "委员", "政府", "法院", "检察", "支队", "大队", "中队", "工厂",
+        "营业", "网点", "物业", "超市", "市场", "管理", "服务", "已", "未", "无", "注销", "死亡",
+        "迁", "空挂", "备注", "不详", "未知", "待核", "核查", "正常",
+    ];
+    if NOT_NAME.iter().any(|k| t.contains(k)) {
+        return false;
+    }
+    if looks_like_addr(t) {
+        return false;
+    }
+    let cjk = cjk_count(t);
+    let len = t.chars().count();
+    let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
+    let other = len - cjk - digits;
+    // 2–9 个汉字；也接受「1 个汉字 + ≤3 位序号」——导出系统会给重名加后缀（张0 / 张1），
+    // 少了这一条，整列 张0…张199999 会被判成非人名，姓名整列消失。
+    if other != 0 || digits > 3 {
+        return false;
+    }
+    (2..=9).contains(&cjk) || (cjk == 1 && digits >= 1)
+}
+
+/// 按整列多数投票判定列类型（用于表头缺失/表头认不出的列）。
+/// 单个单元格去猜是错的：任何 2–4 个汉字的值都会变成"姓名"。
+pub(crate) fn sniff_columns_voted(sample: &[Vec<String>], width: usize) -> Vec<Field> {
+    let mut out = vec![Field::Unknown; width];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut vals: Vec<&str> = Vec::new();
+        for row in sample {
+            if let Some(v) = row.get(i) {
+                let v = v.trim();
+                if !v.is_empty() && !v.eq_ignore_ascii_case("null") {
+                    vals.push(v);
                 }
-                let f = sniff_columns(std::slice::from_ref(v))
-                    .first()
-                    .copied()
-                    .unwrap_or(Field::Unknown);
-                counts[f as usize] += 1;
             }
         }
-        let (best_i, best_n) = counts
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != Field::Unknown as usize)
-            .max_by_key(|(_, n)| **n)
-            .map(|(i, n)| (i, *n))
-            .unwrap_or((Field::Unknown as usize, 0));
-        let total: u32 = counts.iter().sum();
-        // 命中率过低（< 40%）说明这列类型不稳定，宁可不认
-        let f = if best_n == 0 || (best_n as f64) < total as f64 * 0.4 {
-            Field::Unknown
-        } else {
-            field_from_index(best_i)
-        };
-        out.push(f);
+        if vals.is_empty() {
+            continue;
+        }
+        let n = vals.len() as f64;
+        let mut idc = 0usize;
+        let mut ph = 0usize;
+        let mut addr = 0usize;
+        let mut postal = 0usize;
+        let mut name = 0usize;
+        for v in &vals {
+            if looks_like_id(v) {
+                idc += 1;
+            } else if looks_like_addr(v) {
+                addr += 1;
+            } else if looks_like_postal(v) {
+                postal += 1;
+            } else if looks_like_phone(v) {
+                ph += 1;
+            } else if looks_like_person_name(v) {
+                name += 1;
+            }
+        }
+        // 姓名列要求更高的纯度：宁可判成 Unknown（丢掉），也不能把单位/备注当人名
+        let cand = [
+            (Field::IdCard, idc, 0.6),
+            (Field::Phone, ph, 0.6),
+            (Field::AddrHome, addr, 0.6),
+            (Field::Postal, postal, 0.6),
+            (Field::Name, name, 0.8),
+        ];
+        let mut best: Option<(Field, f64)> = None;
+        for (f, c, thr) in cand {
+            let r = c as f64 / n;
+            if c > 0 && r >= thr && best.map(|(_, br)| r > br).unwrap_or(true) {
+                best = Some((f, r));
+            }
+        }
+        if let Some((f, _)) = best {
+            *slot = f;
+        }
     }
     out
 }
@@ -368,7 +431,7 @@ pub(crate) fn sniff_columns(vals: &[String]) -> Vec<Field> {
             let digits = v.chars().filter(|c| c.is_ascii_digit()).count();
             // 姓名：2–4 个汉字；也接受「1 个汉字 + 少量数字/字母」（导出系统会给重名加序号，
             // 如 张0 / 张1 / 赵六2），否则这类列会整列判成 Unknown。
-            if (cjk >= 2 && len <= 4) || (cjk >= 1 && len <= 6 && digits + len - cjk <= 3) {
+            if looks_like_person_name(v) {
                 if !name_seen {
                     out[i] = Field::Name;
                     name_seen = true;
@@ -390,6 +453,32 @@ pub(crate) fn sniff_columns(vals: &[String]) -> Vec<Field> {
 mod tests {
     use super::*;
     use crate::model::Kind;
+
+    #[test]
+    fn person_name_vetoes_orgs_and_status() {
+        // 单位 / 状态 / 备注 绝不能当成人名
+        for bad in ["青羊分局", "金牛分局", "成都市公安局", "XX科技有限公司", "已迁移", "注销", "备注", "四川省成都市青羊区示例路1号"] {
+            assert!(!looks_like_person_name(bad), "{bad} 不该判成人名");
+        }
+        // 正常姓名、少数民族长名、导出系统加的序号后缀，都要认
+        for good in ["张伟", "李娜", "欧阳娜娜", "阿卜杜拉买买提", "张0", "赵六2"] {
+            assert!(looks_like_person_name(good), "{good} 应该判成人名");
+        }
+    }
+
+    #[test]
+    fn vote_columns_does_not_tag_org_column_as_name() {
+        let rows: Vec<Vec<String>> = vec![
+            vec!["张伟".into(), "青羊分局".into(), "13900001234".into()],
+            vec!["李娜".into(), "金牛分局".into(), "13900005678".into()],
+            vec!["欧阳娜娜".into(), "武侯分局".into(), "13900009999".into()],
+        ];
+        let cols = vote_columns(&rows);
+        assert_eq!(cols[0], Field::Name);
+        assert_ne!(cols[1], Field::Name, "单位列不能判成姓名");
+        assert_ne!(cols[1], Field::Family);
+        assert_eq!(cols[2], Field::Phone);
+    }
 
     #[test]
     fn csv_with_header() {

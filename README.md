@@ -401,6 +401,40 @@ such files to a local temp dir and parses them from local disk** — but as a pi
   files in place — you can switch `--stage` back and forth between runs on the same corpus.
 - For inputs already on a local SSD, `auto` stages nothing: the copy would only add I/O.
 
+### One row must be one person
+
+A phone number must lead to exactly the names on its own row. The old code decided each cell's
+type **on its own**, so any 2–4 character Chinese value became a "name" — a `工作单位` column
+holding `青羊分局` / `金牛分局` produced a second, fake person on every row, and querying that
+row's phone returned two names.
+
+Column type is now decided **per column, by majority vote over a 200-row sample**:
+
+- A header the parser recognises wins (xls/xlsx header row, `CREATE TABLE` columns, CSV header).
+- Columns the header does not explain are voted on: ≥50 % of values must look like an ID card /
+  phone / address / postal code; **≥80 % must look like a person name**.
+- The name test rejects organisation and status values (`分局 派出所 公司 银行 医院 学校 中心
+  街道 社区 已 未 注销 死亡 迁 备注 …`) and long text, while still accepting 2–9 CJK characters,
+  ethnic-minority names (`阿卜杜拉买买提`) and export suffixes (`张0`, `赵六2`).
+- A column that cannot be typed is **dropped** rather than guessed. The only exception: if a row
+  ends up with no name at all, one name-looking cell from an untyped column is used.
+- Text/CSV files and SQL dumps **without** `CREATE TABLE` use the same vote, so all three input
+  formats type columns the same way.
+
+To see it for one file, row by row (each line should contain exactly one name):
+
+```bash
+./target/release/pii-graph scan --input /path/to/sample.xls --show 20
+```
+
+```
+   L1     name=张伟  idcard=510104199001011234  phone=13900001234  address=四川省成都市青羊区示例路1号1栋1单元101室
+   L2     name=李娜  idcard=510104199202022345  phone=13900005678  address=四川省成都市金牛区第2号2栋2单元202室
+```
+
+**A database built by an older version keeps the wrong mapping — rebuild it** (`build --db ...`
+writes a new generation; the old one stays around for rollback until the next build).
+
 ### Precheck: skip files that hold no people
 
 A tens-of-TB share is mostly *not* the data you want: logs, HTML reports, archive lists, empty

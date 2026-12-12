@@ -13,7 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use calamine::{open_workbook_auto, Data, Reader};
 
-use super::delimited::sniff_columns;
+use super::delimited::{looks_like_person_name, sniff_columns_voted};
 use super::{map_header, row_from_fields, Field};
 use crate::model::{RawRow, KIND_COUNT};
 
@@ -115,59 +115,99 @@ where
             None => (start_row, None),
         };
 
-        // 没有表头：用第一行数据嗅探列（18 位证号 / 11 位手机 / 含「省市区路」的地址 / 2~4 字姓名）
-        let sniffed = if fields.is_none() {
-            let sample = head.get(skip).cloned().unwrap_or_default();
-            Some(sniff_columns(&sample))
-        } else {
-            None
-        };
-
         let begin = start_row.max(skip);
-        let cols: Vec<Field> = match (&fields, &sniffed) {
-            (Some(f), _) => f.clone(),
-            (None, Some(s)) => s.clone(),
-            _ => Vec::new(),
-        };
 
-        // 先把 head 里已读的 8 行过一遍，再继续用迭代器
+        // ---- 先攒一段样本（最多 200 行），按「整列多数投票」定列类型
+        //
+        // 以前是逐单元格 sniff：任何 2–4 个汉字都会被判成姓名，于是「工作单位」列的
+        // 「青羊分局」「金牛分局」也成了人名 —— 查一个手机号会冒出两个姓名，一个真的
+        // 一个单位的。逐单元格猜没有上下文，必然出错；列类型必须按整列统计来定。
+        const SAMPLE_ROWS: usize = 200;
+        let mut sample: Vec<Vec<String>> = Vec::with_capacity(SAMPLE_ROWS);
         let mut idx = begin;
+        while idx < head.len() && sample.len() < SAMPLE_ROWS {
+            let vals = std::mem::take(&mut head[idx]);
+            sample.push(vals);
+            idx += 1;
+        }
+        if !exhausted {
+            while sample.len() < SAMPLE_ROWS {
+                match iter.next() {
+                    Some(vals) => sample.push(row_texts(vals)),
+                    None => break,
+                }
+            }
+        }
+
+        let width = sample
+            .iter()
+            .map(|r| r.len())
+            .max()
+            .unwrap_or(0)
+            .max(fields.as_ref().map(|f| f.len()).unwrap_or(0));
+        let voted = sniff_columns_voted(&sample, width);
+        let mut cols: Vec<Field> = Vec::with_capacity(width);
+        for i in 0..width {
+            let hdr = fields.as_ref().and_then(|f| f.get(i)).copied().unwrap_or(Field::Unknown);
+            // 表头认出来的说了算；表头缺失/认不出才用整列投票的结果
+            cols.push(if matches!(hdr, Field::Unknown) { voted[i] } else { hdr });
+        }
+        let cols_empty = cols.iter().all(|f| matches!(f, Field::Unknown | Field::Ignore));
+
         let mut emit_row = |vals: Vec<String>, idx: usize| {
-            if vals.iter().any(|v| !v.is_empty()) {
-                let mut pairs: Vec<(Field, String)> = Vec::with_capacity(vals.len());
-                for (i, v) in vals.iter().enumerate() {
-                    let f = cols.get(i).copied().unwrap_or(Field::Unknown);
-                    if matches!(f, Field::Ignore) {
-                        continue;
-                    }
-                    if f == Field::Unknown {
-                        let guess = sniff_columns(&[v.clone()]);
-                        pairs.push((guess.first().copied().unwrap_or(Field::Unknown), v.clone()));
-                    } else {
+            if !vals.iter().any(|v| !v.is_empty()) {
+                return;
+            }
+            let mut pairs: Vec<(Field, String)> = Vec::with_capacity(vals.len());
+            let mut has_name = false;
+            let mut unknown: Vec<(usize, &String)> = Vec::new();
+            for (i, v) in vals.iter().enumerate() {
+                if v.trim().is_empty() {
+                    continue;
+                }
+                match cols.get(i).copied().unwrap_or(Field::Unknown) {
+                    Field::Ignore => {}
+                    Field::Unknown => unknown.push((i, v)),
+                    f => {
+                        if matches!(f, Field::Name | Field::Family) {
+                            has_name = true;
+                        }
                         pairs.push((f, v.clone()));
                     }
                 }
-                if let Some(row) = row_from_fields(&pairs) {
-                    if row.ents.len() >= 2 {
-                        on_row(si, idx as u32, row);
-                        emitted += 1;
-                    }
+            }
+            // 整列没定出类型的列：只在「这一行还没有姓名」时，才把像人名的值补成姓名。
+            // 这样既救得回没有表头的姓名列，也不会把单位/备注混进人名。
+            if !has_name {
+                if let Some((_, v)) = unknown.iter().find(|(_, v)| looks_like_person_name(v)) {
+                    pairs.push((Field::Name, v.to_string()));
+                }
+            }
+            if let Some(row) = row_from_fields(&pairs) {
+                if row.ents.len() >= 2 {
+                    on_row(si, idx as u32, row);
+                    emitted += 1;
                 }
             }
         };
 
-        while idx < head.len() {
-            let vals = std::mem::take(&mut head[idx]);
-            emit_row(vals, idx);
-            idx += 1;
-            last = (si, idx as u32);
+        if cols_empty {
+            // 一列都没认出来（纯文本表、说明页）：整张表跳过，不要产出垃圾记录
+            eprintln!("跳过工作表 {name}: 认不出任何人员字段");
+            continue;
+        }
+
+        let mut row_idx = begin;
+        for vals in sample {
+            emit_row(vals, row_idx);
+            row_idx += 1;
+            last = (si, row_idx as u32);
         }
         if !exhausted {
             for vals in iter {
-                let vals = row_texts(vals);
-                emit_row(vals, idx);
-                idx += 1;
-                last = (si, idx as u32);
+                emit_row(row_texts(vals), row_idx);
+                row_idx += 1;
+                last = (si, row_idx as u32);
             }
         }
         let _ = KIND_COUNT;

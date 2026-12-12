@@ -204,9 +204,19 @@ impl SqlParser {
             return Vec::new();
         }
 
-        let mapping = cols
+        // 没有列名清单、也没有 CREATE TABLE 时，不能按位置硬猜（张冠李戴比丢数据更糟），
+        // 但也不能整份丢掉：用和文本文件同一套「整列多数投票」从值本身定列类型。
+        let mut mapping = cols
             .or_else(|| self.table_cols.get(&table).cloned())
             .unwrap_or_default();
+        if mapping.is_empty() {
+            let sample: Vec<Vec<String>> = tuples.iter().take(200).cloned().collect();
+            let voted = crate::parse::delimited::vote_columns(&sample);
+            if voted.iter().any(|f| !matches!(f, Field::Unknown | Field::Ignore)) {
+                self.table_cols.insert(table.clone(), voted.clone());
+                mapping = voted;
+            }
+        }
 
         let mut out = Vec::with_capacity(tuples.len());
         for t in tuples {

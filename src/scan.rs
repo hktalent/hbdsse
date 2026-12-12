@@ -86,7 +86,50 @@ fn show_row(r: &RawRow) {
     println!("      解析 -> {}", parts.join("  "));
 }
 
+/// 表格文件专用：逐行打印「这一行被解析成了哪些实体」。
+/// 一行应该只对应一个人 —— 用它可以一眼看出某列被错判成了姓名/电话。
+fn scan_sheet(path: &Path, limit: u64, show: usize) -> Result<(u64, u64, [u64; 6])> {
+    let md = std::fs::metadata(path)?;
+    println!("\n== {} ==", path.display());
+    println!("   表格 {} · 每行实体如下（一行的实体必须互相对应）", human(md.len()));
+    let mut kinds = [0u64; 6];
+    let mut rows = 0u64;
+    let mut ok = 0u64;
+    let mut shown = 0usize;
+    let cap = limit.max(show as u64).min(10000);
+    crate::parse::sheet::parse_workbook(path, (0, 0), |_si, ridx, row| {
+        rows += 1;
+        if row.ents.len() >= 2 {
+            ok += 1;
+        }
+        for e in &row.ents {
+            let i = e.kind as usize;
+            if i < 6 {
+                kinds[i] += 1;
+            }
+        }
+        if shown < cap as usize {
+            shown += 1;
+            let parts: Vec<String> = row
+                .ents
+                .iter()
+                .map(|e| format!("{}={}", kind_name(e.kind), e.key))
+                .collect();
+            println!("   L{ridx:<5} {}", parts.join("  "));
+        }
+    })?;
+    println!("   合计 {} 行，其中 {} 行可入库", rows, ok);
+    Ok((rows, ok, kinds))
+}
+
+fn kind_name(k: crate::model::Kind) -> &'static str {
+    k.as_str()
+}
+
 fn scan_one(path: &Path, limit: u64, show: usize) -> Result<(u64, u64, [u64; 6])> {
+    if crate::parse::sheet::is_sheet(path) {
+        return scan_sheet(path, limit, show);
+    }
     let md = std::fs::metadata(path)?;
     let ext = path
         .extension()
