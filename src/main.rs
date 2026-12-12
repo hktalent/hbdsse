@@ -16,6 +16,8 @@ mod store;
 
 use std::path::PathBuf;
 
+mod sys;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 

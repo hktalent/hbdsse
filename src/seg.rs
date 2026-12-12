@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use crate::sys::{pread, pread_exact};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -223,7 +223,7 @@ impl Dict {
 
     fn read_block(&self, boff: u64, base: &str) -> Result<Vec<String>> {
         let mut buf = vec![0u8; BLOCK + 1024];
-        let n = self.dat.read_at(&mut buf, boff)?;
+        let n = pread(&self.dat, &mut buf, boff)?;
         buf.truncate(n);
         let mut out = Vec::with_capacity(160);
         let mut cur = String::from(base);
@@ -2003,7 +2003,7 @@ impl<'a> RefCursor<'a> {
         }
         // 64KB 一块：一次跳转只碰 64KB，而不是 1MB
         let mut chunk = vec![0u8; 1 << 16];
-        let n = self.db.refs.read_at(&mut chunk, self.read_pos)?;
+        let n = pread(&self.db.refs, &mut chunk, self.read_pos)?;
         if n == 0 {
             self.eof = true;
             return Ok(false);
@@ -2246,8 +2246,7 @@ impl SegDb {
     pub fn origin(&self, rec: u32) -> Option<(String, u32)> {
         let f = self.orig.as_ref()?;
         let mut b = [0u8; 8];
-        use std::os::unix::fs::FileExt;
-        f.read_exact_at(&mut b, rec as u64 * 8).ok()?;
+        pread_exact(&f, &mut b, rec as u64 * 8).ok()?;
         let v = u64::from_le_bytes(b);
         let fi = (v >> 32) as usize;
         let line = (v & 0xffff_ffff) as u32;
@@ -2263,7 +2262,7 @@ impl SegDb {
         }
         let n = want.min(end - from) as usize;
         let mut buf = vec![0u8; n];
-        let got = self.posts[kind].read_at(&mut buf, from)?;
+        let got = pread(&self.posts[kind], &mut buf, from)?;
         buf.truncate(got);
         Ok(buf)
     }
@@ -2606,7 +2605,7 @@ impl SegDb {
             let mut truncated = 0u64;
             let mut carry: Vec<u8> = Vec::new();
             loop {
-                let n = self.posts[ki].read_at(&mut buf, off)?;
+                let n = pread(&self.posts[ki], &mut buf, off)?;
                 if n == 0 {
                     break;
                 }
@@ -2676,7 +2675,7 @@ impl SegDb {
             let mut max_rec = 0u64;
             let mut bad = 0u64;
             loop {
-                let n = self.refs.read_at(&mut buf, off)?;
+                let n = pread(&self.refs, &mut buf, off)?;
                 if n == 0 {
                     break;
                 }
