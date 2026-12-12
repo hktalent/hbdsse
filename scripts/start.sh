@@ -1,2 +1,1 @@
-./target/release/pii-graph serve --db ./data/db3 --web ./web --port 8811
-
+./target/release/pii-graph serve --db ./data/seg --seg --web ./web --port 8811

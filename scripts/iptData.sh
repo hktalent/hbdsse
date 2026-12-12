@@ -1,6 +1,1 @@
-./target/release/pii-graph ingest --db ./data/db3 --input "$1" --format auto
-
-./target/release/pii-graph ingest --db ./data/db3 --reset \
-  --input /data/input-a \
-  --input /data/input-b \
-  --format auto
+./target/release/pii-graph build --threads 8 --db ./data/seg --input /path/to/sg1 --input /path/to/sg2

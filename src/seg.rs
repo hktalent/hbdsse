@@ -713,7 +713,7 @@ fn rows_of(
     let mut reader = BufReader::with_capacity(8 << 20, file);
     let mut raw = vec![0u8; 8 << 20];
     let mut rest: Vec<u8> = Vec::new();
-    let mut sample: Vec<String> = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
     let mut use_labeled = matches!(fmt, Format::Labeled);
     let mut decided = matches!(fmt, Format::Labeled | Format::Delimited);
 
@@ -753,25 +753,21 @@ fn rows_of(
             rest.drain(..from);
         }
 
-        // 前 200 行决定用标签式还是分隔符式（决定完照常把这一块全部处理掉）
-        if !decided {
-            for l in &lines {
-                if sample.len() >= 200 {
-                    break;
-                }
-                sample.push(l.clone());
-            }
-            if sample.len() >= 200 || done {
-                use_labeled = crate::parse::count_rows_labeled(&sample)
-                    >= crate::parse::count_rows_delimited(&sample);
-                decided = true;
-                sample.clear();
-            }
+        // 未定案时把行先攒进 pending：只有攒够 200 行或读到文件尾才定案。
+        // 以前这里直接对 lines 决定、决定完只处理 lines，导致「不足 200 行的文件」
+        // 在最后一块里一行都发不出去（整份小文件 0 条记录）。
+        pending.extend(lines);
+        if !decided && (pending.len() >= 200 || done) {
+            let sample: Vec<String> = pending.iter().take(200).cloned().collect();
+            use_labeled = crate::parse::count_rows_labeled(&sample)
+                >= crate::parse::count_rows_delimited(&sample);
+            decided = true;
         }
         if decided {
-            for l in &lines {
+            for l in &pending {
                 handle(l, use_labeled, &re, &mut dp, &mut f);
             }
+            pending.clear();
         }
         if done {
             break;
@@ -1530,5 +1526,65 @@ impl crate::store::GraphStore for SegDb {
     }
     fn stats(&self) -> Result<serde_json::Value> {
         SegDb::stats(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pii-seg-test-{name}"));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn small_file_is_not_dropped() {
+        // 回归：不足 200 行的文件以前一条记录都发不出来（等样本永远等不满 200 行）
+        let d = tmp("small");
+        let p = d.join("x.txt");
+        let mut s = String::new();
+        for i in 0..5 {
+            s.push_str(&format!(
+                "赵六{}|5101041990010{:04}|1390000{:04}|示例路12号3栋2单元501号\n",
+                i, i, i
+            ));
+        }
+        fs::write(&p, s).unwrap();
+        let mut rows = 0usize;
+        rows_of(&p, crate::parse::Format::Auto, &None, |r| {
+            if r.ents.len() >= 2 {
+                rows += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(rows, 5, "小文件的行被吞了");
+    }
+
+    #[test]
+    fn addr_digits_survive_into_entities() {
+        let d = tmp("addr");
+        let p = d.join("y.txt");
+        let mut s = String::new();
+        for i in 0..5 {
+            s.push_str(&format!(
+                "赵六{}|5101041990010{:04}|1390000{:04}|成都市青羊区示例路12-3号3栋2单元501号\n",
+                i, i, i
+            ));
+        }
+        fs::write(&p, s).unwrap();
+        let mut addrs: Vec<String> = Vec::new();
+        rows_of(&p, crate::parse::Format::Auto, &None, |r| {
+            for e in &r.ents {
+                if e.kind == Kind::Address {
+                    addrs.push(e.key.clone());
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(addrs.len(), 5, "{:?}", addrs);
+        assert!(addrs.iter().all(|a| a == "成都市青羊区示例路12-3号3栋2单元501号"), "{:?}", addrs);
     }
 }

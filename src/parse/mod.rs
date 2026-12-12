@@ -137,7 +137,10 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
     // 列判错时的兜底：姓名/成员/经办人列里如果放的是地址，绝不能丢给 norm_name ——
     // norm_name 只保留汉字，会把「示例路12号3栋2单元501号」变成「示例路号栋单元号」，
     // 门牌号全丢。这里直接按地址收，数字一个不动。
-    let addr_in_name_col = delimited::looks_like_addr(raw);
+    // 兜底两条：形态判定（含数字+关键词）或关键词计数 ≥2（省/市/区/街/号/栋/单元…）。
+    // 只要像地址，就走 norm_addr —— 绝不让 norm_name 把门牌号吃掉。
+    let addr_in_name_col =
+        delimited::looks_like_addr(raw) || crate::normalize::addr_kw_count(raw) >= 2;
     match field {
         Field::Name if addr_in_name_col => {
             if let Some(a) = norm_addr(raw) {
@@ -181,7 +184,8 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
             }
         }
         Field::AddrHome | Field::AddrWork => {
-            for part in split_multi(raw) {
+            // 地址不按空格切：空格是地址内部的排版，不是分隔符
+            for part in crate::normalize::split_addrs(raw) {
                 if let Some(a) = norm_addr(part) {
                     out.push(Entity::new(Kind::Address, a.clone(), part.to_string(), 0));
                 }

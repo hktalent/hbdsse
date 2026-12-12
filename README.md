@@ -90,6 +90,11 @@ What you get on screen, in words:
 - **Normalisation + validation** — full-width → half-width, `+86`/spaces/dashes stripped
   from phones, 15-digit legacy IDs upgraded, MOD 11-2 checksum verified, addresses
   de-noised, family-member names merged into the same name space.
+- **Address values are kept whole.** A door number is `12-3号3栋2单元501号`, not four
+  fragments: addresses are split only on real list separators (`,` `，` `、` `;` `；` `|`),
+  **never on spaces**, and every digit and `-` inside them survives into the entity key.
+  A cell whose keyword count (省/市/区/街/号/栋/单元/室…) reaches 2 is always routed to the
+  address space, so a mis-voted column can never mangle a street into a person's name.
 - **Idempotent ingestion** — entity IDs are content hashes; records are de-duplicated by an
   8-byte fingerprint of their sorted entity set. Importing the same file twice stores
   nothing new (measured below).

@@ -447,3 +447,73 @@ mod tests {
         assert!(rows[0].ents.iter().any(|e| e.kind == Kind::Name && e.raw == "赵六"));
     }
 }
+
+
+#[cfg(test)]
+mod regress {
+    use super::*;
+    use crate::model::Kind;
+
+    fn addrs_of(r: &crate::model::RawRow) -> Vec<String> {
+        r.ents
+            .iter()
+            .filter(|e| e.kind == Kind::Address)
+            .map(|e| e.key.clone())
+            .collect()
+    }
+
+    fn drain_all(p: &mut DelimParser, lines: &[String]) -> Vec<crate::model::RawRow> {
+        let mut rows = Vec::new();
+        for l in lines {
+            if let Some(r) = p.feed(l) {
+                rows.push(r);
+            }
+            rows.extend(p.drain());
+        }
+        rows.extend(p.finish());
+        rows
+    }
+
+    #[test]
+    fn addr_keeps_digits_and_hyphen() {
+        // 门牌号里的数字和 "-" 一个都不能丢
+        let lines: Vec<String> = (0..12)
+            .map(|i| {
+                format!(
+                    "赵六{}|5101041990010{:04}|1390000{:04}|成都市青羊区示例路12-3号3栋2单元501号",
+                    i, i, i
+                )
+            })
+            .collect();
+        let mut p = DelimParser::new(None);
+        let rows = drain_all(&mut p, &lines);
+        assert!(!rows.is_empty(), "整份文件被丢掉了");
+        for r in &rows {
+            let a = addrs_of(r);
+            assert_eq!(a.len(), 1, "地址被切成几段: {:?}", a);
+            assert!(a[0].contains("12-3号"), "门牌号丢了: {}", a[0]);
+            assert!(a[0].contains("501"), "房号丢了: {}", a[0]);
+        }
+    }
+
+    #[test]
+    fn addr_with_spaces_is_one_entity() {
+        // 空格是地址内部排版，不是分隔符：不能切出「501号」这种碎片
+        let lines: Vec<String> = (0..12)
+            .map(|i| {
+                format!(
+                    "赵六{}|5101041990010{:04}|1390000{:04}|成都市青羊区示例路 12号 3栋 2单元 501号",
+                    i, i, i
+                )
+            })
+            .collect();
+        let mut p = DelimParser::new(None);
+        let rows = drain_all(&mut p, &lines);
+        assert!(!rows.is_empty());
+        for r in &rows {
+            let a = addrs_of(r);
+            assert_eq!(a.len(), 1, "带空格的地址被切碎了: {:?}", a);
+            assert!(a[0].contains("12号3栋2单元501号"), "地址内容不对: {}", a[0]);
+        }
+    }
+}
