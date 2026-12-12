@@ -64,17 +64,20 @@ If you later want fuzzy search (typos, pinyin, homophones), add an *auxiliary* i
 
 ## Screenshots
 
-Root query — `/?q=赵六` on a 300,000-record v2 segment. 8 nodes, one hop, and the header
-shows what the whole segment holds (records, nodes, edges, per-kind counts). Every node carries
-its own statistics (`kind · record count`) and a `+N` badge counting the children still collapsed.
+No screenshots are committed to this repository on purpose: every pixel of this UI is a real entity
+value — a name, a phone number, an ID card, a street address. Even synthetic demo data makes the
+repository look like it ships personal information, so run it locally instead (`serve` + open
+`http://127.0.0.1:8811/?q=<any name>`).
 
-![overview](docs/demo-1-overview.png)
+What you get on screen, in words:
 
-Second layer — `/?q=赵六&expand=phone,address`. Expanding the phone and the address pulls in
-the *other* people who share them: 23 nodes / 23 edges, and the right-hand panel lists those peers
-with their record counts. Click to go deeper, hard stop at level 3.
-
-![expand](docs/demo-2-expand.png)
+1. **Root query** (`/?q=赵六`) — the name node in the centre, one ring of neighbours around it
+   (phones, IDs, addresses, postcodes). The header carries segment-wide totals (records, nodes,
+   edges, counts per kind); each node is labelled `value · record count` with a `+N` badge for the
+   children still collapsed.
+2. **Second layer** (`/?q=赵六&expand=phone,address`) — expanding a phone and an address pulls in the
+   *other* people who share them, and the right-hand panel lists those peers with their record
+   counts. One click = one more ring, hard stop at three.
 
 ## Features
 
