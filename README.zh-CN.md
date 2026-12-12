@@ -332,20 +332,31 @@ db/                     -- --db 目录现在只是一个指针 + 若干代
 ### 输入在网络卷上（/Volumes）
 
 `/Volumes/...` 下的 SMB/AFP/NFS 共享或慢速外置盘会让解析慢一个数量级：解析是"边读边切行"，
-每次小读都要过一次网络 RTT。`build` 因此会**先把这类输入整份拷到本地临时目录**，再从本地盘解析：
+每次小读都要过一次网络 RTT。`build` 因此会**把这类文件先拷到本地临时目录**再从本地盘解析，
+但走的是流水线而不是"整批搬完再开工"：
 
 ```bash
-./target/release/pii-graph build --input /Volumes/share/sg1                # auto：先暂存再解析
+./target/release/pii-graph build --input /Volumes/share/sg1                # auto：逐个文件判定
 ./target/release/pii-graph build --input /Volumes/share/sg1 --stage off     # 原地直读
 ./target/release/pii-graph build --input /fast-ssd/sg1 --stage on           # 强制暂存
 ./target/release/pii-graph build --input /Volumes/share/sg1 --stage-dir /Volumes/big/tmp
 ```
 
-- 拷贝按 **8 MB/次、4 路并发**跑，实时打印累计 MB/s，方便直接看出链路速度。
-- 暂存目录在 build 结束时删除，**中途报错也删**（RAII 守卫），不会在 `/tmp` 留几十 GB。
-- `auto` 超过 **500 GB** 就不暂存（几十 TB 的语料不可能整体搬），打一行提示后原地直读；
+- 判定是**按单个文件**做的，不是按目录：同一个目录里 12 GB 的 `.sql` 会搬运，40 GB 的那个
+  可以原地读，互不影响。
+- 同一时刻只拷 1 个文件，最多**领先解析进度 4 个文件**。第 n 个文件一拷完，解析立刻从它开始，
+  同时拷贝线程去搬第 n+1 个 —— 拷贝 I/O 与解析 CPU 重叠，而不是相加。本地临时盘占用只与
+  「在途 4 个文件」有关，与语料总量无关。
+- 某个文件的最后一个解析任务结束时，它的本地副本**立即删除**，所以长时间运行的磁盘占用是
+  起伏的，不会一路涨到"整个输入目录那么大"。
+- `auto` 对**单文件超过 500 GB** 的情况不搬（只会白占一倍磁盘），打一行提示后原地直读；
   确实有空间就 `--stage on` 强制。
-- 暂存是「按文件整体搬、解析前搬完」，段产物与直读**逐字节相同**。
+- 拷贝按 8 MB/次读，实时打印累计 MB/s，方便直接看出链路速度。
+- 暂存目录在 build 结束时删除，中途报错也删（RAII 守卫）。如果进程被 `kill -9`，副本会留在
+  `/tmp`；下次 `build` 会回收任何「里面文件 12 小时没被写过」的 `pii-graph-stage-*` 目录
+  （正在拷的文件 mtime 每秒都在变，所以并发运行的目录不会被误删）。
+- 暂存发生在解析之前，所以段产物与直读**逐字节相同**，同一个库可以来回切换 `--stage`。
+- 输入本来就在本地 SSD 上时 `auto` 不搬：多一次拷贝只是多一份 I/O。
 
 所有子命令的 `--db` 默认都是 `db`，最短写法即可：
 

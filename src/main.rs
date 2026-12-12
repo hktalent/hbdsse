@@ -391,8 +391,11 @@ fn main() -> Result<()> {
                 "  阶段：解析 {:.1}s · 排序+落 run {:.1}s · 归并写段 {:.1}s（{} run）",
                 st.t_parse, st.t_sort, st.t_merge, st.runs
             );
-            let size: u64 = std::fs::read_dir(&db)?
+            // 数据在 <db>/<gen-*>/ 里（spool 是排序中间文件，不算）
+            let data_dir = seg_db::data_dir(&db);
+            let size: u64 = std::fs::read_dir(&data_dir)?
                 .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_file())
                 .filter_map(|e| e.metadata().ok())
                 .filter(|m| m.is_file())
                 .map(|m| m.len())

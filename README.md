@@ -371,23 +371,34 @@ db/                     -- the --db directory is now just a pointer + generation
 ### Inputs on a network volume
 
 A share under `/Volumes/…` (SMB/AFP/NFS, or a slow external disk) makes parsing crawl: the parser
-reads in small random chunks, and every one of them pays the network round trip. `build` therefore
-**copies such inputs to a local temp dir first**, then parses from local disk:
+reads in small chunks, and every one of them pays a network round trip. `build` therefore **copies
+such files to a local temp dir and parses them from local disk** — but as a pipeline, not a batch:
 
 ```bash
-./target/release/pii-graph build --input /Volumes/share/sg1     # auto: stages, then parses
-./target/release/pii-graph build --input /Volumes/share/sg1 --stage off    # read in place
-./target/release/pii-graph build --input /fast-ssd/sg1 --stage on          # force staging
+./target/release/pii-graph build --input /Volumes/share/sg1                 # auto: per-file decision
+./target/release/pii-graph build --input /Volumes/share/sg1 --stage off     # read in place
+./target/release/pii-graph build --input /fast-ssd/sg1 --stage on           # force staging
 ./target/release/pii-graph build --input /Volumes/share/sg1 --stage-dir /Volumes/big/tmp
 ```
 
-- Copies run 8 MB per read over **4 lanes** and print a running MB/s, so you can see the link speed.
-- The staging dir is removed when the build ends — including on error (RAII guard), so a failed run
-  never leaves tens of GB behind.
-- `auto` refuses to stage more than **500 GB** (tens of TB of corpus can never be copied); it prints
-  a line and reads in place instead. Force it with `--stage on` if you really have the space.
-- Staging is all-or-nothing per file and happens **before** parsing, so segment output is byte-identical
-  to reading the files in place.
+- The decision is **per file**, not per directory: a 12 GB `.sql` on the share is staged, a 40 GB
+  one can be read in place, in the same run.
+- Only **one file is copied at a time, up to 4 files ahead** of the workers. As soon as file *n*
+  finishes copying, parsing of *n* starts while the copier moves on to *n+1* — copy I/O and parse
+  CPU overlap instead of summing up. Local temp usage is bounded by the 4 files in flight, not by
+  the size of the corpus.
+- A staged copy is deleted the moment the last parsing task for that file finishes, so disk usage
+  drops during a long run instead of growing to the whole input size.
+- `auto` skips staging for a **single file over 500 GB** (it would double your disk usage for
+  nothing) and prints a line saying it reads that file in place. Force it with `--stage on`.
+- Copies run 8 MB per read and print a running MB/s, so you can see the link speed.
+- The staging dir is removed when the build ends — including on error (RAII guard). If a run is
+  `kill -9`'d, its copies stay behind; the next `build` reclaims any `pii-graph-stage-*` directory
+  whose files have not been touched for 12 hours (a live copy updates mtime every second, so
+  concurrent runs are never touched).
+- Staging happens before a file is parsed, so segment output is **byte-identical** to reading the
+  files in place — you can switch `--stage` back and forth between runs on the same corpus.
+- For inputs already on a local SSD, `auto` stages nothing: the copy would only add I/O.
 
 `--db` defaults to `db` on every subcommand, so the short form works out of the box:
 

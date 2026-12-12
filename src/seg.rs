@@ -18,6 +18,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -829,8 +830,13 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let files = crate::ingest::collect_files(&opts.inputs)?;
     // 网络卷（SMB/AFP/外置）上的文件先顺序拷到本地盘：随机小读过网络会被 RTT 拖死。
     // 守卫是 Staged 的 Drop —— build 中途报错也会把暂存目录删掉。
-    let staged = crate::stage::prepare(&files, opts.stage, opts.stage_dir.as_deref())?;
-    let files = if staged.dir.is_some() { staged.files.clone() } else { files };
+    // 逐文件判定要不要搬到本地盘；真正的拷贝放在解析流水线里（拷贝与解析重叠）
+    let to_stage = crate::stage::plan(&files, opts.stage);
+    let stage_dir = if to_stage.iter().any(|b| *b) {
+        Some(crate::stage::StageDir::new(opts.stage_dir.as_deref())?)
+    } else {
+        None
+    };
     let threads = if opts.threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -843,6 +849,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let mut runs: Vec<PathBuf> = Vec::new();
     let mut recno: u32 = 0;
     let mut bytes_in = 0u64;
+    let t_begin = std::time::Instant::now();
 
     let mut spent_sort = std::time::Duration::ZERO;
     let mut flush_chunk = |chunk: &mut Vec<Ent>, runs: &mut Vec<PathBuf>| -> Result<()> {
@@ -863,6 +870,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     const TASK_BYTES: u64 = 16 << 20;
     struct Job {
         ord: usize,
+        /// 属于第几个输入文件（暂存槽位按它索引）
+        file: usize,
         path: PathBuf,
         start: u64,
         end: u64,
@@ -871,7 +880,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
 
     let mut jobs: Vec<Job> = Vec::new();
-    for path in &files {
+    for (fi, path) in files.iter().enumerate() {
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         bytes_in += size;
         let ext_sql = path
@@ -895,6 +904,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 let e0 = (s0 + TASK_BYTES).min(size);
                 jobs.push(Job {
                     ord: jobs.len(),
+                    file: fi,
                     path: path.clone(),
                     start: s0,
                     end: e0,
@@ -906,6 +916,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         } else {
             jobs.push(Job {
                 ord: jobs.len(),
+                file: fi,
                 path: path.clone(),
                 start: 0,
                 end: size,
@@ -916,19 +927,136 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
     eprintln!("  解析线程 {threads}，任务 {} 段", jobs.len());
 
+    // ---- 暂存流水线：一个搬运线程提前拷，工作线程搬好一个就开工
+    //
+    // 以前是"先整份拷完再开始解析"，几十 GB 就要空等几分钟；现在拷贝和处理重叠。
+    // 槽位保证：同一个文件的所有分段都等到它的本地副本就绪才读；最后一个分段处理完就删。
+    struct Slot {
+        st: std::sync::Mutex<Option<Option<Arc<PathBuf>>>>,
+        cv: std::sync::Condvar,
+    }
+    impl Slot {
+        fn new() -> Self {
+            Slot { st: std::sync::Mutex::new(None), cv: std::sync::Condvar::new() }
+        }
+        /// 等这个文件落定：Some(本地副本) / None(直读原文件)
+        fn wait(&self) -> Option<Arc<PathBuf>> {
+            let mut g = self.st.lock().unwrap();
+            loop {
+                if let Some(v) = g.as_ref() {
+                    return v.clone();
+                }
+                g = self.cv.wait(g).unwrap();
+            }
+        }
+        fn set(&self, v: Option<Arc<PathBuf>>) {
+            *self.st.lock().unwrap() = Some(v);
+            self.cv.notify_all();
+        }
+        /// 取走本地副本并标记已回收（后续没人再读它）
+        fn take(&self) -> Option<Arc<PathBuf>> {
+            let mut g = self.st.lock().unwrap();
+            let v = g.as_ref().and_then(|x| x.clone());
+            *g = Some(None);
+            v
+        }
+    }
+    // 已完成暂存、还没被回收的文件数（本地盘占用上限）
+    struct Gate {
+        m: std::sync::Mutex<usize>,
+        cv: std::sync::Condvar,
+    }
+    impl Gate {
+        fn wait_below(&self, k: usize) {
+            let mut g = self.m.lock().unwrap();
+            while *g >= k {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
+        fn inc(&self) {
+            *self.m.lock().unwrap() += 1;
+        }
+        fn dec(&self) {
+            let mut g = self.m.lock().unwrap();
+            *g = g.saturating_sub(1);
+            self.cv.notify_all();
+        }
+    }
+
+    let slots: Vec<Slot> = (0..files.len()).map(|_| Slot::new()).collect();
+    let remain: Vec<AtomicUsize> = (0..files.len())
+        .map(|fi| AtomicUsize::new(jobs.iter().filter(|j| j.file == fi).count()))
+        .collect();
+    let gate = Gate { m: std::sync::Mutex::new(0), cv: std::sync::Condvar::new() };
+    let stage_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let stage_mb: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     let next = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<(usize, Vec<Ent>, usize, Option<String>)>();
     let jobs_ref = &jobs;
     std::thread::scope(|scope| -> Result<()> {
+        // 搬运线程：按输入顺序提前拷 AHEAD 个文件
+        let slots_ref = &slots;
+        let gate_ref = &gate;
+        let todo_ref = &to_stage;
+        let stage_dir_ref = stage_dir.as_ref();
+        let files_ref = &files;
+        let err_ref = &stage_err;
+        let mb_ref = &stage_mb;
+        scope.spawn(move || {
+            for fi in 0..files_ref.len() {
+                if !todo_ref[fi] {
+                    slots_ref[fi].set(None);
+                    continue;
+                }
+                gate_ref.wait_below(crate::stage::AHEAD);
+                let dir = match stage_dir_ref {
+                    Some(d) => d,
+                    None => {
+                        slots_ref[fi].set(None);
+                        continue;
+                    }
+                };
+                let dst = dir.path_for(fi, &files_ref[fi]);
+                match crate::stage::stage_one(&files_ref[fi], &dst) {
+                    Ok(n) => {
+                        mb_ref.fetch_add(n, Ordering::Relaxed);
+                        eprintln!(
+                            "  暂存 [{}/{}] {}  {}",
+                            fi + 1,
+                            files_ref.len(),
+                            files_ref[fi].file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
+                            crate::stage::human_bytes(n)
+                        );
+                        gate_ref.inc();
+                        slots_ref[fi].set(Some(Arc::new(dst)));
+                    }
+                    Err(e) => {
+                        *err_ref.lock().unwrap() = Some(e.to_string());
+                        slots_ref[fi].set(None);
+                    }
+                }
+            }
+        });
+
         for _ in 0..threads.max(1) {
             let tx = tx.clone();
             let next = &next;
+            let slots_ref = &slots;
+            let remain_ref = &remain;
+            let gate_ref = &gate;
             scope.spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i >= jobs_ref.len() {
                     break;
                 }
                 let job = &jobs_ref[i];
+                // 等到这个文件的本地副本就绪（或明确直读）
+                let staged = slots_ref[job.file].wait();
+                let path: &std::path::Path = match staged.as_deref() {
+                    Some(p) => p,
+                    None => &job.path,
+                };
                 let mut ents: Vec<Ent> = Vec::new();
                 let mut rows = 0usize;
                 let mut err: Option<String> = None;
@@ -950,16 +1078,23 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                                 });
                             }
                         };
-                        if let Err(e) = rows_of(&job.path, opts.format, &opts.pattern, &mut push) {
+                        if let Err(e) = rows_of(path, opts.format, &opts.pattern, &mut push) {
                             err = Some(e.to_string());
                         }
                     }
                     rows = n;
                 } else {
                     let plan = job.plan.as_ref().unwrap();
-                    match rows_of_range(&job.path, plan, job.start, job.end, &mut ents) {
+                    match rows_of_range(path, plan, job.start, job.end, &mut ents) {
                         Ok(n) => rows = n,
                         Err(e) => err = Some(e.to_string()),
+                    }
+                }
+                // 这个文件的最后一个分段处理完 → 立刻删掉本地副本，给后面的文件腾地方
+                if remain_ref[job.file].fetch_sub(1, Ordering::SeqCst) == 1 {
+                    if let Some(p) = slots_ref[job.file].take() {
+                        let _ = fs::remove_file(&*p);
+                        gate_ref.dec();
                     }
                 }
                 if tx.send((job.ord, ents, rows, err)).is_err() {
@@ -1005,7 +1140,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         anyhow::bail!("没有解析出任何数据（检查 --format / --pattern）");
     }
 
-    let t_parse = std::time::Instant::now();
+    // 解析阶段真实耗时 = 从建任务到解析完（含排序，稍后减掉），归并单独计时
+    let t_parse_secs = (t_begin.elapsed().as_secs_f64() - spent_sort.as_secs_f64()).max(0.0);
+    let t_merge0 = std::time::Instant::now();
     // ---- 多路归并
     let mut dw: Vec<Option<DictWriter>> = Vec::new();
     for k in Kind::ALL {
@@ -1171,9 +1308,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         edges,
         bytes_in,
         runs: readers.len(),
-        t_parse: (t_parse.elapsed().as_secs_f64() - spent_sort.as_secs_f64()).max(0.0),
+        t_parse: t_parse_secs,
         t_sort: spent_sort.as_secs_f64(),
-        t_merge: t_parse.elapsed().as_secs_f64(),
+        t_merge: t_merge0.elapsed().as_secs_f64(),
     })
 }
 // ---------------------------------------------------------------- 段读取
