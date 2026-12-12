@@ -228,7 +228,7 @@ pub fn row_from_fields(fields: &[(Field, String)]) -> Option<RawRow> {
     if ents.len() < 2 {
         return None;
     }
-    Some(RawRow { ents, src: 0 })
+    Some(RawRow { ents, src: 0, line: 0 })
 }
 
 /// 字节解码：先试 UTF-8，失败按 GBK/GB18030 解（国内 txt 常见）

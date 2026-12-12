@@ -89,6 +89,9 @@ impl Entity {
 pub struct RawRow {
     pub ents: Vec<Entity>,
     pub src: u32, // 来源文件编号，便于排障
+    /// 该行在文件中的行号（1 起，0=未知）。预热回放的行也带得住行号，
+    /// 否则 audit 会把一批记录全报成"最后一行"。
+    pub line: u32,
 }
 
 #[allow(dead_code)]

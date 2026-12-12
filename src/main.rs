@@ -92,6 +92,14 @@ enum Cmd {
         #[arg(long, default_value_t = 12)]
         ents: usize,
     },
+    /// 库自检：验证 post/记录表编码与"实体的命中记录里真的有它"（防串人）
+    Verify {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        /// 每类实体抽样多少个做交叉核对
+        #[arg(long, default_value_t = 200)]
+        sample: usize,
+    },
     /// 排查：某条数据为什么没进库（定位原文 + 各解析器结果 + 库里是否存在）
     Why {
         #[arg(long = "input", short = 'i', num_args = 1..)]
@@ -441,6 +449,10 @@ fn main() -> Result<()> {
         }
         Cmd::Audit { db, q, records, ents } => {
             audit::run(audit::AuditOpts { db, q, records, ents })?;
+        }
+        Cmd::Verify { db, sample } => {
+            let d = seg_db::SegDb::open(&db)?;
+            d.verify(sample)?;
         }
         Cmd::Scan { input, limit, show } => {
             scan::run(scan::ScanOpts { inputs: input, limit, show })?;

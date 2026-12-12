@@ -71,5 +71,5 @@ pub fn parse_line(line: &str) -> Option<RawRow> {
     if ents.len() < 2 {
         return None;
     }
-    Some(RawRow { ents, src: 0 })
+    Some(RawRow { ents, src: 0, line: 0 })
 }

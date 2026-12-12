@@ -8,8 +8,10 @@ pub struct DelimParser {
     /// 0 = 自动；0xFF = 中文逗号
     delim: u8,
     cols: Option<Vec<Field>>,
-    /// 定列/定分隔符之前缓冲的原始行
-    pending: Vec<String>,
+    /// 定列/定分隔符之前缓冲的原始行（含行号，回放时才能对上源文件）
+    pending: Vec<(String, u32)>,
+    /// 已经 feed 进来的行数
+    lineno: u32,
     pending_bytes: usize,
     /// 定列后统一回放的已解析行
     replay: Vec<RawRow>,
@@ -25,6 +27,7 @@ impl DelimParser {
             delim: delim.unwrap_or(0),
             cols: None,
             pending: Vec::new(),
+            lineno: 0,
             pending_bytes: 0,
             replay: Vec::new(),
         }
@@ -37,6 +40,7 @@ impl DelimParser {
             delim,
             cols: Some(cols),
             pending: Vec::new(),
+            lineno: 0,
             pending_bytes: 0,
             replay: Vec::new(),
         }
@@ -120,13 +124,15 @@ impl DelimParser {
         self.pending_bytes = 0;
         let cands: &[u8] = if self.delim != 0 { &[self.delim] } else { &[b'\t', b',', b'|', b';', 0x01, 0xFF] };
 
-        let mut best: Option<(u8, Vec<Field>, usize, Vec<Vec<String>>, usize)> = None;
+        let mut best: Option<(u8, Vec<Field>, usize, Vec<Vec<String>>, Vec<u32>, usize)> = None;
         for &c in cands {
             let mut rows: Vec<Vec<String>> = Vec::with_capacity(lines.len());
-            for l in &lines {
+            let mut lno: Vec<u32> = Vec::with_capacity(lines.len());
+            for (l, n) in &lines {
                 let v = Self::split_with(c, l);
                 if v.len() >= 2 && !v.iter().all(|x| x.is_empty()) {
                     rows.push(v);
+                    lno.push(*n);
                 }
             }
             if rows.is_empty() {
@@ -147,14 +153,14 @@ impl DelimParser {
             let score = rows
                 .iter()
                 .skip(skip)
-                .filter(|v| Self::row_of(&cols, v).is_some())
+                .filter(|v| Self::row_of(&cols, v, 0).is_some())
                 .count();
-            if best.as_ref().map_or(true, |(_, _, s, _, _)| score > *s) {
-                best = Some((c, cols, score, rows, skip));
+            if best.as_ref().map_or(true, |(_, _, s, _, _, _)| score > *s) {
+                best = Some((c, cols, score, rows, lno, skip));
             }
         }
 
-        let Some((c, cols, _score, rows, skip)) = best else {
+        let Some((c, cols, _score, rows, lno, skip)) = best else {
             // 没有任何分隔符切得开：这一批只能放弃
             self.cols = Some(Vec::new());
             return;
@@ -162,8 +168,9 @@ impl DelimParser {
         self.delim = c;
         self.cols = Some(cols.clone());
         // 表头行必须跳过，否则「姓名」两个字会被当成一个人的名字入库
-        for v in rows.iter().skip(skip) {
-            if let Some(r) = Self::row_of(&cols, v) {
+        for (i, v) in rows.iter().enumerate().skip(skip) {
+            let line = lno.get(i).copied().unwrap_or(0);
+            if let Some(r) = Self::row_of(&cols, v, line) {
                 self.replay.push(r);
             }
         }
@@ -171,6 +178,7 @@ impl DelimParser {
 
     pub fn feed(&mut self, raw_line: &str) -> Option<RawRow> {
         let line = raw_line.trim_end_matches(['\r', '\n']);
+        self.lineno += 1;
         if line.trim().is_empty() {
             return None;
         }
@@ -180,12 +188,12 @@ impl DelimParser {
                 return None;
             }
             let cols = self.cols.as_ref().unwrap();
-            return Self::row_of(cols, &vals);
+            return Self::row_of(cols, &vals, self.lineno);
         }
 
         // 预热：先攒行，攒够一次定案
         self.pending_bytes += line.len();
-        self.pending.push(line.to_string());
+        self.pending.push((line.to_string(), self.lineno));
         if self.pending.len() >= WARM_MAX || self.pending_bytes >= WARM_BYTES {
             self.decide();
             return None;
@@ -202,11 +210,11 @@ impl DelimParser {
     }
 
     /// 试跑一遍，返回「按最佳候选能切出的有效行数」
-    fn trial(lines: &[String]) -> usize {
+    fn trial(lines: &[(String, u32)]) -> usize {
         let mut best = 0usize;
         for &c in &[b'\t', b',', b'|', b';', 0x01, 0xFF] {
             let mut rows = Vec::new();
-            for l in lines {
+            for (l, _) in lines {
                 let v = Self::split_with(c, l);
                 if v.len() >= 2 {
                     rows.push(v);
@@ -223,13 +231,13 @@ impl DelimParser {
             if usable < 2 {
                 continue;
             }
-            let n = rows.iter().filter(|v| Self::row_of(&cols, v).is_some()).count();
+            let n = rows.iter().filter(|v| Self::row_of(&cols, v, 0).is_some()).count();
             best = best.max(n);
         }
         best
     }
 
-    fn row_of(cols: &[Field], vals: &[String]) -> Option<RawRow> {
+    fn row_of(cols: &[Field], vals: &[String], line: u32) -> Option<RawRow> {
         if cols.is_empty() {
             return None;
         }
@@ -241,7 +249,7 @@ impl DelimParser {
         if ents.len() < 2 {
             return None;
         }
-        Some(RawRow { ents, src: 0 })
+        Some(RawRow { ents, src: 0, line })
     }
 }
 

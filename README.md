@@ -680,6 +680,51 @@ Sample output:
 Zero is the healthy value for a per-person table. A large count usually means those files really do
 hold two people per row (household 户主+配偶, or 经办人 columns), not that parsing broke.
 
+### Verify a database: catch wrong associations without touching the sources
+
+```bash
+./target/release/pii-graph verify --db ./data/db4 --sample 500
+```
+
+It walks every posting list and every record group on disk and checks three invariants:
+
+- posting record numbers are strictly ascending and `< records`
+- the record table holds exactly `records` groups, and none of its record numbers is out of range
+- a random sample of associations: **every record a value points at really contains that value**
+
+Healthy output:
+
+```
+  ✅ phone 段：806000 个实体，记录号全部递增且 < 806000
+  ✅ 记录表：806000 组，最大记录号 805999
+  ✅ 抽样核对：800 条关联全部对得上
+```
+
+Any `❌` line means that segment is corrupt — rebuild it; do not trust query results from it.
+
+### Format v3 (why v1/v2 databases are refused)
+
+v1 and v2 wrote posting lists as **absolute record numbers** but read them back as **deltas**, and
+computed each entity's byte offset from its hit count instead of its real encoded length. The first
+hit of every value looked right; from the second hit on, the reader landed on somebody else's
+record. That is exactly the "I search my own ID and get strangers" symptom.
+
+v3 fixes the encoding and adds a real byte-offset table per segment:
+
+- posting lists are delta-encoded, and `ck-<kind>.bin` stores true offsets every 1024 entities
+- the record table stores each group's real record number, so `refs.idx` (offset, record) is a
+  direct index — gaps in record numbering can no longer shift anything
+- `SegDb::open` rejects v1/v2 with an explicit rebuild command instead of returning wrong people
+
+Upgrading means one rebuild:
+
+```bash
+./target/release/pii-graph stop --db ./data/db4
+./target/release/pii-graph build --db ./data/db4 --input <the same inputs> --threads 16 --reset
+./target/release/pii-graph verify --db ./data/db4
+./target/release/pii-graph serve --db ./data/db4 --web ./web --port 8811
+```
+
 ### Everything is text
 
 The corpus is text-only by contract — no column is ever interpreted as a number, and no key ever

@@ -66,6 +66,6 @@ impl RegexParser {
         if ents.len() < 2 {
             return None;
         }
-        Some(RawRow { ents, src: 0 })
+        Some(RawRow { ents, src: 0, line: 0 })
     }
 }

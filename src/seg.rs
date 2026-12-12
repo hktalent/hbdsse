@@ -33,6 +33,8 @@ use crate::store::{Neighbor, NodeRec};
 
 const BLOCK: usize = 4096;
 const REF_CKPT: usize = 1024;
+/// post 段每多少个实体记一个真实字节偏移
+const ENT_CK: u64 = 1024;
 const IDX_MASK: u64 = (1u64 << 48) - 1;
 
 pub fn pack_id(kind: u8, idx: u64) -> u64 {
@@ -77,6 +79,27 @@ fn get_vu(b: &[u8], p: &mut usize) -> u64 {
         }
     }
     n
+}
+
+/// 严格版 varint：缓冲区在数字没读完就返回 None，方便读窗口按需扩大后重试
+fn get_vu_ck(b: &[u8], p: &mut usize) -> Option<u64> {
+    let mut n = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *p >= b.len() {
+            return None;
+        }
+        let c = b[*p];
+        *p += 1;
+        n |= ((c & 0x7f) as u64) << shift;
+        if c & 0x80 == 0 {
+            return Some(n);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 字典写
@@ -835,12 +858,13 @@ fn rows_of_range(
             }
             let rec = rows as u32;
             rows += 1;
+            let line = if r.line > 0 { r.line as u64 } else { ln.get() as u64 };
             for e in &r.ents {
                 out.push(Ent {
                     kind: e.kind as u8,
                     rec,
                     flags: e.flags,
-                    meta: ln.get() as u64,
+                    meta: line,
                     key: e.key.clone().into_boxed_str(),
                 });
             }
@@ -1032,12 +1056,13 @@ fn rows_of(
                     }
                     let rec = rows as u32;
                     rows += 1;
+                    let meta = if r.line > 0 { r.line as u64 } else { ln };
                     for e in &r.ents {
                         out.push(Ent {
                             kind: e.kind as u8,
                             rec,
                             flags: e.flags,
-                            meta: ln,
+                            meta,
                             key: e.key.clone().into_boxed_str(),
                         });
                     }
@@ -1057,12 +1082,13 @@ fn rows_of(
             }
             let rec = rows as u32;
             rows += 1;
+            let meta = if row.line > 0 { row.line as u64 } else { ln };
             for e in &row.ents {
                 out.push(Ent {
                     kind: e.kind as u8,
                     rec,
                     flags: e.flags,
-                    meta: ln,
+                    meta,
                     key: e.key.clone().into_boxed_str(),
                 });
             }
@@ -1459,6 +1485,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
     let mut post: Vec<BufWriter<File>> = Vec::new();
     let mut cnt: Vec<Vec<u8>> = vec![Vec::new(); KIND_COUNT];
+    // 每 ENT_CK 个实体记一次真实字节偏移（u64）。旧格式是按 count 估长度算的，
+    // 从第二个实体起就偏了 —— 那正是"查询出来全是别人"的根因之一。
+    let mut ck: Vec<Vec<u8>> = vec![Vec::new(); KIND_COUNT];
+    let mut blen = [0u64; KIND_COUNT];
     for k in Kind::ALL {
         post.push(BufWriter::with_capacity(1 << 20, File::create(
             out.join(format!("post-{}.dat", k.as_str())),
@@ -1493,15 +1523,22 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         let Some(Reverse(it)) = heap.pop() else { break };
         if it.kind != cur_kind || it.key != cur_key {
             if post_n > 0 {
-                post[cur_kind as usize].write_all(&post_buf)?;
-                put_vu(&mut cnt[cur_kind as usize], post_n as u64);
-                per_kind[cur_kind as usize] += 1;
+                let k0 = cur_kind as usize;
+                post[k0].write_all(&post_buf)?;
+                blen[k0] += post_buf.len() as u64;
+                put_vu(&mut cnt[k0], post_n as u64);
+                per_kind[k0] += 1;
                 post_buf.clear();
                 post_n = 0;
             }
             cur_kind = it.kind;
             cur_key = it.key.clone();
             prev_rec = 0;
+            let k = cur_kind as usize;
+            // 新实体的块起点：偏移必须记真实字节数，读的时候才找得回来
+            if per_kind[k] % ENT_CK as u64 == 0 {
+                ck[k].extend_from_slice(&blen[k].to_le_bytes());
+            }
             dw[cur_kind as usize]
                 .as_mut()
                 .unwrap()
@@ -1509,7 +1546,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         }
         // 同一条记录里同一个键只算一次（重复出现不重复记边）
         if post_n == 0 || it.rec != prev_rec {
-            put_vu(&mut post_buf, it.rec as u64);
+            // 段内按记录号升序，存"增量"而非绝对值（读侧就是按增量累加的）
+            let d = it.rec.saturating_sub(prev_rec);
+            put_vu(&mut post_buf, d as u64);
             prev_rec = it.rec;
             post_n += 1;
             let idx = per_kind[cur_kind as usize];
@@ -1527,15 +1566,18 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         }
     }
     if post_n > 0 {
-        post[cur_kind as usize].write_all(&post_buf)?;
-        put_vu(&mut cnt[cur_kind as usize], post_n as u64);
-        per_kind[cur_kind as usize] += 1;
+        let k0 = cur_kind as usize;
+        post[k0].write_all(&post_buf)?;
+        blen[k0] += post_buf.len() as u64;
+        put_vu(&mut cnt[k0], post_n as u64);
+        per_kind[k0] += 1;
     }
     for p in post.iter_mut() {
         p.flush()?;
     }
     for (i, k) in Kind::ALL.iter().enumerate() {
         fs::write(out.join(format!("cnt-{}.bin", k.as_str())), &cnt[i])?;
+        fs::write(out.join(format!("ck-{}.bin", k.as_str())), &ck[i])?;
         if let Some(w) = dw[i].take() {
             let n = w.finish(&out, *k)?;
             if n != per_kind[i] {
@@ -1552,6 +1594,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let mut edges = 0u64;
     let mut i = 0usize;
     let mut nrec = 0u64;
+    // 记录号也存增量：这样即便记录号有空档（某条记录一个实体都没落下），
+    // 读的时候也能凭记录号精确定位，不会再"按组号当记录号"错位。
+    let mut prev_rec_w: u32 = 0;
+    let mut max_rec: u32 = 0;
     while i < refs.len() {
         let rec = refs[i].rec;
         let mut j = i;
@@ -1561,8 +1607,12 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         let n = j - i;
         if nrec % REF_CKPT as u64 == 0 {
             ri.write_all(&off.to_le_bytes())?;
+            ri.write_all(&(rec as u64).to_le_bytes())?;
         }
-        let mut buf = Vec::with_capacity(8 + n * 6);
+        let mut buf = Vec::with_capacity(12 + n * 6);
+        put_vu(&mut buf, rec.saturating_sub(prev_rec_w) as u64);
+        prev_rec_w = rec;
+        max_rec = max_rec.max(rec);
         buf.push(n.min(255) as u8);
         for r in &refs[i..j] {
             buf.push(r.kind);
@@ -1577,6 +1627,14 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
     rf.flush()?;
     ri.flush()?;
+    if nrec > 0 && (max_rec as u64) + 1 != nrec {
+        eprintln!(
+            "  ⚠️  记录号不连续：最大记录号 {}，记录数 {}（差 {}）",
+            max_rec,
+            nrec,
+            max_rec as i64 + 1 - nrec as i64
+        );
+    }
 
     // ---- 记录来源表：每条记录 8 字节（文件序号<<32 | 行号）
     {
@@ -1598,7 +1656,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
 
     let manifest = json!({
-        "version": 2,
+        "version": 3,
         "records": nrec,
         "entities": per_kind,
         "edges": edges,
@@ -1659,10 +1717,12 @@ pub struct SegDb {
     pub dir: PathBuf,
     dicts: Vec<Dict>,
     posts: Vec<File>,
+    post_len: Vec<u64>,
     counts: Vec<Vec<u32>>,
     ckoff: Vec<Vec<u64>>,
     refs: File,
-    refoff: Vec<u64>,
+    /// (组字节偏移, 该组真实记录号)，每 REF_CKPT 组一条
+    refck: Vec<(u64, u64)>,
     pub records: u64,
     pub per_kind: [u64; KIND_COUNT],
     pub edges: u64,
@@ -1747,6 +1807,13 @@ impl SegDb {
             &fs::read(dir.join("manifest.json"))
                 .with_context(|| format!("不是段目录（缺 manifest.json）: {}", dir.display()))?,
         )?;
+        let ver = man["version"].as_u64().unwrap_or(0);
+        if ver < 3 {
+            anyhow::bail!(
+                "库格式 v{ver} 已作废（旧版记录号/偏移编码错误，查询会串人）：请重建，例如 pii-graph build --db {} --input ... --reset",
+                root.display()
+            );
+        }
         let records = man["records"].as_u64().unwrap_or(0);
         let edges = man["edges"].as_u64().unwrap_or(0);
         let bytes_in = man["bytes_in"].as_u64().unwrap_or(0);
@@ -1758,35 +1825,53 @@ impl SegDb {
 
         let mut dicts = Vec::new();
         let mut posts = Vec::new();
+        let mut post_len: Vec<u64> = Vec::new();
         let mut counts: Vec<Vec<u32>> = Vec::new();
         let mut ckoff: Vec<Vec<u64>> = Vec::new();
         for k in Kind::ALL {
             let d = Dict::open(dir, k)?;
             dicts.push(d);
-            posts.push(File::open(dir.join(format!("post-{}.dat", k.as_str())))?);
+            let pf = File::open(dir.join(format!("post-{}.dat", k.as_str())))?;
+            post_len.push(pf.metadata().map(|m| m.len()).unwrap_or(0));
+            posts.push(pf);
             let raw = fs::read(dir.join(format!("cnt-{}.bin", k.as_str()))).unwrap_or_default();
             let mut v = Vec::with_capacity(per_kind[k as usize] as usize);
             let mut p = 0usize;
-            let mut off = 0u64;
-            let mut ck = Vec::new();
             while p < raw.len() {
-                if v.len() % 4096 == 0 {
-                    ck.push(off);
-                }
                 let c = get_vu(&raw, &mut p);
                 v.push(c as u32);
-                off += vu_len(c) as u64;
             }
             counts.push(v);
+            // 真实字节偏移表：每 ENT_CK 个实体一个 u64
+            let rawck = fs::read(dir.join(format!("ck-{}.bin", k.as_str()))).unwrap_or_default();
+            let ck: Vec<u64> = rawck
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            if ck.is_empty() && per_kind[k as usize] > 0 {
+                anyhow::bail!(
+                    "库格式过旧（{} 段缺 ck 偏移表）：旧格式把记录号/偏移算错了，查询会串人。请用 build --reset 重建。",
+                    k.as_str()
+                );
+            }
             ckoff.push(ck);
         }
 
         let refs = File::open(dir.join("refs.dat"))?;
         let rawi = fs::read(dir.join("refs.idx")).unwrap_or_default();
-        let refoff: Vec<u64> = rawi
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        // 每条 16 字节：(组字节偏移, 该组的真实记录号)
+        let refck: Vec<(u64, u64)> = rawi
+            .chunks_exact(16)
+            .map(|c| {
+                (
+                    u64::from_le_bytes(c[..8].try_into().unwrap()),
+                    u64::from_le_bytes(c[8..].try_into().unwrap()),
+                )
+            })
             .collect();
+        if rawi.len() % 16 != 0 {
+            anyhow::bail!("refs.idx 格式过旧：请用 build --reset 重建");
+        }
 
         let orig = fs::File::open(dir.join("orig.dat")).ok();
         let files: Vec<String> = man["files"]
@@ -1797,10 +1882,11 @@ impl SegDb {
             dir: dir.to_path_buf(),
             dicts,
             posts,
+            post_len,
             counts,
             ckoff,
             refs,
-            refoff,
+            refck,
             records,
             per_kind,
             edges,
@@ -1823,102 +1909,181 @@ impl SegDb {
         Some((path, line))
     }
 
-    fn post_offset(&self, kind: usize, idx: u64) -> u64 {
-        let base = (idx as usize / 4096) * 4096;
-        let mut off = self.ckoff[kind].get(idx as usize / 4096).copied().unwrap_or(0);
-        for i in base..idx as usize {
-            if let Some(c) = self.counts[kind].get(i) {
-                off += vu_len(*c as u64) as u64;
-            }
+    /// 读 post 段从 from 起的最多 want 个字节
+    fn read_post_range(&self, kind: usize, from: u64, want: u64) -> Result<Vec<u8>> {
+        let end = self.post_len[kind];
+        if from >= end {
+            return Ok(Vec::new());
         }
-        off
+        let n = want.min(end - from) as usize;
+        let mut buf = vec![0u8; n];
+        let got = self.posts[kind].read_at(&mut buf, from)?;
+        buf.truncate(got);
+        Ok(buf)
     }
 
-    /// 实体的记录号列表（升序）
+    /// 实体的记录号列表（升序）。落盘是"段内增量"，这里累加还原。
     pub fn postings(&self, kind: usize, idx: u64) -> Result<Vec<u32>> {
         let cnt = self.counts[kind].get(idx as usize).copied().unwrap_or(0) as usize;
         if cnt == 0 {
             return Ok(Vec::new());
         }
-        let off = self.post_offset(kind, idx);
-        let mut buf = vec![0u8; cnt * 5 + 8];
-        let n = self.posts[kind].read_at(&mut buf, off)?;
-        buf.truncate(n);
-        let mut out = Vec::with_capacity(cnt);
-        let mut p = 0usize;
-        let mut prev = 0u64;
-        for _ in 0..cnt {
-            if p >= buf.len() {
-                break;
+        let ckpt = (idx as usize) / ENT_CK as usize;
+        let start = self
+            .ckoff[kind]
+            .get(ckpt)
+            .copied()
+            .unwrap_or(self.post_len[kind]);
+        let end = self
+            .ckoff[kind]
+            .get(ckpt + 1)
+            .copied()
+            .unwrap_or(self.post_len[kind]);
+        let want_ent = (idx as usize) % ENT_CK as usize;
+        // 一个检查点窗口通常只有几十 KB；遇到超大实体按 4 倍扩窗重试
+        let mut size = (end.saturating_sub(start)).max(1 << 12);
+        loop {
+            let buf = self.read_post_range(kind, start, size)?;
+            let eof = (buf.len() as u64) < size;
+            if let Some(v) = self.scan_postings(&buf, ckpt * ENT_CK as usize, want_ent, kind) {
+                return Ok(v);
             }
-            prev += get_vu(&buf, &mut p);
-            out.push(prev as u32);
+            if eof {
+                return Ok(Vec::new());
+            }
+            size = size.saturating_mul(4);
+            if size > (1u64 << 30) {
+                return Ok(Vec::new());
+            }
         }
-        Ok(out)
+    }
+
+    fn scan_postings(
+        &self,
+        buf: &[u8],
+        first_ent: usize,
+        want_ent: usize,
+        kind: usize,
+    ) -> Option<Vec<u32>> {
+        let mut p = 0usize;
+        let mut e = first_ent;
+        let mut step = 0usize;
+        loop {
+            let cnt = *self.counts[kind].get(e)? as usize;
+            let mut prev = 0u64;
+            let mut vals = Vec::with_capacity(cnt);
+            for _ in 0..cnt {
+                prev += get_vu_ck(buf, &mut p)?;
+                vals.push(prev as u32);
+            }
+            if step == want_ent {
+                return Some(vals);
+            }
+            step += 1;
+            e += 1;
+        }
     }
 
     pub fn postings_of(&self, id: u64) -> Result<Vec<u32>> {
         self.postings(id_kind(id) as usize, id_idx(id))
     }
 
-    /// 顺序读若干条记录（recs 必须升序；按块流式前进，不做随机 seek）
-    fn read_records(&self, recs: &[u32]) -> Result<Vec<Vec<(u8, u32)>>> {
-        let mut out = Vec::with_capacity(recs.len());
-        if recs.is_empty() {
-            return Ok(out);
+    /// 记录号 → (起点字节偏移, 该处记录号)。索引本身带记录号，空档也不会错位。
+    fn ref_anchor(&self, rec: u32) -> (u64, u64) {
+        let mut lo = 0usize;
+        let mut hi = self.refck.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.refck[mid].1 <= rec as u64 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
         }
-        let first = recs[0] as u64;
-        let mut off = self
-            .refoff
-            .get((first as usize) / REF_CKPT)
-            .copied()
-            .unwrap_or(0);
-        let mut cur = (first as usize / REF_CKPT) * REF_CKPT;
-        let mut win = vec![0u8; 1 << 16];
-        let mut wn = 0usize;
-        let mut wp = 0usize;
-        let mut want = 0usize;
+        if lo == 0 {
+            (0, 0)
+        } else {
+            self.refck[lo - 1]
+        }
+    }
 
+    /// 顺序读若干条记录（recs 必须升序）
+    fn read_records(&self, recs: &[u32]) -> Result<Vec<Vec<(u8, u32)>>> {
+        if recs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (off0, rec0) = self.ref_anchor(recs[0]);
+        let mut size: u64 = 1 << 18;
         loop {
-            if want >= recs.len() {
-                break;
+            let mut buf = vec![0u8; size as usize];
+            let got = self.refs.read_at(&mut buf, off0)?;
+            buf.truncate(got);
+            let eof = (got as u64) < size;
+            let (out, done) = self.scan_recs(&buf, rec0, recs);
+            if done || eof {
+                return Ok(out);
             }
-            if wp >= wn {
-                wn = self.refs.read_at(&mut win, off)?;
-                wp = 0;
-                if wn == 0 {
-                    break;
-                }
+            size = size.saturating_mul(4);
+            if size > (1u64 << 28) {
+                return Ok(Vec::new());
             }
-            let start = wp;
-            let n = win[wp] as usize;
-            wp += 1;
+        }
+    }
+
+    /// 从缓冲区里顺序解码记录组，挑出 targets 指定的记录
+    fn scan_recs(
+        &self,
+        buf: &[u8],
+        rec0: u64,
+        targets: &[u32],
+    ) -> (Vec<Vec<(u8, u32)>>, bool) {
+        let mut out: Vec<Vec<(u8, u32)>> = Vec::with_capacity(targets.len());
+        let mut p = 0usize;
+        let mut cur = rec0;
+        let mut first = true;
+        let mut want = 0usize;
+        loop {
+            if want >= targets.len() {
+                return (out, true);
+            }
+            if p >= buf.len() {
+                return (out, false);
+            }
+            let Some(d) = get_vu_ck(buf, &mut p) else {
+                return (out, false);
+            };
+            // 窗口起点那一组的记录号已经从 refs.idx 拿到了，不能再加一次它的增量
+            if first {
+                first = false;
+            } else {
+                cur += d;
+            }
+            if p >= buf.len() {
+                return (out, false);
+            }
+            let n = buf[p] as usize;
+            p += 1;
             let mut ents = Vec::with_capacity(n);
             for _ in 0..n {
-                if wp >= wn {
-                    // 记录跨越窗口：补齐
-                    off += start as u64;
-                    wn = self.refs.read_at(&mut win, off)?;
-                    wp = 0;
-                    if wn == 0 {
-                        return Ok(out);
-                    }
+                if p >= buf.len() {
+                    return (out, false);
                 }
-                let k = win[wp];
-                wp += 1;
-                let mut p = wp;
-                let idx = get_vu(&win[..wn], &mut p);
-                wp = p;
+                let k = buf[p];
+                p += 1;
+                let Some(idx) = get_vu_ck(buf, &mut p) else {
+                    return (out, false);
+                };
                 ents.push((k, idx as u32));
             }
-            off += start as u64;
-            if want < recs.len() && cur == recs[want] as usize {
+            while want < targets.len() && (targets[want] as u64) < cur {
+                out.push(Vec::new());
+                want += 1;
+            }
+            if want < targets.len() && targets[want] as u64 == cur {
                 out.push(ents);
                 want += 1;
             }
-            cur += 1;
         }
-        Ok(out)
     }
 
     pub fn record(&self, rec: u32) -> Result<Vec<(u8, u32)>> {
@@ -2102,6 +2267,187 @@ impl SegDb {
         Ok((out, total))
     }
 
+    /// 库自检：post 段编码、refs 段编码、以及"实体的命中记录里真的有这个实体"。
+    /// 查询串人这类问题，跑一遍 verify 就能当场看见。
+    pub fn verify(&self, sample: usize) -> Result<()> {
+        println!("库：{}", self.dir.display());
+        println!("  记录 {}  实体 {:?}  边 {}", self.records, self.per_kind, self.edges);
+
+        // ---- post 段：顺序解码所有实体，检查记录号严格递增且不越界
+        for k in Kind::ALL {
+            let ki = k as usize;
+            let mut off = 0u64;
+            let mut buf = vec![0u8; 1 << 24];
+            let mut ents = 0usize;
+            let mut bad_order = 0u64;
+            let mut bad_range = 0u64;
+            let mut truncated = 0u64;
+            let mut carry: Vec<u8> = Vec::new();
+            loop {
+                let n = self.posts[ki].read_at(&mut buf, off)?;
+                if n == 0 {
+                    break;
+                }
+                off += n as u64;
+                let mut data = std::mem::take(&mut carry);
+                data.extend_from_slice(&buf[..n]);
+                let mut p = 0usize;
+                loop {
+                    if ents >= self.counts[ki].len() {
+                        break;
+                    }
+                    let cnt = self.counts[ki][ents] as usize;
+                    let mut prev = 0u64;
+                    let mut ok = true;
+                    let mut q = p;
+                    for j in 0..cnt {
+                        match get_vu_ck(&data, &mut q) {
+                            Some(d) => {
+                                prev += d;
+                                if prev >= self.records {
+                                    bad_range += 1;
+                                }
+                                if j > 0 && d == 0 {
+                                    bad_order += 1;
+                                }
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                    p = q;
+                    ents += 1;
+                }
+                carry.extend_from_slice(&data[p..]);
+                if carry.len() > 8 << 20 {
+                    truncated += 1;
+                    break;
+                }
+            }
+            if ents != self.counts[ki].len() || bad_order > 0 || bad_range > 0 {
+                println!(
+                    "  ❌ {} 段：解出 {}/{} 个实体，顺序异常 {}，记录号越界 {}",
+                    k.as_str(),
+                    ents,
+                    self.counts[ki].len(),
+                    bad_order,
+                    bad_range
+                );
+            } else {
+                println!("  ✅ {} 段：{} 个实体，记录号全部递增且 < {}", k.as_str(), ents, self.records);
+            }
+            let _ = truncated;
+        }
+
+        // ---- refs 段：组数、记录号
+        {
+            let mut off = 0u64;
+            let mut buf = vec![0u8; 1 << 24];
+            let mut carry: Vec<u8> = Vec::new();
+            let mut groups = 0u64;
+            let mut cur = 0u64;
+            let mut max_rec = 0u64;
+            let mut bad = 0u64;
+            loop {
+                let n = self.refs.read_at(&mut buf, off)?;
+                if n == 0 {
+                    break;
+                }
+                off += n as u64;
+                let mut data = std::mem::take(&mut carry);
+                data.extend_from_slice(&buf[..n]);
+                let mut p = 0usize;
+                loop {
+                    let mut q = p;
+                    let Some(d) = get_vu_ck(&data, &mut q) else { break };
+                    if q >= data.len() {
+                        break;
+                    }
+                    let cnt = data[q] as usize;
+                    q += 1;
+                    let mut ok = true;
+                    for _ in 0..cnt {
+                        if q >= data.len() {
+                            ok = false;
+                            break;
+                        }
+                        q += 1; // 实体类型
+                        if get_vu_ck(&data, &mut q).is_none() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                    if groups == 0 {
+                        if d != 0 {
+                            cur = d;
+                        }
+                    } else {
+                        cur += d;
+                    }
+                    max_rec = max_rec.max(cur);
+                    groups += 1;
+                    if cur >= self.records {
+                        bad += 1;
+                    }
+                    p = q;
+                }
+                carry.extend_from_slice(&data[p..]);
+                if carry.len() > 8 << 20 {
+                    break;
+                }
+            }
+            if groups != self.records || bad > 0 {
+                println!(
+                    "  ❌ 记录表：{} 组（manifest 说 {}），记录号越界 {}，最大记录号 {}",
+                    groups, self.records, bad, max_rec
+                );
+            } else {
+                println!("  ✅ 记录表：{} 组，最大记录号 {}", groups, max_rec);
+            }
+        }
+
+        // ---- 抽样交叉核对：实体的每条命中记录里，必须真的有这个实体
+        let mut checked = 0usize;
+        let mut wrong = 0usize;
+        for k in Kind::ALL {
+            let ki = k as usize;
+            let total = self.counts[ki].len();
+            if total == 0 {
+                continue;
+            }
+            let step = (total / sample.max(1)).max(1);
+            let mut i = 0usize;
+            while i < total && checked < sample * KIND_COUNT {
+                if self.counts[ki][i] > 0 {
+                    let mut recs = self.postings(ki, i as u64)?;
+                    recs.truncate(64);
+                    for r in recs {
+                        checked += 1;
+                        let ents = self.record(r)?;
+                        if !ents.iter().any(|(kk, ii)| *kk == k as u8 && *ii as u64 == i as u64) {
+                            wrong += 1;
+                        }
+                    }
+                }
+                i += step;
+            }
+        }
+        if wrong > 0 {
+            println!("  ❌ 抽样核对：{checked} 条关联里有 {wrong} 条对不上（记录里没有这个实体）");
+        } else {
+            println!("  ✅ 抽样核对：{checked} 条关联全部对得上");
+        }
+        Ok(())
+    }
+
     pub fn stats(&self) -> Result<serde_json::Value> {
         let mut per_kind = serde_json::Map::new();
         for (i, k) in Kind::ALL.iter().enumerate() {
@@ -2254,5 +2600,69 @@ mod tests {
             .collect();
         assert_eq!(addrs.len(), 5, "{:?}", addrs);
         assert!(addrs.iter().all(|a| a == "成都市青羊区示例路12-3号3栋2单元501号"), "{:?}", addrs);
+    }
+
+    #[test]
+    fn postings_and_records_roundtrip() {
+        // 回归：post 段曾把"绝对记录号"按"增量"读、偏移按 count 估长度算，
+        // 于是第 2 条命中起全部指向别人的记录（查询串人的根因）。
+        let d = tmp("roundtrip");
+        let p = d.join("x.txt");
+        let mut s = String::new();
+        for i in 0..2600u32 {
+            let phone = if i % 260 == 0 {
+                "13900000001".to_string()
+            } else {
+                format!("137{:08}", i)
+            };
+            s.push_str(&format!(
+                "张{}|5101041990010{:04}|{}|成都市青羊区示例路{}号
+",
+                i, i % 10000, phone, i
+            ));
+        }
+        fs::write(&p, s).unwrap();
+        let db = d.join("db");
+        let st = build(&BuildOpts {
+            dir: db.clone(),
+            inputs: vec![p.clone()],
+            format: crate::parse::Format::Auto,
+            pattern: None,
+            chunk: 1 << 20,
+            threads: 2,
+            stage: crate::stage::StageMode::Off,
+            stage_dir: None,
+            precheck: false,
+        })
+        .unwrap();
+        assert_eq!(st.records, 2600);
+        let db = SegDb::open(&db).unwrap();
+        let (pid, _) = db.find_exact(Kind::Phone, "13900000001").unwrap().unwrap();
+        let recs = db.postings_of(pid).unwrap();
+        let want: Vec<u32> = (0..2600u32).filter(|i| i % 260 == 0).collect();
+        assert_eq!(recs, want, "电话的命中记录号不对");
+
+        // 每个命中记录里必须真的是这个电话，且姓名/地址/身份证同源
+        for &r in &recs {
+            let ents = db.record(r).unwrap();
+            let keys: Vec<(u8, String)> = ents
+                .iter()
+                .map(|(k, i)| (*k, db.dicts[*k as usize].key_at(*i as u64).unwrap().unwrap()))
+                .collect();
+            assert!(
+                keys.iter().any(|(k, v)| *k == Kind::Phone as u8 && v == "13900000001"),
+                "记录 {} 里没有这个电话：{:?}",
+                r,
+                keys
+            );
+            let name = keys.iter().find(|(k, _)| *k == Kind::Name as u8).unwrap();
+            let addr = keys.iter().find(|(k, _)| *k == Kind::Address as u8).unwrap();
+            assert!(addr.1.ends_with(&format!("街{}号", r)), "记录 {} 串到了别人：{:?}", r, keys);
+            assert_eq!(name.1, format!("张{}", r));
+        }
+        // 邻居也必须是同一条记录里的
+        let nb = db.neighbors_grouped(pid, 100, 500).unwrap();
+        let names = nb.0.get(&(Kind::Name as u8)).map(|v| v.len()).unwrap_or(0);
+        assert_eq!(names, want.len(), "邻居数量不对");
     }
 }

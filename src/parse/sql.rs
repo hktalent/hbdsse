@@ -229,7 +229,7 @@ impl SqlParser {
                 field_to_entities(f, v, &mut ents);
             }
             if ents.len() >= 2 {
-                out.push(RawRow { ents, src: 0 });
+                out.push(RawRow { ents, src: 0, line: 0 });
             }
         }
         out

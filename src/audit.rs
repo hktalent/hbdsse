@@ -82,23 +82,25 @@ pub fn run(o: AuditOpts) -> Result<()> {
             } else {
                 ""
             };
-            match db.origin(*rec) {
+            let src = match db.origin(*rec) {
                 Some((path, ln)) => {
-                    let sheet = ln >> 24;
-                    let row = ln & 0xff_ffff;
-                    let where_ = if path.to_ascii_lowercase().ends_with(".xls")
-                        || path.to_ascii_lowercase().ends_with(".xlsx")
-                        || path.to_ascii_lowercase().ends_with(".xlsm")
-                        || path.to_ascii_lowercase().ends_with(".xlsb")
-                    {
-                        format!("{path} sheet #{sheet} 行 {row}")
+                    let low = path.to_ascii_lowercase();
+                    let is_sheet = low.ends_with(".xls")
+                        || low.ends_with(".xlsx")
+                        || low.ends_with(".xlsm")
+                        || low.ends_with(".xlsb")
+                        || low.ends_with(".ods");
+                    if is_sheet {
+                        format!(" ← {path} sheet #{} 行 {}", ln >> 24, ln & 0xff_ffff)
+                    } else if low.ends_with(".sql") {
+                        format!(" ← {path} 第 {ln} 条语句")
                     } else {
-                        format!("{path}:{ln}")
-                    };
-                    println!("  R{rec} ← {where_}");
+                        format!(" ← {path}:{ln}")
+                    }
                 }
-                None => {}
-            }
+                None => String::new(),
+            };
+            println!("  R{rec}{src}");
             println!("       {}{}", line.join(" | "), flag);
         }
 
