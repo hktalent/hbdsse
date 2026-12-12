@@ -221,7 +221,17 @@ function tick(n){
 
 let simLeft = 0;
 let autoFit = false;
-function runSim(ticks){ simLeft = Math.max(simLeft, ticks); if (!animating) loop(); }
+function runSim(ticks){
+  // 先同步跑一段（rAF 在后台标签页会被节流，甚至一次不来），
+  // 这样即使动画没跑完，布局和取景也已经是收敛后的样子
+  const warm = Math.min(ticks, 90);
+  for (let i = 0; i < warm; i++) tick(6);
+  const left = ticks - warm;
+  if (left <= 0){ autoFit = false; fitView(); draw(); return; }
+  fitView();
+  simLeft = Math.max(simLeft, left);
+  if (!animating) loop();
+}
 
 let animating = false;
 function loop(){
@@ -343,8 +353,24 @@ function draw(){
     ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
   }
 
-  // 节点（先画大的，标签按面积占位做防重叠剔除）
+  // 节点：先画完所有形状，再统一画标签和角标，避免后面的节点盖住前面的文字
   const ordered = [...state.nodes.values()].filter(visible).sort((a,b)=>radius(b)-radius(a));
+  for (const n of ordered){
+    const r = radius(n);
+    const c = (KIND[n.kind]||{}).color || '#888';
+    const sel = state.selected === n.id;
+    if (sel){
+      pathNode(ctx, n.kind, n.x, n.y, r+7);
+      ctx.fillStyle = 'rgba(79,157,255,.14)'; ctx.fill();
+    }
+    pathNode(ctx, n.kind, n.x, n.y, r);
+    ctx.fillStyle = c; ctx.globalAlpha = 0.92; ctx.fill(); ctx.globalAlpha = 1;
+    ctx.lineWidth = sel ? 3 : 1.4;
+    ctx.strokeStyle = sel ? '#ffffff' : 'rgba(8,12,18,.75)';
+    ctx.stroke();
+  }
+
+  // 标签：躲已画标签，也躲别的节点（压住超过 45% 面积就让位）
   const boxes = [];
   const nboxes = ordered.map(n=>{
     const e = Math.max(4, extentOf(n.kind, radius(n)) * 0.9);
@@ -356,40 +382,50 @@ function draw(){
     return (x*y) / Math.max(1, b[2]*b[3]);
   };
   const buried = (b, skipId) => nboxes.some(o => o.id !== skipId && cover(b, o) > 0.45);
+  // 标签不能跑出画布：换算成当前视口的左右边界，超了就整体平移回来
+  const wl = (-state.view.x + 6) / state.view.k;
+  const wr = (W - state.view.x - 6) / state.view.k;
+
+  const clashAt = (box, skipId) =>
+    boxes.some(b => !(box[0] > b[0]+b[2] || box[0]+box[2] < b[0] || box[1] > b[1]+b[3] || box[1]+box[3] < b[1])) ||
+    buried(box, skipId);
+
   for (const n of ordered){
     const r = radius(n);
-    const c = (KIND[n.kind]||{}).color || '#888';
+    const ext = extentOf(n.kind, r);
     const sel = state.selected === n.id;
-
-    if (sel){
-      pathNode(ctx, n.kind, n.x, n.y, r+7);
-      ctx.fillStyle = 'rgba(79,157,255,.14)'; ctx.fill();
-    }
-    pathNode(ctx, n.kind, n.x, n.y, r);
-    ctx.fillStyle = c; ctx.globalAlpha = 0.92; ctx.fill(); ctx.globalAlpha = 1;
-    ctx.lineWidth = sel ? 3 : 1.4;
-    ctx.strokeStyle = sel ? '#ffffff' : 'rgba(8,12,18,.75)';
-    ctx.stroke();
-
-    // 标签（与已画标签碰撞则跳过，避免糊成一团）
     const text = shortLabel(n);
     ctx.font = (sel ? '600 ' : '') + '11px -apple-system,PingFang SC,sans-serif';
     ctx.textAlign = 'center'; ctx.textBaseline = 'top';
     const tw = ctx.measureText(text).width;
-    const ty = n.y + extentOf(n.kind, r) + 4;
-    const box = [n.x - tw/2 - 3, ty - 1, tw + 6, 14];
-    let clash = sel || state.hover === n.id ? false :
-      boxes.some(b => !(box[0] > b[0]+b[2] || box[0]+box[2] < b[0] || box[1] > b[1]+b[3] || box[1]+box[3] < b[1])) ||
-      buried(box, n.id);
-    if (!clash || sel || state.hover === n.id){
-      boxes.push(box);
-      ctx.fillStyle = 'rgba(8,12,18,.7)';
-      ctx.fillRect(box[0], box[1], box[2], box[3]);
-      ctx.fillStyle = sel ? '#ffffff' : '#dbe7f3';
-      ctx.fillText(text, n.x, ty);
+    const forced = sel || state.hover === n.id;
+    // 依次试：下 / 上 / 右 / 左，挑第一个不打架的位置
+    const cands = [[0, ext+4], [0, -ext-18], [ext + tw/2 + 8, -7], [-ext - tw/2 - 8, -7]];
+    let box = null;
+    for (const [dx, dy] of cands){
+      let x0 = n.x + dx - tw/2 - 3;
+      if (x0 < wl) x0 = wl;
+      if (x0 + tw + 6 > wr) x0 = wr - tw - 6;
+      const cand = [x0, n.y + dy - 1, tw + 6, 14];
+      if (!clashAt(cand, n.id)){ box = cand; break; }
     }
+    if (!box && forced){
+      let x0 = n.x - tw/2 - 3;
+      if (x0 < wl) x0 = wl;
+      if (x0 + tw + 6 > wr) x0 = wr - tw - 6;
+      box = [x0, n.y + ext + 3, tw + 6, 14];
+    }
+    if (!box) continue;
+    boxes.push(box);
+    ctx.fillStyle = 'rgba(8,12,18,.72)';
+    ctx.fillRect(box[0], box[1], box[2], box[3]);
+    ctx.fillStyle = sel ? '#ffffff' : '#dbe7f3';
+    ctx.fillText(text, box[0] + 3 + tw/2, box[1] + 1);
+  }
 
-    // 可展开提示：显示还能展开多少个子节点
+  // 可展开角标最上层
+  for (const n of ordered){
+    const r = radius(n);
     const hidden = Math.max(0, (n.deg||0) - (n.childrenShown||0));
     if (n.hasMore && (n.level||0) < MAX_LEVEL && hidden >= 2){
       const bx = n.x + r*0.85, by = n.y - extentOf(n.kind, r)*0.9;
@@ -688,7 +724,7 @@ function fitView(){
   let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
   for (const n of ns){ minx=Math.min(minx,n.x); miny=Math.min(miny,n.y); maxx=Math.max(maxx,n.x); maxy=Math.max(maxy,n.y); }
   const pad = 56;
-  const k = Math.min(2, Math.max(0.12, Math.min((W-pad*2)/(maxx-minx+1), (H-pad*2)/(maxy-miny+1))));
+  const k = Math.min(1.6, Math.max(0.12, Math.min((W-pad*2)/(maxx-minx+1), (H-pad*2)/(maxy-miny+1))));
   state.view.k = k;
   state.view.x = W/2 - (minx+maxx)/2*k;
   state.view.y = H/2 - (miny+maxy)/2*k;

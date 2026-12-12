@@ -79,7 +79,9 @@ What you get on screen, in words:
 1. **Root query** (`/?q=赵六`) — the name node in the centre, one ring of neighbours around it
    (phones, IDs, addresses, postcodes). The header carries segment-wide totals (records, nodes,
    edges, counts per kind); each node is labelled `value · record count` with a `+N` badge for the
-   children still collapsed.
+   children still collapsed. The silhouette of a node carries its kind as well as the colour:
+   circle = name, card = ID, hexagon = phone, pin = address, diamond = postcode, pentagon = case
+   handler — a wall of identical circles is unreadable once a few hundred nodes are on screen.
 2. **Second layer** (`/?q=赵六&expand=phone,address`) — expanding a phone and an address pulls in the
    *other* people who share them, and the right-hand panel lists those peers with their record
    counts. One click = one more ring, hard stop at three.
