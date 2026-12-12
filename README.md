@@ -268,6 +268,24 @@ To get below 1× of the input size, three things are not implemented yet (ordere
 payoff): skip `vidx` for numeric kinds (≈ 20 %), fold chunk metadata into the chunk header
 (≈ 7 %), zstd-dictionary the value strings (≈ 25–35 %).
 
+### v3 on a real library (124.65 M records, 44.3 GB of input, 43 files)
+
+Graph query latency, warm cache, one ID card with 4 source records:
+
+| Depth | Nodes returned | Time |
+|---|---|---|
+| 1 | 13 | **0.64 s** |
+| 2 | 172 | **1.37 s** |
+| 3 | 1 951 | **13.6 s** |
+
+Depth 3 used to take 158 s: the expansion asked for an exact degree of *every* neighbour, which
+meant one extra co-occurrence scan per neighbour (tens of thousands per query). Neighbour degrees
+are now approximated from the record count — the field exists only to tell the UI whether a node
+is worth opening — and the expanded node still reports its exact neighbour count.
+
+Parsing a 338 MB / 3.2 M-row set takes 32–33 s end to end (≈10 MB/s, 8 threads), and a resumed run
+that replays 9 of 24 tasks takes 26 s.
+
 ### v2 segment vs v1 B-tree, same file
 
 203 MB / 2 000 000 rows (name, 20-digit ID, mobile, address), 8-core Mac, internal SSD:
@@ -434,6 +452,52 @@ To see it for one file, row by row (each line should contain exactly one name):
 
 **A database built by an older version keeps the wrong mapping — rebuild it** (`build --db ...`
 writes a new generation; the old one stays around for rollback until the next build).
+
+### Columns lie: fields are recognised by shape, not by position
+
+Column voting fixes a *consistently* wrong header. Real exports are worse than that: the header
+shifts by one column on page 400, a cell holds two values, the ID column carries a mobile, the
+address column carries a postcode. Any parser that only trusts column order corrupts those rows —
+and a corrupted row is exactly how one person's phone ends up attached to someone else's name.
+
+Every cell is therefore typed **twice**: once by its column, once by its own shape
+(`src/parse/detect.rs`). The shape verdict wins when it is strong (confidence ≥ 80):
+
+| Shape | Confidence | Notes |
+|---|---|---|
+| 18-digit ID with a valid checksum | 100 | birth date is re-validated; an impossible date is kept but flagged |
+| 18-digit ID with a bad checksum | 80 | kept and flagged — bad IDs exist in real corpora |
+| 11-digit mobile (`1[3-9]…`) | 95 | |
+| Landline with area code (`028-86661234`) | 88 | |
+| Address (≥2 of 省/市/区/街/号/栋/单元/室, or keyword + house number) | 82–90 | digits are never stripped |
+| 15-digit legacy ID with a real birth date | 70 | |
+| `YYYYMMDDHHMMSS` / `YYYYMMDDHHMM` | **dropped** | `20030901000000` is a timestamp, not a person |
+| 2 CJK characters | 62 | only used as a fallback, never overrides a column |
+| 3–4 CJK characters | 50 | a company name looks like this too, so it cannot be strong evidence |
+
+Two rules keep this from making things worse:
+
+- **A cell that is one value gets reclassified; a cell that is a list does not.** `示例路12号,张三`
+  is still split as a list, so the name is not swallowed by the address branch.
+- **Address is tested before postcode.** The postcode branch would otherwise read
+  `…11栋1单元401室` as postal code `111401`.
+
+#### One row, several people
+
+When a row yields **two or more distinct ID cards**, it is split into that many records, aligning
+the k-th name with the k-th ID, phone, address (each kind keeps its own cursor, so a phone is never
+copied onto two people). Family-member names stay with the first record instead of joining the
+alignment. A sibling problem — one name, four IDs — keeps the name with the first ID only; the
+remaining IDs are dropped rather than glued to a person they do not belong to.
+
+`--format` is unchanged (`auto` still sniffs labeled / delimited / SQL / workbook), the recognition
+layer sits inside `field_to_entities` so **all** input formats get it.
+
+#### Parser version
+
+`PARSE_VERSION` (`src/parse/mod.rs`) is part of the resume fingerprint. Bump it whenever the
+value → entity rules change: old checkpoints and old paragraph caches are then discarded instead of
+being replayed into a database that would be half old-rules, half new-rules.
 
 ### Precheck: skip files that hold no people
 
@@ -621,8 +685,33 @@ Two consequences worth knowing:
 
 - A skipped file is skipped **even if the parser has improved since**. If you upgraded and want the
   new parsing to apply, you must `--reset` (or delete the DB). The CLI says so explicitly.
+  `build` (v2/v3) does not have this problem: `PARSE_VERSION` is part of its cache fingerprint, so a
+  parser upgrade invalidates the cache instead of silently replaying old rules (see below).
 - Re-reading without a checkpoint is safe but wasteful: identical records are dropped by the
   fingerprint table (`重复数据自动丢弃 N 条`), so the result is correct, it just costs the I/O again.
+
+#### v2 `build` resume (paragraph cache)
+
+`build` splits large files into 16 MB tasks, parses them in parallel, and writes each finished
+task's result into `<db>/<gen>/jobs/`. A new run reuses that directory when the fingerprint
+matches, so a killed build **continues instead of restarting**:
+
+```
+断点续跑：复用上一代目录 gen-1797086970488（已完成的解析分段直接回放）
+  解析线程 8，任务 24 段（其中 9 段上次已完成，直接回放 · 断点缓存 0.24 GB）
+```
+
+- Fingerprint = `PARSE_VERSION` + format/pattern + the file list with size and mtime. Change any of
+  them and the cache is discarded (stale generations are deleted at startup).
+- The cache holds only a **prefix**: once `--job-cache-gb` (default 16) is exceeded, new tasks stop
+  being cached, so resume always continues from the first uncached task. Expect ≈1.9× the input
+  bytes for the cached part; 44 GB of input therefore caches roughly the first 8 GB.
+- On success the cache is deleted; the generation is sealed and `CURRENT` switches atomically.
+- `--job-cache false` turns it off entirely (nothing on disk, no resume).
+
+Verified with `kill -9` twice on a 338 MB / 3.2 M-row set (24 tasks): 8 tasks cached after the
+first kill, 11 after the second, and the finished run reported exactly `3 200 008` records with the
+same entity counts and edge count as a clean build.
 
 #### v2 `build --reset`
 

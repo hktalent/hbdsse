@@ -1,0 +1,399 @@
+//! 模式识别层：不信任列，按值本身的形态判断它是什么。
+//!
+//! 真实语料里"列错"是常态：导出系统的列顺序变了、CSV 少了/多了一个分隔符、
+//! Excel 里一格塞了两个人的信息、身份证列里混进了手机号。
+//! 只按列名/列序判定，一次错位就会把整行的人拆错、把两个人粘成一个。
+//!
+//! 所以每个值都先过一遍这里：认出强形态（身份证校验位、手机号前缀、
+//! 地址关键词、日期的 14 位时间戳……），强形态直接覆盖列的判断；
+//! 认不出的才回落到列语义。
+
+use crate::model::{Kind, FLAG_ID_BAD};
+use crate::normalize::*;
+
+/// 一次识别的结果。
+#[derive(Clone, Copy, Debug)]
+pub struct Verdict {
+    pub kind: Option<Kind>,
+    /// 0..=100。>=80 视为"强形态"，可以覆盖列的判断。
+    pub conf: u8,
+    pub flags: u32,
+    /// 明显不是身份数据（14 位时间戳、精度丢失的号码），直接丢弃
+    pub junk: bool,
+}
+
+impl Verdict {
+    const NONE: Verdict = Verdict { kind: None, conf: 0, flags: 0, junk: false };
+    fn of(kind: Kind, conf: u8) -> Verdict {
+        Verdict { kind: Some(kind), conf, flags: 0, junk: false }
+    }
+    fn junk() -> Verdict {
+        Verdict { kind: None, conf: 100, flags: 0, junk: true }
+    }
+}
+
+fn is_leap(y: u32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in(y: u32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// 8 位日期是否真实（19900230 这种不算）
+pub fn date8_ok(s: &str) -> bool {
+    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let y: u32 = s[0..4].parse().unwrap_or(0);
+    let m: u32 = s[4..6].parse().unwrap_or(0);
+    let d: u32 = s[6..8].parse().unwrap_or(0);
+    (1900..=2099).contains(&y) && (1..=12).contains(&m) && d >= 1 && d <= days_in(y, m)
+}
+
+fn time_ok(s: &str) -> bool {
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let h: u32 = s[0..2].parse().unwrap_or(99);
+    let mi: u32 = s[2..4].parse().unwrap_or(99);
+    let se: u32 = s[4..6].parse().unwrap_or(99);
+    h < 24 && mi < 60 && se < 60
+}
+
+/// 14 位 "YYYYMMDDhhmmss"、12 位 "YYYYMMDDhhmm" → 是时间戳，不是身份证
+pub fn looks_like_timestamp(s: &str) -> bool {
+    match s.len() {
+        14 => date8_ok(&s[0..8]) && time_ok(&s[8..14]),
+        12 => date8_ok(&s[0..8]) && s[8..12].bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+fn compact(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 核心：认形态。
+pub fn detect(raw: &str) -> Verdict {
+    let t = norm_text(raw);
+    if t.is_empty() {
+        return Verdict::NONE;
+    }
+    let c = compact(&t);
+
+    // ---- 身份证：18 位（17 数字 + 校验位），校验位合法是铁证
+    if c.len() == 18 && c[..17].bytes().all(|b| b.is_ascii_digit()) {
+        let last = c.as_bytes()[17];
+        if last.is_ascii_digit() || last == b'X' {
+            if id_checksum_ok(&c) {
+                // 出生日期不存在的号（19800230…）是脏号，但仍然是一个具体的人
+                let mut v = Verdict::of(Kind::IdCard, 100);
+                if !date8_ok(&c[6..14]) {
+                    v.flags |= FLAG_ID_BAD as u32;
+                }
+                return v;
+            }
+            // 校验位错 + 尾部 0000：Excel/Navicat 把 18 位号存成 double 丢精度，
+            // 成百上千个不同的人会塌缩成同一个串，这种必须丢
+            if c.ends_with("0000") {
+                return Verdict::junk();
+            }
+            let mut v = Verdict::of(Kind::IdCard, 80);
+            v.flags |= FLAG_ID_BAD as u32;
+            return v;
+        }
+    }
+
+    // ---- 15 位老身份证：6 位地区 + 6 位生日 + 3 位顺序码，生日必须真实
+    if c.len() == 15 && all_digits(&c) {
+        let y: u32 = format!("19{}", &c[6..8]).parse().unwrap_or(0);
+        let m: u32 = c[8..10].parse().unwrap_or(0);
+        let d: u32 = c[10..12].parse().unwrap_or(0);
+        if (1..=12).contains(&m) && d >= 1 && d <= days_in(y, m) {
+            let mut v = Verdict::of(Kind::IdCard, 70);
+            v.flags |= FLAG_ID_BAD as u32;
+            return v;
+        }
+    }
+
+    // ---- 14/12 位时间戳：绝不可能是身份证
+    if all_digits(&c) && looks_like_timestamp(&c) {
+        return Verdict::junk();
+    }
+
+    // ---- 手机号：11 位、1[3-9] 开头
+    if c.len() == 11 && all_digits(&c) {
+        let b = c.as_bytes();
+        if b[0] == b'1' && (b'3'..=b'9').contains(&b[1]) {
+            return Verdict::of(Kind::Phone, 95);
+        }
+    }
+
+    // ---- 座机：区号 0 + 7/8 位号码，可带 - 或分机
+    let land: String = t
+        .chars()
+        .filter(|ch| ch.is_ascii_digit() || *ch == '-')
+        .collect();
+    if land.len() >= 10 && land.len() <= 24 {
+        let parts: Vec<&str> = land.split('-').filter(|p| !p.is_empty()).collect();
+        if let Some(area) = parts.first() {
+            if area.len() >= 3 && area.len() <= 4 && area.starts_with('0') && all_digits(area) {
+                let num = parts.get(1).copied().unwrap_or("");
+                if (7..=8).contains(&num.len()) && all_digits(num) {
+                    return Verdict::of(Kind::Phone, 88);
+                }
+            }
+        }
+    }
+
+    let kw = addr_kw_count(&t);
+    let has_digit = t.bytes().any(|b| b.is_ascii_digit());
+    let cjk_n = t.chars().filter(|c| is_cjk(*c)).count();
+    let names_like = cjk_n >= 2 && kw == 0 && !has_digit;
+
+    // ---- 地址：省/市/区/街/号/栋/单元/室 这类词出现两个以上，或带门牌号。
+    // 必须排在邮编前面：地址里的门牌号拼起来也常常正好 6 位数字
+    // （…11栋1单元401室 → 111401），先判邮编会把整条地址吞成邮编。
+    if kw >= 2 || (kw >= 1 && t.chars().count() >= 8 && has_digit) {
+        return Verdict::of(Kind::Address, if kw >= 3 { 90 } else { 82 });
+    }
+
+    // ---- 邮编：整格就是 6 位数字（带「邮编」前缀也认）。可信度低，
+    // 只在列本身说"这是邮编"或列判不出来时才采用
+    if c.len() == 6 && all_digits(&c) && cjk_n == 0 && !c.starts_with('0') && t.chars().count() <= 8 {
+        return Verdict::of(Kind::Postal, 45);
+    }
+
+    // ---- 姓名：2~4 个汉字，无地址关键词、无数字
+    if names_like && cjk_n <= 4 {
+        // 2 字最像人名；3~4 字可能是公司/店铺（示例大厦），置信度压低，
+        // 只用来兜底，不至于把单位名塞进人名
+        return Verdict::of(Kind::Name, if cjk_n == 2 { 62 } else { 50 });
+    }
+    // 少数民族姓名：带间隔号
+    if t.contains('·') && cjk_n >= 2 && kw == 0 && t.chars().count() <= 24 {
+        return Verdict::of(Kind::Name, 66);
+    }
+    // 纯数字但没有形态：可能单位编号/工号，不当身份字段
+    Verdict::NONE
+}
+
+/// 从一段自由文本里"捞"出所有身份字段（标签式或裸形态都吃）。
+/// 用于列判不出来、或一格塞了整句话的情况。
+pub fn scan_text(raw: &str) -> Vec<(Kind, String)> {
+    let mut out: Vec<(Kind, String)> = Vec::new();
+    let t = norm_text(raw);
+    if t.is_empty() {
+        return out;
+    }
+    // 1) 标签式：「姓名：张三」「身份证号 5101…」
+    for (label, val) in split_labeled(&t) {
+        let f = crate::parse::map_header(&label);
+        let mut tmp = Vec::new();
+        crate::parse::field_to_entities(f, &val, &mut tmp);
+        for e in tmp {
+            out.push((e.kind, e.key));
+        }
+    }
+    // 2) 裸形态：按非字母数字（保留汉字）切开逐个试
+    let mut cur = String::new();
+    let mut flush = |cur: &mut String, out: &mut Vec<(Kind, String)>| {
+        if cur.is_empty() {
+            return;
+        }
+        let v = detect(cur);
+        if let Some(k) = v.kind {
+            if v.conf >= 70 {
+                // 用对应类型的正规化再收一次，保证 key 和别处一致
+                let mut tmp = Vec::new();
+                crate::parse::field_to_entities(field_of(k), cur, &mut tmp);
+                for e in tmp {
+                    out.push((e.kind, e.key));
+                }
+            }
+        }
+        cur.clear();
+    };
+    for ch in t.chars() {
+        if ch.is_ascii_alphanumeric() || is_cjk(ch) || ch == '·' || ch == '-' {
+            cur.push(ch);
+        } else {
+            flush(&mut cur, &mut out);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn field_of(k: Kind) -> crate::parse::Field {
+    use crate::parse::Field;
+    match k {
+        Kind::Name => Field::Name,
+        Kind::Phone => Field::Phone,
+        Kind::IdCard => Field::IdCard,
+        Kind::Address => Field::AddrHome,
+        Kind::Postal => Field::Postal,
+        Kind::Agent => Field::Agent,
+    }
+}
+
+/// 「姓名：张三 电话：138…」→ [("姓名","张三"), ("电话","138…")]
+fn split_labeled(t: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut idx: Vec<usize> = Vec::new();
+    // 找形如 "xx:" / "xx：" 的标签起点
+    let chars: Vec<char> = t.chars().collect();
+    let mut i = 0usize;
+    let mut last_label_end = 0usize;
+    let mut cur_label = String::new();
+    let mut cur_val_start = 0usize;
+    while i < chars.len() {
+        if chars[i] == ':' || chars[i] == '：' {
+            // 往回取标签（最多 6 个字，且不含空格/分隔符）
+            let mut j = i;
+            let mut lab: Vec<char> = Vec::new();
+            while j > 0 && lab.len() < 6 {
+                let c = chars[j - 1];
+                if c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '|' | '、') {
+                    break;
+                }
+                lab.push(c);
+                j -= 1;
+            }
+            if !lab.is_empty() {
+                // 收上一段的"值"
+                if !cur_label.is_empty() {
+                    let val: String = chars[cur_val_start..j].iter().collect::<String>();
+                    let val = val.trim_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '|')
+                    });
+                    if !val.is_empty() {
+                        out.push((cur_label.clone(), val.to_string()));
+                    }
+                }
+                last_label_end = i + 1;
+                cur_label = lab.into_iter().rev().collect();
+                cur_val_start = last_label_end;
+                idx.push(i);
+            }
+        }
+        i += 1;
+    }
+    if !cur_label.is_empty() && cur_val_start < chars.len() {
+        let val: String = chars[cur_val_start..].iter().collect::<String>();
+        let val = val.trim();
+        if !val.is_empty() {
+            out.push((cur_label, val.to_string()));
+        }
+    }
+    let _ = idx;
+    out
+}
+
+/// 一行里塞了多个人的信息时（导出合并、列错位），把实体切成多条记录。
+///
+/// 触发条件只认「≥2 个不同身份证」——这是"这一行不止一个人"最硬的信号。
+/// 切法：按出现顺序对齐（第 k 个姓名 ↔ 第 k 个身份证 ↔ 第 k 个电话/地址…），
+/// 每种类型用各自的游标，**绝不把一个电话复制给两个人**，宁缺勿错。
+/// 家庭成员标记的名字只跟第一组，不参与主对齐。
+pub fn split_persons(ents: Vec<crate::model::Entity>) -> Vec<Vec<crate::model::Entity>> {
+    use crate::model::Entity;
+    let n_ids = ents.iter().filter(|e| e.kind == Kind::IdCard).count();
+    if n_ids < 2 {
+        return vec![ents];
+    }
+    let n = n_ids;
+    let mut groups: Vec<Vec<Entity>> = (0..n).map(|_| Vec::new()).collect();
+    let mut cursor: [usize; 6] = [0; 6];
+    for e in ents {
+        let ki = e.kind as usize;
+        let family = e.flags & crate::model::FLAG_FAMILY != 0;
+        let slot = if family { 0 } else { cursor[ki] };
+        let slot = slot.min(n - 1);
+        if !family {
+            cursor[ki] = cursor[ki].saturating_add(1);
+        }
+        groups[slot].push(e);
+    }
+    groups.retain(|g| !g.is_empty());
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idcard_strong() {
+        let v = detect("510104199001011230");
+        assert_eq!(v.kind, Some(Kind::IdCard));
+        assert!(v.conf >= 90, "{:?}", v);
+        // 校验位错但形态对：留着，打标记
+        let v = detect("510104199001011239");
+        assert_eq!(v.kind, Some(Kind::IdCard));
+        assert_eq!(v.flags & FLAG_ID_BAD as u32, FLAG_ID_BAD as u32);
+    }
+
+    #[test]
+    fn timestamps_are_junk_not_idcard() {
+        for s in ["20030901000000", "20030919165847", "19900101000000"] {
+            let v = detect(s);
+            assert!(v.junk, "{} 被当成数据了: {:?}", s, v);
+        }
+        // 14 位的脏号码但不是时间戳，仍然按身份证收（真实库里有人为加位）
+        let v = detect("51010419900101");
+        assert!(!v.junk);
+    }
+
+    #[test]
+    fn phone_vs_postal_vs_address() {
+        assert_eq!(detect("13800000009").kind, Some(Kind::Phone));
+        assert_eq!(detect("028-86661234").kind, Some(Kind::Phone));
+        assert_eq!(detect("610000").kind, Some(Kind::Postal));
+        let v = detect("四川省成都市青羊区示例大道东三段示例花园小区11栋1单元401室");
+        assert_eq!(v.kind, Some(Kind::Address));
+        assert!(v.conf >= 80);
+        // 门牌号带数字的短地址
+        assert_eq!(detect("示例路12号3栋2单元501号").kind, Some(Kind::Address));
+    }
+
+    #[test]
+    fn name_only_when_name_like() {
+        assert_eq!(detect("赵六").kind, Some(Kind::Name));
+        assert_eq!(detect("欧阳娜娜").kind, Some(Kind::Name));
+        // 4 字单位名和人名本来就分不开，置信度压低即可，不能当强证据
+        assert!(detect("示例大厦").conf < 80);
+        assert_eq!(detect("成都市青羊区示例大厦").kind, Some(Kind::Address));
+    }
+
+    #[test]
+    fn scan_free_text() {
+        let got = scan_text("姓名：张三 身份证：510104199001011230 电话：13800000009");
+        let kinds: Vec<Kind> = got.iter().map(|(k, _)| *k).collect();
+        assert!(kinds.contains(&Kind::Name), "{:?}", got);
+        assert!(kinds.contains(&Kind::IdCard), "{:?}", got);
+        assert!(kinds.contains(&Kind::Phone), "{:?}", got);
+    }
+}

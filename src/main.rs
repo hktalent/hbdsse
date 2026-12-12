@@ -157,6 +157,12 @@ enum Cmd {
         /// 构建成功后删掉所有旧代与遗留文件，只保留本次结果（关系完全重新生成）
         #[arg(long)]
         reset: bool,
+        /// 分段结果落盘，中断后接着跑（默认开）
+        #[arg(long, default_value_t = true)]
+        job_cache: bool,
+        /// 断点缓存上限（GB），超了只保留前缀
+        #[arg(long, default_value_t = 16.0)]
+        job_cache_gb: f64,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -423,7 +429,20 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(api::serve(st, db.clone(), web, port))?;
         }
-        Cmd::Build { db, input, format, pattern, chunk, threads, stage, stage_dir, precheck, reset } => {
+        Cmd::Build {
+            db,
+            input,
+            format,
+            pattern,
+            chunk,
+            threads,
+            stage,
+            stage_dir,
+            precheck,
+            reset,
+            job_cache,
+            job_cache_gb,
+        } => {
             let t0 = std::time::Instant::now();
             let st = seg_db::build(&seg_db::BuildOpts {
                 dir: db.clone(),
@@ -436,6 +455,8 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("--stage 只接受 auto / on / off"))?,
                 stage_dir,
                 precheck: !matches!(precheck.as_str(), "off" | "false" | "0" | "no"),
+                job_cache,
+                job_cache_gb,
             })?;
             println!("段已生成：{}（当前代 {}）", db.display(), seg_db::current_stamp(&db));
             println!(

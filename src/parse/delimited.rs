@@ -170,7 +170,7 @@ impl DelimParser {
         // 表头行必须跳过，否则「姓名」两个字会被当成一个人的名字入库
         for (i, v) in rows.iter().enumerate().skip(skip) {
             let line = lno.get(i).copied().unwrap_or(0);
-            if let Some(r) = Self::row_of(&cols, v, line) {
+            for r in Self::rows_of(&cols, v, line) {
                 self.replay.push(r);
             }
         }
@@ -188,7 +188,13 @@ impl DelimParser {
                 return None;
             }
             let cols = self.cols.as_ref().unwrap();
-            return Self::row_of(cols, &vals, self.lineno);
+            let mut rows = Self::rows_of(cols, &vals, self.lineno);
+            if rows.is_empty() {
+                return None;
+            }
+            // 一行多人拆出来的第 2 条起，交给 drain() 一并吐出去
+            self.replay.extend(rows.drain(1..));
+            return rows.pop();
         }
 
         // 预热：先攒行，攒够一次定案
@@ -237,19 +243,22 @@ impl DelimParser {
         best
     }
 
-    fn row_of(cols: &[Field], vals: &[String], line: u32) -> Option<RawRow> {
+    fn pairs(cols: &[Field], vals: &[String]) -> Vec<(Field, String)> {
+        vals.iter()
+            .enumerate()
+            .map(|(i, v)| (cols.get(i).copied().unwrap_or(Field::Unknown), v.clone()))
+            .collect()
+    }
+
+    fn rows_of(cols: &[Field], vals: &[String], line: u32) -> Vec<RawRow> {
         if cols.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let mut ents = Vec::with_capacity(vals.len());
-        for (i, v) in vals.iter().enumerate() {
-            let f = cols.get(i).copied().unwrap_or(Field::Unknown);
-            field_to_entities(f, v, &mut ents);
-        }
-        if ents.len() < 2 {
-            return None;
-        }
-        Some(RawRow { ents, src: 0, line })
+        super::rows_of(&Self::pairs(cols, vals), line)
+    }
+
+    fn row_of(cols: &[Field], vals: &[String], line: u32) -> Option<RawRow> {
+        Self::rows_of(cols, vals, line).into_iter().next()
     }
 }
 

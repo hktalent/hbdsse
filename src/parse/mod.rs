@@ -6,7 +6,13 @@
 //! 3. sql      INSERT INTO ... VALUES (...),(...);  （支持 CREATE TABLE 列序推断）
 //! 4. regex    用户自定义正则（命名捕获组 name/id/phone/addr/...）
 
+/// 解析规则版本。改动任何「值 → 实体」的判定（模式识别、正规化、拆行）都要 +1：
+/// 断点表按版本隔离，旧版本留下的进度不会被误当成「这份文件已经解析完了」，
+/// 否则换了解析器却跳过已完成文件，库里会是一半旧规则、一半新规则的混合数据。
+pub const PARSE_VERSION: u32 = 2;
+
 pub mod delimited;
+pub mod detect;
 pub mod labeled;
 pub mod regexp;
 pub mod sql;
@@ -142,6 +148,51 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
     let addr_in_name_col =
         delimited::looks_like_addr(raw) || crate::normalize::addr_kw_count(raw) >= 2;
 
+    // 列错位是常态：先看值自己长什么样，强形态直接覆盖列的判断。
+    // 例：身份证列里放的是手机号、姓名列里放的是地址、地址列里塞了两个人的门牌。
+    let v = detect::detect(raw);
+    if v.junk {
+        return;
+    }
+    if let Some(k) = v.kind {
+        let same = matches!(
+            (k, field),
+            (crate::model::Kind::Name, Field::Name | Field::Family | Field::Agent)
+                | (crate::model::Kind::IdCard, Field::IdCard)
+                | (crate::model::Kind::Phone, Field::Phone)
+                | (crate::model::Kind::Address, Field::AddrHome | Field::AddrWork)
+                | (crate::model::Kind::Postal, Field::Postal)
+        );
+        let single = !raw.contains([',', '，', '、', ';', '；', '|']);
+        if !same && single && v.conf >= 80 {
+            let mut extra = v.flags;
+            if field == Field::Family {
+                extra |= FLAG_FAMILY as u32;
+            }
+            if field == Field::Agent {
+                extra |= FLAG_AGENT as u32;
+            }
+            let mut tmp = Vec::new();
+            field_to_entities(by_kind(k), raw, &mut tmp);
+            for mut e in tmp {
+                e.flags = e.flags | extra as u8;
+                out.push(e);
+            }
+            if !out.is_empty() {
+                return;
+            }
+        }
+    }
+    // 列本身判不出来（Unknown/Ignore）：从这格自由文本里捞所有能认出的字段
+    if matches!(field, Field::Unknown | Field::Ignore) {
+        for (k, key) in detect::scan_text(raw) {
+            out.push(crate::model::Entity::new(k, key, raw.to_string(), 0));
+        }
+        if !out.is_empty() {
+            return;
+        }
+    }
+
     // 强地址：关键词 ≥3 且够长，任何列都必须按地址收。
     // 否则列投票把地址判成电话列时，norm_phone 会把「…11栋1单元401室」抽成 111401 假座机。
     if raw.chars().count() >= 10 && crate::normalize::addr_kw_count(raw) >= 3 {
@@ -218,6 +269,30 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
     }
 }
 
+fn by_kind(k: crate::model::Kind) -> Field {
+    match k {
+        crate::model::Kind::Name => Field::Name,
+        crate::model::Kind::Phone => Field::Phone,
+        crate::model::Kind::IdCard => Field::IdCard,
+        crate::model::Kind::Address => Field::AddrHome,
+        crate::model::Kind::Postal => Field::Postal,
+        crate::model::Kind::Agent => Field::Agent,
+    }
+}
+
+/// 按「字段:值」列表组装记录，必要时拆成多条（一行多人）
+pub fn rows_of(fields: &[(Field, String)], line: u32) -> Vec<RawRow> {
+    let mut ents = Vec::with_capacity(fields.len());
+    for (f, v) in fields {
+        field_to_entities(*f, v, &mut ents);
+    }
+    detect::split_persons(ents)
+        .into_iter()
+        .filter(|g| g.len() >= 2)
+        .map(|ents| RawRow { ents, src: 0, line })
+        .collect()
+}
+
 #[allow(dead_code)]
 /// 按「字段:值」列表组装一行记录
 pub fn row_from_fields(fields: &[(Field, String)]) -> Option<RawRow> {
@@ -284,6 +359,50 @@ mod guard_tests {
         field_to_entities(Field::Family, "示例路12号,张三", &mut ents);
         assert!(ents.iter().any(|e| e.kind == Kind::Address && e.key.contains("12号")), "{:?}", ents);
         assert!(ents.iter().any(|e| e.kind == Kind::Name && e.key == "张三"), "{:?}", ents);
+    }
+
+    #[test]
+    fn mislabeled_columns_are_reclassified() {
+        // 身份证列里放手机号、姓名列里放地址：都按值自己认
+        let mut ents = Vec::new();
+        field_to_entities(Field::IdCard, "13800000009", &mut ents);
+        assert_eq!(ents.len(), 1);
+        assert_eq!(ents[0].kind, Kind::Phone, "{:?}", ents);
+
+        let mut ents = Vec::new();
+        field_to_entities(Field::Phone, "510104199001011230", &mut ents);
+        assert_eq!(ents[0].kind, Kind::IdCard, "{:?}", ents);
+
+        let mut ents = Vec::new();
+        field_to_entities(Field::Postal, "四川省成都市青羊区示例大道东三段示例花园小区11栋1单元401室", &mut ents);
+        assert_eq!(ents[0].kind, Kind::Address, "{:?}", ents);
+        assert!(ents[0].key.contains("11栋1单元401室"), "门牌号丢了: {:?}", ents);
+
+        // 14 位时间戳不能当身份证
+        let mut ents = Vec::new();
+        field_to_entities(Field::IdCard, "20030901000000", &mut ents);
+        assert!(ents.is_empty(), "时间戳被当成身份证: {:?}", ents);
+    }
+
+    #[test]
+    fn one_row_two_people_is_split() {
+        let pairs = vec![
+            (Field::Name, "张三".to_string()),
+            (Field::IdCard, "510104199001011230".to_string()),
+            (Field::Phone, "13800000009".to_string()),
+            (Field::Name, "李四".to_string()),
+            (Field::IdCard, "510104199001011231".to_string()),
+            (Field::Phone, "13900000001".to_string()),
+        ];
+        let rows = rows_of(&pairs, 7);
+        assert_eq!(rows.len(), 2, "一行两个人没拆开: {:?}", rows);
+        let k1: Vec<&str> = rows[0].ents.iter().map(|e| e.key.as_str()).collect();
+        let k2: Vec<&str> = rows[1].ents.iter().map(|e| e.key.as_str()).collect();
+        assert!(k1.contains(&"张三") && k1.contains(&"510104199001011230") && k1.contains(&"13800000009"), "{:?}", k1);
+        assert!(k2.contains(&"李四") && k2.contains(&"510104199001011231") && k2.contains(&"13900000001"), "{:?}", k2);
+        // 绝不能串：张三名下不能出现李四的电话
+        assert!(!k1.contains(&"13900000001"), "{:?}", k1);
+        assert!(!k2.contains(&"13800000009"), "{:?}", k2);
     }
 
     #[test]

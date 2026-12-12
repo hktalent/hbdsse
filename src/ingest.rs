@@ -143,12 +143,18 @@ pub fn run(opts: IngestOpts) -> Result<Summary> {
         anyhow::bail!("没有找到输入文件: {:?}", opts.inputs);
     }
 
+    let ckpt_prefix = format!("ckpt:v{}:", crate::parse::PARSE_VERSION);
+    let mut stale: Vec<String> = Vec::new();
     let saved: HashMap<String, Ckpt> = {
         let r = db.begin_read()?;
         let t = r.open_table(META)?;
         let mut m = HashMap::new();
         for item in t.range("ckpt:".."ckpt:\u{10FFFF}")? {
             let (k, v) = item?;
+            if !k.value().starts_with(ckpt_prefix.as_str()) {
+                stale.push(k.value().to_string());
+                continue;
+            }
             if let Some(c) = Ckpt::decode(v.value()) {
                 m.insert(k.value().to_string(), c);
             }
@@ -156,6 +162,18 @@ pub fn run(opts: IngestOpts) -> Result<Summary> {
         m
     };
 
+    if !stale.is_empty() {
+        // 解析规则变了：旧断点作废，整份文件重新解析一遍
+        if let Ok(w) = db.begin_write() {
+            if let Ok(mut t) = w.open_table(META) {
+                for k in &stale {
+                    let _ = t.remove(k.as_str());
+                }
+            }
+            let _ = w.commit();
+        }
+        println!("解析规则已升级，作废 {} 个旧断点（这些文件会重新解析）", stale.len());
+    }
     if !saved.is_empty() {
         let done_n = saved.values().filter(|c| c.done).count();
         println!("断点表：{} 个文件的进度已记录（其中 {} 个已完成）", saved.len(), done_n);
@@ -174,7 +192,7 @@ pub fn run(opts: IngestOpts) -> Result<Summary> {
                 continue;
             }
         };
-        let key = format!("ckpt:{}", p.display());
+        let key = format!("{}{}", ckpt_prefix, p.display());
         let size = md.len();
         let mtime = mtime_of(&md);
         let dev = dev_of(&md);
@@ -407,7 +425,7 @@ fn parse_sheet_file(
     limit_on: bool,
 ) {
     let path = &task.path;
-    let key = format!("ckpt:{}", path.display());
+    let key = format!("ckpt:v{}:{}", crate::parse::PARSE_VERSION, path.display());
     let from = ((task.start >> 32) as u32, (task.start & 0xffff_ffff) as u32);
     let mut rows = 0u64;
     let mut errs = 0u64;
@@ -503,7 +521,7 @@ fn parse_file(
     limit_on: bool,
 ) {
     let path = &task.path;
-    let key = format!("ckpt:{}", path.display());
+    let key = format!("ckpt:v{}:{}", crate::parse::PARSE_VERSION, path.display());
     if crate::parse::sheet::is_sheet(path) {
         parse_sheet_file(task, tx, ckpt_secs, limit, limit_on);
         return;

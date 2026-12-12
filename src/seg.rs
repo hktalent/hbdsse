@@ -399,6 +399,131 @@ fn write_run(path: &Path, v: &[Ent]) -> Result<()> {
     Ok(())
 }
 
+// ---------- 分段断点：中断后接着跑 ----------
+//
+// 解析是按 16 MB 分段做的（大文件才切），每段的结果相互独立。
+// 把每段解析结果写成一个 job 文件，进程被杀之后重跑：已完成的段直接回放，
+// 只重新解析没做完的段 —— 44 GB 的库断在最后十分钟，不至于整晚白跑。
+//
+// 段结果只在这个库目录里、并且只在「同一份输入 + 同一版解析规则」下有效，
+// 所以失效就整目录删掉，绝不会把旧规则的数据混进新库。
+
+fn fnv1a(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+/// 输入集合 + 解析规则 + 切段方式的指纹。任何一项变了，断点全部作废。
+fn build_sig(files: &[PathBuf], opts: &BuildOpts, threads: usize) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    fnv1a(&mut h, b"pii-graph-job-v1");
+    fnv1a(&mut h, &crate::parse::PARSE_VERSION.to_le_bytes());
+    fnv1a(&mut h, format!("{:?}|{}|{}", opts.format, (threads > 1) as u8, opts.pattern.clone().unwrap_or_default()).as_bytes());
+    for f in files {
+        fnv1a(&mut h, f.to_string_lossy().as_bytes());
+        if let Ok(md) = fs::metadata(f) {
+            fnv1a(&mut h, &md.len().to_le_bytes());
+            fnv1a(&mut h, &mtime_of(&md).to_le_bytes());
+        }
+    }
+    h
+}
+
+fn mtime_of(md: &fs::Metadata) -> i64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn job_file(dir: &Path, sig: u64, ord: usize) -> PathBuf {
+    dir.join(format!("{:016x}-{:06}.bin", sig, ord))
+}
+
+fn write_job(path: &Path, ents: &[Ent], rows: usize) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        w.write_all(b"PJ1\0")?;
+        w.write_all(&(rows as u32).to_le_bytes())?;
+        for e in ents {
+            w.write_all(&[e.kind, e.flags])?;
+            w.write_all(&e.rec.to_le_bytes())?;
+            w.write_all(&(e.key.len() as u16).to_le_bytes())?;
+            w.write_all(&e.meta.to_le_bytes())?;
+            w.write_all(e.key.as_bytes())?;
+        }
+        w.flush()?;
+        w.get_ref().sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn read_job(path: &Path) -> Result<(usize, Vec<Ent>)> {
+    let b = fs::read(path)?;
+    if b.len() < 8 || &b[0..4] != b"PJ1\0" {
+        anyhow::bail!("job 文件损坏 {}", path.display());
+    }
+    let rows = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+    let mut p = 8usize;
+    let mut ents: Vec<Ent> = Vec::with_capacity(rows * 3);
+    while p + 16 <= b.len() {
+        let kind = b[p];
+        let flags = b[p + 1];
+        let rec = u32::from_le_bytes(b[p + 2..p + 6].try_into().unwrap());
+        let kl = u16::from_le_bytes(b[p + 6..p + 8].try_into().unwrap()) as usize;
+        let meta = u64::from_le_bytes(b[p + 8..p + 16].try_into().unwrap());
+        p += 16;
+        if p + kl > b.len() {
+            anyhow::bail!("job 文件截断 {}", path.display());
+        }
+        let key = std::str::from_utf8(&b[p..p + kl])?.to_string();
+        p += kl;
+        ents.push(Ent { kind, rec, flags, meta, key: key.into_boxed_str() });
+    }
+    Ok((rows, ents))
+}
+
+/// 找一个可以接着跑的代目录：未封代（没有 manifest.json）且指纹一致。
+/// 指纹对不上的未封代直接删掉 —— 那是参数/输入变过留下的半成品。
+fn pick_gen(root: &Path, fresh: &str, sig: u64) -> (String, PathBuf) {
+    let mut found: Option<String> = None;
+    if let Ok(rd) = fs::read_dir(root) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("gen-") || name == fresh {
+                continue;
+            }
+            let p = e.path();
+            if p.join("manifest.json").exists() {
+                continue;
+            }
+            let hit = fs::read_to_string(p.join("build.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("sig").and_then(|x| x.as_str()).map(|x| x.to_string()))
+                .map(|x| x == format!("{:016x}", sig))
+                .unwrap_or(false);
+            if hit {
+                found = Some(name);
+                break;
+            }
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+    match found {
+        Some(n) => {
+            let p = root.join(&n);
+            (n, p)
+        }
+        None => (fresh.to_string(), root.join(fresh)),
+    }
+}
+
 struct HeapItem {
     kind: u8,
     key: String,
@@ -449,6 +574,10 @@ pub struct BuildOpts {
     pub stage_dir: Option<PathBuf>,
     /// 解析前先看文件头 500 KB，跳掉没有可用数据的文件（默认开）
     pub precheck: bool,
+    /// 分段结果落盘，中断后接着跑（默认开）
+    pub job_cache: bool,
+    /// 断点缓存上限（GB）。超了就不再写新分段，只保证前缀连续
+    pub job_cache_gb: f64,
 }
 
 pub struct BuildStats {
@@ -1103,17 +1232,14 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     fs::create_dir_all(&opts.dir)?;
     // 每次 build 写进一代新的子目录，全部写完后才原子替换 CURRENT。
     // 好处：serve 可以在同一个 --db 上一直跑，不会读到写了一半的文件。
-    let stamp = format!(
+    let fresh_stamp = format!(
         "gen-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
-    let out = opts.dir.join(&stamp);
-    fs::create_dir_all(&out)?;
-    let spool = out.join("spool");
-    fs::create_dir_all(&spool)?;
+    fs::create_dir_all(&opts.dir)?;
 
     let mut files = crate::ingest::collect_files(&opts.inputs)?;
     // ---- 预检：先看前 500 KB，判不出姓名/电话/身份证/地址的文件直接放弃。
@@ -1156,7 +1282,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     // 网络卷（SMB/AFP/外置）上的文件先顺序拷到本地盘：随机小读过网络会被 RTT 拖死。
     // 守卫是 Staged 的 Drop —— build 中途报错也会把暂存目录删掉。
     // 逐文件判定要不要搬到本地盘；真正的拷贝放在解析流水线里（拷贝与解析重叠）
-    let to_stage = crate::stage::plan(&files, opts.stage);
+    let mut to_stage = crate::stage::plan(&files, opts.stage);
     let stage_dir = if to_stage.iter().any(|b| *b) {
         Some(crate::stage::StageDir::new(opts.stage_dir.as_deref())?)
     } else {
@@ -1170,6 +1296,28 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     } else {
         opts.threads.max(1)
     };
+    // ---- 断点：算出这轮输入的指纹，能接着上次跑就复用那一代
+    let sig = build_sig(&files, opts, threads);
+    let (stamp, out) = pick_gen(&opts.dir, &fresh_stamp, sig);
+    fs::create_dir_all(&out)?;
+    let spool = out.join("spool");
+    let jobs_dir = out.join("jobs");
+    let resumed_gen = stamp != fresh_stamp;
+    // 复用旧代时，上一次留下的 run 文件属于作废的半成品（数据以 job 文件为准）
+    if resumed_gen {
+        // 只清 spool：上一次的 run 文件是半成品，数据以 job 文件为准
+        let _ = fs::remove_dir_all(&spool);
+    }
+    fs::create_dir_all(&spool)?;
+    fs::create_dir_all(&jobs_dir)?;
+    fs::write(
+        out.join("build.json"),
+        serde_json::to_vec(&json!({"sig": format!("{:016x}", sig), "parser": crate::parse::PARSE_VERSION}))?,
+    )?;
+    if resumed_gen {
+        println!("断点续跑：复用上一代目录 {}（已完成的解析分段直接回放）", stamp);
+    }
+
     let mut chunk: Vec<Ent> = Vec::with_capacity(opts.chunk);
     let mut runs: Vec<PathBuf> = Vec::new();
     let mut recno: u32 = 0;
@@ -1255,7 +1403,44 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             });
         }
     }
-    eprintln!("  解析线程 {threads}，任务 {} 段", jobs.len());
+    // ---- 哪些分段上次已经解析完了（job 文件在，且指纹一致）
+    let mut done_jobs: Vec<bool> = Vec::with_capacity(jobs.len());
+    let mut cache_bytes: u64 = 0;
+    for j in &jobs {
+        let p = job_file(&jobs_dir, sig, j.ord);
+        let ok = p.exists();
+        if ok {
+            cache_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        }
+        done_jobs.push(ok);
+    }
+    let done_n = done_jobs.iter().filter(|b| **b).count();
+
+
+    eprintln!(
+        "  解析线程 {threads}，任务 {} 段{}",
+        jobs.len(),
+        if done_n > 0 {
+            format!(
+                "（其中 {done_n} 段上次已完成，直接回放 · 断点缓存 {:.2} GB）",
+                cache_bytes as f64 / 1e9
+            )
+        } else {
+            String::new()
+        }
+    );
+    // 分段全部完成的文件，不要再从网络卷拷一遍
+    let mut file_left: Vec<usize> = vec![0; files.len()];
+    for (i, j) in jobs.iter().enumerate() {
+        if !done_jobs[i] {
+            file_left[j.file] += 1;
+        }
+    }
+    for (fi, n) in file_left.iter().enumerate() {
+        if *n == 0 && fi < to_stage.len() {
+            to_stage[fi] = false;
+        }
+    }
 
     // ---- 暂存流水线：一个搬运线程提前拷，工作线程搬好一个就开工
     //
@@ -1324,6 +1509,13 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let next = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<(usize, Vec<Ent>, usize, Option<String>)>();
     let jobs_ref = &jobs;
+    let done_ref = &done_jobs;
+    let jobs_dir_ref = &jobs_dir;
+    let job_cache_on = opts.job_cache;
+    // 断点缓存上限：只保前缀，超了就停止写新段（磁盘占用可控）
+    let job_cache_limit: u64 = (opts.job_cache_gb.max(1.0) * 1e9) as u64;
+    let cache_used = std::sync::atomic::AtomicU64::new(cache_bytes);
+    let cache_used_ref = &cache_used;
     std::thread::scope(|scope| -> Result<()> {
         // 搬运线程：按输入顺序提前拷 AHEAD 个文件
         let slots_ref = &slots;
@@ -1390,16 +1582,43 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 let mut ents: Vec<Ent> = Vec::new();
                 let mut rows = 0usize;
                 let mut err: Option<String> = None;
-                if job.whole {
-                    match rows_of(path, opts.format, &opts.pattern, &mut ents) {
-                        Ok(n) => rows = n,
-                        Err(e) => err = Some(e.to_string()),
+                let jf = job_file(&jobs_dir_ref, sig, job.ord);
+                let mut replayed = false;
+                if done_ref[i] {
+                    match read_job(&jf) {
+                        Ok((r, e)) => {
+                            rows = r;
+                            ents = e;
+                            replayed = true;
+                        }
+                        // 断点文件坏了不能当成"这段没数据"，老老实实重新解析
+                        Err(e) => eprintln!("  断点文件损坏，重新解析 {}: {e}", jf.display()),
                     }
-                } else {
-                    let plan = job.plan.as_ref().unwrap();
-                    match rows_of_range(path, plan, job.start, job.end, &mut ents) {
-                        Ok(n) => rows = n,
-                        Err(e) => err = Some(e.to_string()),
+                }
+                if !replayed {
+                    if job.whole {
+                        match rows_of(path, opts.format, &opts.pattern, &mut ents) {
+                            Ok(n) => rows = n,
+                            Err(e) => err = Some(e.to_string()),
+                        }
+                    } else {
+                        let plan = job.plan.as_ref().unwrap();
+                        match rows_of_range(path, plan, job.start, job.end, &mut ents) {
+                            Ok(n) => rows = n,
+                            Err(e) => err = Some(e.to_string()),
+                        }
+                    }
+                    // 写完这个分段的结果，下次从这里接着跑。缓存超过上限就不再写，
+                    // 保证「前缀连续」——续跑永远从第一段未被缓存的地方接上
+                    if err.is_none() && job_cache_on {
+                        if cache_used_ref.load(Ordering::Relaxed) < job_cache_limit {
+                            if write_job(&jf, &ents, rows).is_ok() {
+                                cache_used_ref.fetch_add(
+                                    fs::metadata(&jf).map(|m| m.len()).unwrap_or(0),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                        }
                     }
                 }
                 // 这个文件的最后一个分段处理完 → 立刻删掉本地副本，给后面的文件腾地方
@@ -1685,6 +1904,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         }
     }
     let _ = fs::remove_dir_all(&spool);
+    let _ = fs::remove_dir_all(&jobs_dir);
     for r in runs {
         let _ = fs::remove_file(r);
     }
@@ -2735,6 +2955,8 @@ mod tests {
             stage: crate::stage::StageMode::Off,
             stage_dir: None,
             precheck: false,
+            job_cache: true,
+            job_cache_gb: 16.0,
         })
         .unwrap();
         assert_eq!(st.records, 2600);

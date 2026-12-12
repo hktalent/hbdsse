@@ -206,7 +206,7 @@ where
                     pairs.push((Field::Name, v.to_string()));
                 }
             }
-            if let Some(row) = row_from_fields(&pairs) {
+            for row in crate::parse::rows_of(&pairs, 0) {
                 if row.ents.len() >= 2 {
                     on_row(si, idx as u32, row);
                     emitted += 1;
