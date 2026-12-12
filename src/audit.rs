@@ -82,7 +82,24 @@ pub fn run(o: AuditOpts) -> Result<()> {
             } else {
                 ""
             };
-            println!("  R{rec}: {}{}", line.join(" | "), flag);
+            match db.origin(*rec) {
+                Some((path, ln)) => {
+                    let sheet = ln >> 24;
+                    let row = ln & 0xff_ffff;
+                    let where_ = if path.to_ascii_lowercase().ends_with(".xls")
+                        || path.to_ascii_lowercase().ends_with(".xlsx")
+                        || path.to_ascii_lowercase().ends_with(".xlsm")
+                        || path.to_ascii_lowercase().ends_with(".xlsb")
+                    {
+                        format!("{path} sheet #{sheet} 行 {row}")
+                    } else {
+                        format!("{path}:{ln}")
+                    };
+                    println!("  R{rec} ← {where_}");
+                }
+                None => {}
+            }
+            println!("       {}{}", line.join(" | "), flag);
         }
 
         if dup_name > 0 || dup_id > 0 {

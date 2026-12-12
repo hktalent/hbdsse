@@ -657,14 +657,28 @@ verdict:
 - every record has exactly one person, but records disagree with each other → the source data
   really does hand that number to different people; no dedup rule can decide which one is true
 
+Every record is tagged with its origin (`orig.dat`, 8 bytes per record), so you can jump straight to
+the source line — that is what turns "the association is wrong" into an answerable question.
+
 Sample output:
 
 ```
 [idcard] 510104199001011231   出现记录数=2  邻居=[1, 1, 0, 1, 0, 0]
-  R818: name=张三 | phone=13800000001 | idcard=510104199001011231 | address=四川省成都市青羊区示例路1号
-  R991: name=李四 | phone=13800000002 | idcard=510104199001011231 | address=成都市武侯区人民南路4段
+  R818 ← /data/sg1/PART.A01.txt:20031
+       name=张三 | phone=13800000001 | idcard=510104199001011231 | address=四川省成都市青羊区示例路1号
+  R991 ← /data/sg2/JY14GD02100_02.sql:8812  (SQL: statement number)
+       name=李四 | phone=13800000002 | idcard=510104199001011231 | address=成都市武侯区人民南路4段
   结论：每条记录都只有一个人，但它们确实是 2 条独立来源的记录……
 ```
+
+`build` also prints a corpus-wide warning when rows carry more than one person:
+
+```
+⚠️  含 ≥2 个姓名的记录 41207 条，含 ≥2 个身份证的记录 1903 条
+```
+
+Zero is the healthy value for a per-person table. A large count usually means those files really do
+hold two people per row (household 户主+配偶, or 经办人 columns), not that parsing broke.
 
 ### Everything is text
 

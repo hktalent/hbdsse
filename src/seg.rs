@@ -329,6 +329,8 @@ struct Ent {
     kind: u8,
     rec: u32,
     flags: u8,
+    /// 来源：低 32 位是行号（表格是 sheet<<24|row），高 32 位在合并时填文件序号
+    meta: u64,
     key: Box<str>,
 }
 
@@ -357,7 +359,7 @@ impl RunReader {
             return Ok(None);
         }
         let key = String::from_utf8_lossy(&kb).into_owned();
-        Ok(Some(Ent { kind, rec, flags, key: key.into_boxed_str() }))
+        Ok(Some(Ent { kind, rec, flags, meta: 0, key: key.into_boxed_str() }))
     }
 }
 
@@ -436,6 +438,9 @@ pub struct BuildStats {
     pub t_parse: f64,
     pub t_sort: f64,
     pub t_merge: f64,
+    /// 一条记录里出现 ≥2 个姓名 / ≥2 个身份证的条数（串人的直接信号）
+    pub multi_name: u64,
+    pub multi_id: u64,
 }
 
 /// 一个文件 → 逐行解析，回调里拿到 RawRow
@@ -819,6 +824,9 @@ fn rows_of_range(
         return Ok(0);
     }
     let mut rows = 0usize;
+    // 当前行号（1 起）。分段从任意字节开始，行号是段内的近似值；
+    // 只要能让用户回到源文件看一眼就够用。
+    let ln = std::cell::Cell::new(0u32);
 
     {
         let mut push = |r: RawRow| {
@@ -832,6 +840,7 @@ fn rows_of_range(
                     kind: e.kind as u8,
                     rec,
                     flags: e.flags,
+                    meta: ln.get() as u64,
                     key: e.key.clone().into_boxed_str(),
                 });
             }
@@ -862,6 +871,7 @@ fn rows_of_range(
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
+            ln.set(ln.get() + 1);
             let s = decode_bytes(&line);
             handle(&s, use_labeled, &re, &mut dp, &mut push);
         }
@@ -878,13 +888,32 @@ fn rows_of(
     path: &Path,
     format: crate::parse::Format,
     pattern: &Option<String>,
-    mut f: impl FnMut(RawRow),
-) -> Result<()> {
+    out: &mut Vec<Ent>,
+) -> Result<usize> {
     use crate::parse::{decode_bytes, Format};
 
+    let mut rows = 0usize;
+
     if crate::parse::sheet::is_sheet(path) {
-        crate::parse::sheet::parse_workbook(path, (0, 0), |_, _, r| f(r))?;
-        return Ok(());
+        // 表格：meta = sheet << 24 | row，出问题能直接定位到第几个工作表的第几行
+        crate::parse::sheet::parse_workbook(path, (0, 0), |si, ridx, r| {
+            if r.ents.len() < 2 {
+                return;
+            }
+            let rec = rows as u32;
+            rows += 1;
+            let meta = (((si as u64) << 24) | ((ridx as u64) & 0xff_ffff)) & 0xffff_ffff;
+            for e in &r.ents {
+                out.push(Ent {
+                    kind: e.kind as u8,
+                    rec,
+                    flags: e.flags,
+                    meta,
+                    key: e.key.clone().into_boxed_str(),
+                });
+            }
+        })?;
+        return Ok(rows);
     }
     let is_sql = path
         .extension()
@@ -900,23 +929,43 @@ fn rows_of(
         let mut splitter = crate::parse::sql::SqlSplitter::new();
         let mut parser = crate::parse::sql::SqlParser::new();
         let mut buf = vec![0u8; 8 << 20];
+        // SQL 的行号按「第几条语句」记，配合 why 能定位到语句
+        let mut stmt_no: u64 = 0;
+        let mut push = |r: RawRow, stmt_no: u64, rows: &mut usize| {
+            if r.ents.len() < 2 {
+                return;
+            }
+            let rec = *rows as u32;
+            *rows += 1;
+            for e in &r.ents {
+                out.push(Ent {
+                    kind: e.kind as u8,
+                    rec,
+                    flags: e.flags,
+                    meta: stmt_no & 0xffff_ffff,
+                    key: e.key.clone().into_boxed_str(),
+                });
+            }
+        };
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             for stmt in splitter.push(&buf[..n]) {
+                stmt_no += 1;
                 for r in parser.parse(&stmt) {
-                    f(r);
+                    push(r, stmt_no, &mut rows);
                 }
             }
         }
         if let Some(s) = splitter.finish() {
+            stmt_no += 1;
             for r in parser.parse(&s) {
-                f(r);
+                push(r, stmt_no, &mut rows);
             }
         }
-        return Ok(());
+        return Ok(rows);
     }
 
     // 文本：按 8MB 块解码（UTF-8 失败回落 GB18030），跨块保留半行
@@ -926,6 +975,7 @@ fn rows_of(
     let mut pending: Vec<String> = Vec::new();
     let mut use_labeled = matches!(fmt, Format::Labeled);
     let mut decided = matches!(fmt, Format::Labeled | Format::Delimited);
+    let mut ln: u64 = 0;
 
     let mut dp = crate::parse::delimited::DelimParser::new(None);
     let mut re = match fmt {
@@ -975,7 +1025,24 @@ fn rows_of(
         }
         if decided {
             for l in &pending {
-                handle(l, use_labeled, &re, &mut dp, &mut f);
+                ln += 1;
+                let mut push = |r: RawRow| {
+                    if r.ents.len() < 2 {
+                        return;
+                    }
+                    let rec = rows as u32;
+                    rows += 1;
+                    for e in &r.ents {
+                        out.push(Ent {
+                            kind: e.kind as u8,
+                            rec,
+                            flags: e.flags,
+                            meta: ln,
+                            key: e.key.clone().into_boxed_str(),
+                        });
+                    }
+                };
+                handle(l, use_labeled, &re, &mut dp, &mut push);
             }
             pending.clear();
         }
@@ -985,11 +1052,25 @@ fn rows_of(
     }
     if !use_labeled && re.is_none() {
         for row in dp.finish() {
-            f(row);
+            if row.ents.len() < 2 {
+                continue;
+            }
+            let rec = rows as u32;
+            rows += 1;
+            for e in &row.ents {
+                out.push(Ent {
+                    kind: e.kind as u8,
+                    rec,
+                    flags: e.flags,
+                    meta: ln,
+                    key: e.key.clone().into_boxed_str(),
+                });
+            }
         }
     }
-    Ok(())
+    Ok(rows)
 }
+
 
 pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let t_all = std::time::Instant::now();
@@ -1066,6 +1147,11 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let mut chunk: Vec<Ent> = Vec::with_capacity(opts.chunk);
     let mut runs: Vec<PathBuf> = Vec::new();
     let mut recno: u32 = 0;
+    // 每条记录的来源：高 32 位文件序号、低 32 位行号。写进 orig.dat，
+    // audit 直接告诉你「这条关联来自哪个文件的第几行」。
+    let mut orig: Vec<u64> = Vec::with_capacity(1 << 20);
+    let mut multi_name: u64 = 0;
+    let mut multi_id: u64 = 0;
     let mut bytes_in = 0u64;
     let t_begin = std::time::Instant::now();
 
@@ -1279,28 +1365,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 let mut rows = 0usize;
                 let mut err: Option<String> = None;
                 if job.whole {
-                    let mut n = 0usize;
-                    {
-                        let mut push = |r: RawRow| {
-                            if r.ents.len() < 2 {
-                                return;
-                            }
-                            let rec = n as u32;
-                            n += 1;
-                            for e in &r.ents {
-                                ents.push(Ent {
-                                    kind: e.kind as u8,
-                                    rec,
-                                    flags: e.flags,
-                                    key: e.key.clone().into_boxed_str(),
-                                });
-                            }
-                        };
-                        if let Err(e) = rows_of(path, opts.format, &opts.pattern, &mut push) {
-                            err = Some(e.to_string());
-                        }
+                    match rows_of(path, opts.format, &opts.pattern, &mut ents) {
+                        Ok(n) => rows = n,
+                        Err(e) => err = Some(e.to_string()),
                     }
-                    rows = n;
                 } else {
                     let plan = job.plan.as_ref().unwrap();
                     match rows_of_range(path, plan, job.start, job.end, &mut ents) {
@@ -1336,8 +1404,31 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             }
             pending.insert(ord, (ents, rows));
             while let Some((mut ents, rows)) = pending.remove(&want) {
+                let file_bits = (jobs_ref[want].file as u64) << 32;
+                let mut last: u64 = u64::MAX;
+                let mut nn = 0u32;
+                let mut ni = 0u32;
                 for e in ents.iter_mut() {
                     e.rec += recno;
+                    e.meta |= file_bits;
+                    // 同一条记录的实体是连续的，取第一个的 meta 就够
+                    if e.rec != last as u32 {
+                        if nn > 1 {
+                            multi_name += 1;
+                        }
+                        if ni > 1 {
+                            multi_id += 1;
+                        }
+                        nn = 0;
+                        ni = 0;
+                        orig.push(e.meta);
+                        last = e.rec as u64;
+                    }
+                    match e.kind {
+                        0 => nn += 1,
+                        2 => ni += 1,
+                        _ => {}
+                    }
                 }
                 recno += rows as u32;
                 chunk.extend(ents);
@@ -1487,6 +1578,25 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     rf.flush()?;
     ri.flush()?;
 
+    // ---- 记录来源表：每条记录 8 字节（文件序号<<32 | 行号）
+    {
+        let mut of = BufWriter::with_capacity(1 << 22, File::create(out.join("orig.dat"))?);
+        let n = (nrec as usize).min(orig.len());
+        let mut buf: Vec<u8> = Vec::with_capacity(8 << 20);
+        for v in orig.iter().take(n) {
+            buf.extend_from_slice(&v.to_le_bytes());
+            if buf.len() >= (8 << 20) {
+                of.write_all(&buf)?;
+                buf.clear();
+            }
+        }
+        of.write_all(&buf)?;
+        of.flush()?;
+        if n as u64 != nrec {
+            eprintln!("  ⚠️  来源表 {} 条记录，记录表 {} 条（来源信息可能不完整）", n, nrec);
+        }
+    }
+
     let manifest = json!({
         "version": 2,
         "records": nrec,
@@ -1494,6 +1604,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         "edges": edges,
         "bytes_in": bytes_in,
         "inputs": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "files": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
     });
     fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
 
@@ -1529,6 +1640,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         t_parse: t_parse_secs,
         t_sort: spent_sort.as_secs_f64(),
         t_merge: t_merge0.elapsed().as_secs_f64(),
+        multi_name,
+        multi_id,
     })
 }
 // ---------------------------------------------------------------- 段读取
@@ -1554,6 +1667,9 @@ pub struct SegDb {
     pub per_kind: [u64; KIND_COUNT],
     pub edges: u64,
     pub bytes_in: u64,
+    /// 记录来源：orig.dat + manifest 里的文件表（旧库可能没有）
+    orig: Option<File>,
+    files: Vec<String>,
 }
 
 /// 指向"当前生效的那一代"的文件名。build 写完新的一代后原子替换它，
@@ -1672,6 +1788,11 @@ impl SegDb {
             .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
             .collect();
 
+        let orig = fs::File::open(dir.join("orig.dat")).ok();
+        let files: Vec<String> = man["files"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
         Ok(SegDb {
             dir: dir.to_path_buf(),
             dicts,
@@ -1684,7 +1805,22 @@ impl SegDb {
             per_kind,
             edges,
             bytes_in,
+            orig,
+            files,
         })
+    }
+
+    /// 记录来源：返回 (文件路径, 行号)。表格文件的行号是 sheet<<24|row。
+    pub fn origin(&self, rec: u32) -> Option<(String, u32)> {
+        let f = self.orig.as_ref()?;
+        let mut b = [0u8; 8];
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(&mut b, rec as u64 * 8).ok()?;
+        let v = u64::from_le_bytes(b);
+        let fi = (v >> 32) as usize;
+        let line = (v & 0xffff_ffff) as u32;
+        let path = self.files.get(fi).cloned().unwrap_or_else(|| format!("<文件 #{fi}>"));
+        Some((path, line))
     }
 
     fn post_offset(&self, kind: usize, idx: u64) -> u64 {
@@ -2091,14 +2227,10 @@ mod tests {
             ));
         }
         fs::write(&p, s).unwrap();
-        let mut rows = 0usize;
-        rows_of(&p, crate::parse::Format::Auto, &None, |r| {
-            if r.ents.len() >= 2 {
-                rows += 1;
-            }
-        })
-        .unwrap();
+        let mut ents: Vec<Ent> = Vec::new();
+        let rows = rows_of(&p, crate::parse::Format::Auto, &None, &mut ents).unwrap();
         assert_eq!(rows, 5, "小文件的行被吞了");
+        assert!(ents.iter().all(|e| e.meta > 0), "每行都要带来源行号");
     }
 
     #[test]
@@ -2113,15 +2245,13 @@ mod tests {
             ));
         }
         fs::write(&p, s).unwrap();
-        let mut addrs: Vec<String> = Vec::new();
-        rows_of(&p, crate::parse::Format::Auto, &None, |r| {
-            for e in &r.ents {
-                if e.kind == Kind::Address {
-                    addrs.push(e.key.clone());
-                }
-            }
-        })
-        .unwrap();
+        let mut ents: Vec<Ent> = Vec::new();
+        rows_of(&p, crate::parse::Format::Auto, &None, &mut ents).unwrap();
+        let addrs: Vec<String> = ents
+            .iter()
+            .filter(|e| e.kind == Kind::Address as u8)
+            .map(|e| e.key.to_string())
+            .collect();
         assert_eq!(addrs.len(), 5, "{:?}", addrs);
         assert!(addrs.iter().all(|a| a == "成都市青羊区示例路12-3号3栋2单元501号"), "{:?}", addrs);
     }

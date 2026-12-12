@@ -413,6 +413,12 @@ fn main() -> Result<()> {
                 "  阶段：解析 {:.1}s · 排序+落 run {:.1}s · 归并写段 {:.1}s（{} run）",
                 st.t_parse, st.t_sort, st.t_merge, st.runs
             );
+            if st.multi_name > 0 || st.multi_id > 0 {
+                println!(
+                    "  ⚠️  含 ≥2 个姓名的记录 {} 条，含 ≥2 个身份证的记录 {} 条（多姓名多为家庭成员/经办人；多身份证多为家庭成员或经办人证件）",
+                    st.multi_name, st.multi_id
+                );
+            }
             // 数据在 <db>/<gen-*>/ 里（spool 是排序中间文件，不算）
             let data_dir = seg_db::data_dir(&db);
             let size: u64 = std::fs::read_dir(&data_dir)?
