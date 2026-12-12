@@ -565,7 +565,10 @@ phone / ID card (by length); two or more address keywords (省/市/区/街/号/�
 any other CJK text → name + agent + address prefix. A full address can therefore never be reduced to
 `111401` and answered as a postal code.
 | drag / wheel / double-click | pan / zoom / focus |
+| `Ctrl/⌘ + click` a node (or a neighbour row in the detail panel) | copy that node's full text to the clipboard — handy for pasting an ID into another tool |
+| `[` / `]` | toggle the left (hits + legend) / right (detail) panel; both start hidden so the canvas gets the whole window, the choice is remembered in `localStorage` |
 | `?q=赵六&expand=phone,address` | shareable link that auto-expands the first child of each kind |
+| `?q=赵六&panels=left,right` (or `panels=1`) | open the link with the side panels already visible |
 
 The `+N` badge on a ring node is the number of children still collapsed, so you can tell at a glance
 whether a branch is worth opening. Each click on a node adds exactly one more ring; the hard stop is

@@ -12,9 +12,15 @@
   *{box-sizing:border-box}
   html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);
     font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;overflow:hidden}
-  #app{display:grid;grid-template-columns:240px minmax(0,1fr) 300px;grid-template-rows:52px minmax(0,1fr);height:100%}
-  @media (max-width:1100px){#app{grid-template-columns:0 minmax(0,1fr) 280px}#left{display:none}}
-  @media (max-width:820px){#app{grid-template-columns:0 minmax(0,1fr) 0}#right{display:none}.stats{display:none}}
+  #app{display:grid;grid-template-columns:240px minmax(0,1fr) 300px;grid-template-rows:52px minmax(0,1fr);height:100%;
+    transition:grid-template-columns .18s ease}
+  /* 左右两栏默认收起：画布吃满屏幕，需要时点顶栏按钮或按 [ / ] 展开 */
+  #app.hide-left{grid-template-columns:0 minmax(0,1fr) 300px}
+  #app.hide-left #left{display:none}
+  #app.hide-right{grid-template-columns:240px minmax(0,1fr) 0}
+  #app.hide-right #right{display:none}
+  #app.hide-left.hide-right{grid-template-columns:0 minmax(0,1fr) 0}
+  @media (max-width:820px){.stats{display:none}}
   header{grid-column:1/4;grid-row:1;display:flex;align-items:center;gap:14px;padding:0 16px;
     border-bottom:1px solid var(--line);background:#0e1420}
   .brand{font-weight:700;letter-spacing:.5px;color:#cfe3ff}
@@ -25,6 +31,11 @@
   button{background:#182234;color:var(--fg);border:1px solid var(--line);border-radius:8px;
     padding:6px 12px;cursor:pointer}
   button:hover{background:#1f2c42}
+  button.tgl{position:relative;padding:6px 10px;font-size:12px}
+  button.tgl::after{content:'';position:absolute;right:5px;top:5px;width:5px;height:5px;border-radius:50%;
+    background:#2f6fbf;box-shadow:0 0 0 2px #0e1420}
+  button.tgl.on{background:#1b2f4d;border-color:#2f6fbf;color:#dbeaff}
+  button.tgl.on::after{background:#4f9dff}
   .stats{margin-left:auto;color:var(--dim);font-variant-numeric:tabular-nums}
   #left{grid-column:1;grid-row:2}
   #stage{grid-column:2;grid-row:2}
@@ -67,6 +78,8 @@
     <input id="q" autocomplete="yes" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
     <button id="go">查询</button>
     <button id="fit">适配</button>
+    <button id="tglLeft" class="tgl" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
+    <button id="tglRight" class="tgl" title="显示/隐藏右栏：节点详情（快捷键 ]）">详情 ◨</button>
     <div class="stats" id="stats">加载中…</div>
   </header>
 
@@ -80,6 +93,7 @@
       节点标签后是<b>统计数</b>（人数 / 关联数）<br>
       带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点<br>
       单击节点展开下一层，最多 3 层<br>
+      <b>Ctrl / ⌘ + 单击</b> 复制节点文本<br>
       拖拽移动，滚轮缩放，双击聚焦
     </div>
   </aside>
@@ -107,6 +121,32 @@ const KIND = {
   agent:   {color:'#ff6b8b', label:'经办人'},
 };
 const MAX_LEVEL = 3;
+
+/* ---------- 左右栏：默认隐藏，可切换，记住选择 ---------- */
+const PANEL_KEY = 'pii.panels';
+function panelPref(){
+  try{
+    const v = JSON.parse(localStorage.getItem(PANEL_KEY) || 'null');
+    if (v && typeof v.left === 'boolean' && typeof v.right === 'boolean') return v;
+  }catch(e){}
+  return {left:false, right:false};   // 默认都收起
+}
+const panels = panelPref();
+function applyPanels(){
+  const app = document.getElementById('app');
+  app.classList.toggle('hide-left', !panels.left);
+  app.classList.toggle('hide-right', !panels.right);
+  document.getElementById('tglLeft').classList.toggle('on', panels.left);
+  document.getElementById('tglRight').classList.toggle('on', panels.right);
+  try{ localStorage.setItem(PANEL_KEY, JSON.stringify(panels)); }catch(e){}
+  // 画布尺寸随栅格变化，重算一次
+  requestAnimationFrame(()=>{ if (typeof resize === 'function') resize(); });
+}
+function togglePanel(side){
+  panels[side] = !panels[side];
+  applyPanels();
+  if (panels[side] && side === 'right' && state.selected) loadDetail(state.selected);
+}
 
 const state = {
   nodes: new Map(),      // id -> node
@@ -369,6 +409,36 @@ async function expand(id){
   runSim(160);
 }
 
+/* 复制节点文本：Ctrl / ⌘ + 单击 */
+async function copyText(txt){
+  const t = String(txt ?? '');
+  if (!t) return false;
+  try{
+    if (navigator.clipboard && window.isSecureContext !== false){
+      await navigator.clipboard.writeText(t);
+      return true;
+    }
+  }catch(e){}
+  // 回退：http://127.0.0.1 之外的老浏览器 / 无权限时用隐藏 textarea
+  try{
+    const ta = document.createElement('textarea');
+    ta.value = t;
+    ta.setAttribute('readonly','');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  }catch(e){ return false; }
+}
+
+async function copyNode(n){
+  if (!n) return;
+  const ok = await copyText(n.label);
+  flash(ok ? `已复制 ${KIND[n.kind]?.label || n.kind}：${n.label}` : `复制失败：${n.label}`);
+}
+
 function flash(msg){
   const t = document.getElementById('tip');
   t.style.display='block'; t.style.left='50%'; t.style.top='16px'; t.style.transform='translateX(-50%)';
@@ -401,14 +471,18 @@ async function loadDetail(id){
   }
   document.getElementById('detail').innerHTML = html;
   document.querySelectorAll('.nbr').forEach(el=>{
-    el.onclick = () => { state.selected = el.dataset.id; loadDetail(el.dataset.id); expand(el.dataset.id); draw(); };
+    el.onclick = (ev) => {
+      const id = el.dataset.id;
+      if (ev.ctrlKey || ev.metaKey){ copyNode(state.nodes.get(id) || {label: el.querySelector('.l')?.textContent?.trim(), kind: d.kind}); return; }
+      state.selected = id; loadDetail(id); expand(id); draw();
+    };
   });
 }
 
 function renderHits(n){
   const c = (KIND[n.kind]||{}).color || '#888';
   document.getElementById('hits').innerHTML =
-    `<div class="hit"><div class="t" style="color:${c}">${esc(n.label)}</div>
+    `<div class="hit" title="Ctrl / ⌘ + 单击复制"><div class="t" style="color:${c}">${esc(n.label)}</div>
       <div class="m">${KIND[n.kind]?.label||n.kind} · 命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}</div></div>`;
 }
 
@@ -476,7 +550,11 @@ addEventListener('mouseup', ev=>{
     const moved = state.drag.moved;
     const id = state.drag.id;
     state.drag = null;
-    if (!moved){ selectNode(id); }
+    if (!moved){
+      // Ctrl（Windows/Linux）或 ⌘（macOS）+ 单击：只复制文本，不展开、不改选中
+      if (ev.ctrlKey || ev.metaKey){ copyNode(state.nodes.get(id)); }
+      else { selectNode(id); }
+    }
   }
   state.panning = null;
 });
@@ -489,6 +567,11 @@ function selectNode(id){
   const n = state.nodes.get(id);
   if (n){ renderHits(n); loadDetail(id); draw(); expand(id); }
 }
+
+// macOS 的 Ctrl+单击等于右键，会被系统菜单吃掉：这里拦掉
+cv.addEventListener('contextmenu', ev=>{
+  if (ev.ctrlKey || ev.metaKey) ev.preventDefault();
+});
 
 cv.addEventListener('dblclick', ev=>{
   const r = cv.getBoundingClientRect();
@@ -543,13 +626,22 @@ function renderLegend(){
   });
 }
 
-window.__pii = { state, doSearch, expand, selectNode, fitView, draw };
+window.__pii = { state, doSearch, expand, selectNode, fitView, draw, copyText, togglePanel, panels };
 
 document.getElementById('go').onclick = ()=> doSearch(document.getElementById('q').value);
 document.getElementById('q').addEventListener('keydown', e=>{ if (e.key==='Enter') doSearch(e.target.value); });
 document.getElementById('fit').onclick = fitView;
+document.getElementById('tglLeft').onclick = ()=> togglePanel('left');
+document.getElementById('tglRight').onclick = ()=> togglePanel('right');
+addEventListener('keydown', ev=>{
+  const typing = /^(INPUT|TEXTAREA)$/.test((ev.target.tagName||''));
+  if (typing) return;
+  if (ev.key === '['){ togglePanel('left'); }
+  if (ev.key === ']'){ togglePanel('right'); }
+});
 
 (async () => {
+  applyPanels();
   renderLegend();
   resize();
   try{
@@ -558,6 +650,17 @@ document.getElementById('fit').onclick = fitView;
     document.getElementById('stats').innerHTML = `记录 ${fmt(s.records)} · 节点 ${fmt(s.nodes)} · 边 ${fmt(s.edges)}<br><span style="font-size:11px">${per}</span>`;
   }catch(e){ document.getElementById('stats').textContent = '统计加载失败'; }
   const p = new URLSearchParams(location.search);
+  // ?panels=left,right / ?panels=1 直接带着面板打开（方便分享带上下文的链接）
+  const pv = (p.get('panels') || '').trim();
+  if (pv){
+    if (pv === '1' || pv === 'both' || pv === 'all'){ panels.left = true; panels.right = true; }
+    else {
+      const want = pv.split(',').map(x=>x.trim());
+      panels.left = want.includes('left');
+      panels.right = want.includes('right');
+    }
+    applyPanels();
+  }
   if (p.get('q')){
     document.getElementById('q').value = p.get('q');
     await doSearch(p.get('q'));
