@@ -305,8 +305,15 @@ open "http://127.0.0.1:8811/?q=赵六"
 
 `build` 参数：`--input`（可重复）、`--format auto|labeled|delimited|sql|regex`、`--pattern`、
 `--chunk`（内存里攒多少行后溢写一个有序 run，默认 400 万）、`--threads`（解析线程数，
-0 = 自动 = min(核数, 8)）。指向已存在的段目录会**重写**它；v2 目前没有按文件的断点续跑
+**默认 8**，0 = 自动 = min(核数, 8)）。指向已存在的段目录会**重写**它；v2 目前没有按文件的断点续跑
 （v1 `ingest` 有）。
+
+所有子命令的 `--db` 默认都是 `db`，最短写法即可：
+
+```bash
+./target/release/pii-graph build --input /path/to/sg1      # 写到 ./db
+./target/release/pii-graph serve --seg                     # 用 ./db 起服务，端口 8787
+```
 
 **并行解析是确定性的。** 每个文件的格式与列映射只在**文件头 200 行**定一次，所有线程的所有段
 都复用这套结论（`DelimParser::from_layout`）。文本文件按 16 MB 切成行对齐的段，段内记录号是

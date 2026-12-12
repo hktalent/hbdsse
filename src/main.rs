@@ -28,7 +28,7 @@ struct Cli {
 enum Cmd {
     /// 导入 txt / sql 数据
     Ingest {
-        #[arg(long, default_value = "./data/db")]
+        #[arg(long, default_value = "db")]
         db: PathBuf,
         /// 文件或目录，可重复
         #[arg(long = "input", short = 'i', num_args = 1..)]
@@ -92,7 +92,7 @@ enum Cmd {
     },
     /// 启动 Web 服务
     Serve {
-        #[arg(long, default_value = "./data/db")]
+        #[arg(long, default_value = "db")]
         db: PathBuf,
         #[arg(long, default_value = "./web")]
         web: PathBuf,
@@ -104,7 +104,7 @@ enum Cmd {
     },
     /// 构建 v2 段：解析 → 外部排序 → 顺序写出（无随机写，无悬崖）
     Build {
-        #[arg(long, default_value = "./data/seg")]
+        #[arg(long, default_value = "db")]
         db: PathBuf,
         #[arg(long)]
         input: Vec<PathBuf>,
@@ -116,24 +116,24 @@ enum Cmd {
         #[arg(long, default_value_t = 4_000_000)]
         chunk: usize,
         /// 解析线程数（0 = 自动，min(核数, 8)）
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 8)]
         threads: usize,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
-        #[arg(long, default_value = "./data/db")]
+        #[arg(long, default_value = "db")]
         db: PathBuf,
     },
     /// 看统计
     Stats {
-        #[arg(long, default_value = "./data/db")]
+        #[arg(long, default_value = "db")]
         db: PathBuf,
         #[arg(long)]
         seg: bool,
     },
     /// 命令行快速查一个人
     Query {
-        #[arg(long, default_value = "./data/db")]
+        #[arg(long, default_value = "db")]
         db: PathBuf,
         #[arg(long)]
         seg: bool,
@@ -148,7 +148,7 @@ enum Cmd {
     /// 隐藏：探测某节点
     #[command(hide = true)]
     Probe {
-        #[arg(long, default_value = "./data/db")]
+        #[arg(long, default_value = "db")]
         db: PathBuf,
         #[arg(long)]
         id: String,
@@ -156,13 +156,13 @@ enum Cmd {
     /// 隐藏：整理数据库（回收空洞）
     #[command(hide = true)]
     Compact {
-        #[arg(long, default_value = "./data/db")]
+        #[arg(long, default_value = "db")]
         db: PathBuf,
     },
     /// 隐藏：统计库内真实数据量（键+值字节）
     #[command(hide = true)]
     SizeScan {
-        #[arg(long, default_value = "./data/db")]
+        #[arg(long, default_value = "db")]
         db: PathBuf,
     },
     /// 隐藏：只解析不落库，测「读+切+归一化」的纯吞吐

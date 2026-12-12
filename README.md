@@ -342,7 +342,14 @@ open "http://127.0.0.1:8811/?q=赵六"
 
 `build` flags: `--input` (repeatable), `--format auto|labeled|delimited|sql|regex`,
 `--pattern`, `--chunk` (rows held in memory before spilling a sorted run, default 4 000 000),
-`--threads` (parse workers, 0 = auto = min(cores, 8)).
+`--threads` (parse workers, **default 8**, `0` = auto = min(cores, 8)).
+
+`--db` defaults to `db` on every subcommand, so the short form works out of the box:
+
+```bash
+./target/release/pii-graph build --input /path/to/sg1      # writes ./db
+./target/release/pii-graph serve --seg                     # serves ./db on :8787
+```
 
 **Parallel parsing is deterministic.** A file's format and column mapping are decided **once**, on
 its first 200 lines, and every worker range reuses that decision (`DelimParser::from_layout`). Text
