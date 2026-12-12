@@ -541,6 +541,15 @@ Consequences:
   then split across shards, so `hits`/degree become sums of partial views. Not enabled by default;
   30 TB at 1.4 MB/s is ~8 months, so it is the only way to finish such a corpus in weeks.
 
+## Storage v2 (designed, measured, not yet implemented)
+
+The redb cliff has a way out that is also 6× smaller: sort the keys once, front-code them into
+4 KB blocks, delta-encode the postings, and delete the edge table (relations are already implied by
+"these entities share a record"). Measured on 203 MB / 2 M records: **0.31× the raw text** against
+**8.3×** for redb, with purely sequential writes and no exclusive lock, so building and serving can
+run at the same time. Full design, numbers and reasoning — including why a literal pointer trie over
+characters would be slower and bigger — in [docs/design-v2.md](docs/design-v2.md).
+
 ## Limitations
 
 - **Not a person-level resolver.** The graph joins *entities*, not identities. "赵六 born
