@@ -115,6 +115,9 @@ enum Cmd {
         /// 排序块内存预算（条数）
         #[arg(long, default_value_t = 4_000_000)]
         chunk: usize,
+        /// 解析线程数（0 = 自动，min(核数, 8)）
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -323,7 +326,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(api::serve(st, db.clone(), web, port))?;
         }
-        Cmd::Build { db, input, format, pattern, chunk } => {
+        Cmd::Build { db, input, format, pattern, chunk, threads } => {
             let t0 = std::time::Instant::now();
             let st = seg_db::build(&seg_db::BuildOpts {
                 dir: db.clone(),
@@ -331,6 +334,7 @@ fn main() -> Result<()> {
                 format: parse::Format::parse(&format),
                 pattern,
                 chunk,
+                threads,
             })?;
             println!("段已生成：{}", db.display());
             println!(
@@ -340,6 +344,10 @@ fn main() -> Result<()> {
                 st.edges
             );
             println!("  读入 {:.2} GB  耗时 {:.1}s", st.bytes_in as f64 / 1e9, t0.elapsed().as_secs_f64());
+            println!(
+                "  阶段：解析 {:.1}s · 排序+落 run {:.1}s · 归并写段 {:.1}s（{} run）",
+                st.t_parse, st.t_sort, st.t_merge, st.runs
+            );
             let size: u64 = std::fs::read_dir(&db)?
                 .filter_map(|e| e.ok())
                 .filter_map(|e| e.metadata().ok())

@@ -30,6 +30,23 @@ impl DelimParser {
         }
     }
 
+    /// 用已定案的布局直接构造解析器。并行解析时，一个文件只定一次案，
+    /// 各线程共用同一套列映射 —— 否则每个线程各猜一套，同一条数据会被解析成不同的实体。
+    pub fn from_layout(delim: u8, cols: Vec<Field>) -> Self {
+        DelimParser {
+            delim,
+            cols: Some(cols),
+            pending: Vec::new(),
+            pending_bytes: 0,
+            replay: Vec::new(),
+        }
+    }
+
+    /// 当前已定案的 (分隔符, 列映射)，未定案返回 None
+    pub fn layout(&self) -> Option<(u8, Vec<Field>)> {
+        self.cols.as_ref().map(|c| (self.delim, c.clone()))
+    }
+
     /// 取出已解析但还没交给调用方的行（预热阶段回放的行）
     pub fn drain(&mut self) -> Vec<RawRow> {
         if self.replay.is_empty() {

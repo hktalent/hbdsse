@@ -267,13 +267,17 @@ payoff): skip `vidx` for numeric kinds (≈ 20 %), fold chunk metadata into the 
 | | v1 redb | v2 segment |
 |---|---|---|
 | On disk | ≈ 1.68 GB (8.3×) | **73.4 MB (0.36×)** |
-| Wall time | ≈ 24 min (1.3 MB/s, decaying) | **19.2 s (10.1 MB/s, flat)** |
+| Wall time | ≈ 24 min (1.3 MB/s, decaying) | **8.2 s (23 MB/s, 8 threads)**; 18.2 s single-thread |
 | Records stored | 1 917 064 (bug, see below) | **2 000 000** (all of them) |
 | Entities | — | 200 000 names, 2 000 000 phones, 99 990 IDs, 450 000 addresses, 0 postcodes |
 | Edges | 11 502 384 rows | 0 stored (12 000 000 implied by the record table) |
 
-Same machine, the same 2 M rows took v1 25 minutes and 1.7 GB; v2 takes 19 seconds and 73 MB.
+Same machine, the same 2 M rows took v1 25 minutes and 1.7 GB; v2 takes 8 seconds and 73 MB.
 That is the whole argument for v2 in two lines.
+
+Phase split of those 8.2 s (`build` prints it every run): parse 3.0 s · parallel sort + spill
+2.3 s · merge into segment files 3.0 s. Parsing runs on all cores; the merge is a single ordered
+pass, so it sets the floor — about 65 MB/s of text per phase-pair on one NVMe.
 
 ## Build
 
@@ -329,7 +333,15 @@ open "http://127.0.0.1:8811/?q=赵六"
 ```
 
 `build` flags: `--input` (repeatable), `--format auto|labeled|delimited|sql|regex`,
-`--pattern`, `--chunk` (rows held in memory before spilling a sorted run, default 4 000 000).
+`--pattern`, `--chunk` (rows held in memory before spilling a sorted run, default 4 000 000),
+`--threads` (parse workers, 0 = auto = min(cores, 8)).
+
+**Parallel parsing is deterministic.** A file's format and column mapping are decided **once**, on
+its first 200 lines, and every worker range reuses that decision (`DelimParser::from_layout`). Text
+files are cut into 16 MB ranges aligned to line boundaries, each range numbers its own records, and
+the main thread re-bases them in range order. `--threads 8` and `--threads 1` produce
+**byte-identical** segment files (verified with `cmp`), so you can use all cores without thinking
+about it. SQL dumps and spreadsheets are not byte-splittable and stay whole-file.
 Pointing `build` at an existing segment directory **rewrites it**; there is no per-file resume
 in v2 yet (v1 `ingest` has it).
 
@@ -611,9 +623,12 @@ that is already in cache. The sorted block *is* a compressed trie, with the pref
 free and no pointer per node. Numbers and reasoning in
 [docs/design-v2.md](docs/design-v2.md).
 
-Measured on 203 MB / 2 M rows: **0.36×** the raw text against **8.3×** for redb, 19 s against
+Measured on 203 MB / 2 M rows: **0.36×** the raw text against **8.3×** for redb, 8 s against
 25 min, purely sequential writes, no exclusive lock — so a rebuild into a new directory can run
 while the old segment is still being served.
+
+Extrapolated for a 10 GB dump: **≈ 3.6 GB on disk**, roughly **7–8 minutes** on one 8-core machine
+with a single NVMe (23 MB/s measured, no decay as the corpus grows — the cost per record is flat).
 
 ## Limitations
 
@@ -636,10 +651,11 @@ while the old segment is still being served.
 - **Record IDs are `u32` in v1** — the ceiling is 4.29 B stored records (≈ 1 TB of text). v2 uses
   `u32` record numbers too, but they are per segment, and a segment is meant to be one disk's worth,
   not the whole corpus.
-- **v2 `build` is all-or-nothing and single-threaded.** The parse loop is one thread (≈ 10 MB/s
-  end-to-end at 4 entities/row); killing it mid-way leaves an incomplete segment directory that must
-  be deleted and rebuilt. There is no per-file checkpoint like v1 `ingest` has, and no multi-thread
-  parse yet — that is the next optimisation, worth roughly 3–4× on an 8-core box.
+- **v2 `build` is all-or-nothing.** Parsing and sorting are multi-threaded (≈ 23 MB/s end-to-end at
+  4 entities/row on 8 cores), but killing it mid-way leaves an incomplete segment directory that must
+  be deleted and rebuilt — there is no per-file checkpoint like v1 `ingest` has. The final merge into
+  dictionary / postings / refs is inherently one ordered pass and is now the floor (≈ 3 s per 200 MB,
+  i.e. ~65 MB/s).
 - **v2 keeps one segment per database.** Query-time fan-out over many segments (the 30 TB case) is
   designed but not implemented; today you either keep one segment per machine/disk and query them
   separately, or wait for the fan-out layer.

@@ -16,9 +16,11 @@
 //!   refs.idx          每 1024 条记录的字节偏移（u64）
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -389,6 +391,8 @@ pub struct BuildOpts {
     pub pattern: Option<String>,
     /// 排序块内存预算（条数），默认 400 万
     pub chunk: usize,
+    /// 解析线程数，0 = 自动（min(核数, 8)）
+    pub threads: usize,
 }
 
 pub struct BuildStats {
@@ -397,9 +401,269 @@ pub struct BuildStats {
     pub edges: u64,
     pub bytes_in: u64,
     pub runs: usize,
+    /// 解析耗时、排序落 run 耗时、归并耗时（秒）
+    pub t_parse: f64,
+    pub t_sort: f64,
+    pub t_merge: f64,
 }
 
 /// 一个文件 → 逐行解析，回调里拿到 RawRow
+/// Ent 的全序：类型 → 键字节 → 记录号，和落 run 时的比较规则完全一致。
+fn ent_cmp(a: &Ent, b: &Ent) -> std::cmp::Ordering {
+    a.kind
+        .cmp(&b.kind)
+        .then_with(|| a.key.as_bytes().cmp(b.key.as_bytes()))
+        .then_with(|| a.rec.cmp(&b.rec))
+}
+
+/// 多线程排序：把切片切成 threads 份各排各的，再从尾部做 k 路归并（pop 取最大值，最后反转）。
+/// Ent 持有 Box<str>，不能 Clone 复制，所以归并只能靠 pop 移动。
+fn sort_parallel(mut v: Vec<Ent>, threads: usize) -> Vec<Ent> {
+    let k = threads.clamp(1, 8);
+    if k <= 1 || v.len() < 1_000_000 {
+        v.sort_unstable_by(ent_cmp);
+        return v;
+    }
+    let per = (v.len() + k - 1) / k;
+    let mut parts: Vec<Vec<Ent>> = Vec::with_capacity(k);
+    let mut rest = v;
+    while parts.len() + 1 < k && rest.len() > per {
+        let tail = rest.split_off(rest.len() - per);
+        parts.push(tail);
+    }
+    parts.push(rest);
+    std::thread::scope(|sc| {
+        for p in parts.iter_mut() {
+            sc.spawn(move || p.sort_unstable_by(ent_cmp));
+        }
+    });
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut out: Vec<Ent> = Vec::with_capacity(total);
+    loop {
+        let mut pick: Option<usize> = None;
+        for (i, p) in parts.iter().enumerate() {
+            if let Some(last) = p.last() {
+                match pick {
+                    None => pick = Some(i),
+                    Some(j) => {
+                        if ent_cmp(last, parts[j].last().unwrap()) == std::cmp::Ordering::Greater {
+                            pick = Some(i);
+                        }
+                    }
+                }
+            }
+        }
+        match pick {
+            Some(i) => out.push(parts[i].pop().unwrap()),
+            None => break,
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// 一行文本 → 一条或多条 RawRow。标签式/分隔符式/正则三种走法都在这里收口。
+fn handle(
+    line: &str,
+    ul: bool,
+    re: &Option<crate::parse::regexp::RegexParser>,
+    dp: &mut crate::parse::delimited::DelimParser,
+    f: &mut dyn FnMut(RawRow),
+) {
+    if line.trim().is_empty() {
+        return;
+    }
+    if let Some(rp) = re {
+        if let Some(row) = rp.parse_line(line) {
+            f(row);
+        }
+        return;
+    }
+    if ul {
+        if let Some(row) = crate::parse::labeled::parse_line(line) {
+            f(row);
+        }
+    } else {
+        if let Some(row) = dp.feed(line) {
+            f(row);
+        }
+        for row in dp.drain() {
+            f(row);
+        }
+    }
+}
+
+/// 一个文件解析方式的定案。按文件定一次，所有线程/所有段共用，
+/// 保证并行解析与单线程解析得到完全相同的实体。
+#[derive(Clone)]
+enum Plan {
+    Labeled,
+    Delimited(u8, Vec<crate::parse::Field>),
+    Regex(String),
+    /// 没有可用布局：整段丢弃（不猜）
+    None,
+}
+
+/// 看文件头，定这个文件怎么解析（与单线程时的判定完全同一套逻辑）。
+fn plan_for_file(
+    path: &Path,
+    format: crate::parse::Format,
+    pattern: &Option<String>,
+) -> Result<Plan> {
+    use crate::parse::{decode_bytes, Format};
+    if format == Format::Regex {
+        let p = pattern
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--format regex 需要 --pattern"))?;
+        return Ok(Plan::Regex(p.clone()));
+    }
+    if format == Format::Labeled {
+        return Ok(Plan::Labeled);
+    }
+    // 取文件前 200 个非空行
+    let mut sample: Vec<String> = Vec::new();
+    {
+        let f = File::open(path)?;
+        let mut r = BufReader::with_capacity(1 << 16, f);
+        let mut line = Vec::new();
+        while sample.len() < 200 {
+            line.clear();
+            if r.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let t = decode_bytes(&line);
+            if !t.trim().is_empty() {
+                sample.push(t);
+            }
+        }
+    }
+    if sample.is_empty() {
+        return Ok(Plan::None);
+    }
+    if format != Format::Delimited
+        && crate::parse::count_rows_labeled(&sample) > crate::parse::count_rows_delimited(&sample)
+    {
+        return Ok(Plan::Labeled);
+    }
+    // 分隔符式：把样本喂给一个解析器，让它定案，然后复用这套布局
+    let mut dp = crate::parse::delimited::DelimParser::new(None);
+    for l in &sample {
+        dp.feed(l);
+        if dp.layout().is_some() {
+            break;
+        }
+    }
+    let _ = dp.finish();
+    Ok(match dp.layout() {
+        Some((d, cols)) => Plan::Delimited(d, cols),
+        None => {
+            if format == Format::Delimited {
+                Plan::None
+            } else if crate::parse::count_rows_labeled(&sample) > 0 {
+                Plan::Labeled
+            } else {
+                Plan::None
+            }
+        }
+    })
+}
+
+/// 解析文本文件的 [start, end) 字节范围，结果直接压进 `out`（记录号从 0 开始，主线程再加偏移）。
+/// 返回本段入库记录数。列映射由 `plan` 统一给定，因此可以被任意线程独立调用。
+fn rows_of_range(
+    path: &Path,
+    plan: &Plan,
+    start: u64,
+    end: u64,
+    out: &mut Vec<Ent>,
+) -> Result<usize> {
+    use crate::parse::{decode_bytes, Format};
+
+    // 起点是否正好压在行首：不是就先丢掉第一个半行
+    let mut at_line_start = true;
+    if start > 0 {
+        let mut f0 = File::open(path)?;
+        f0.seek(SeekFrom::Start(start - 1))?;
+        let mut one = [0u8; 1];
+        f0.read_exact(&mut one)?;
+        at_line_start = one[0] == b'\n';
+    }
+
+    let mut use_labeled = matches!(plan, Plan::Labeled);
+
+    let mut re = match plan {
+        Plan::Regex(p) => Some(crate::parse::regexp::RegexParser::new(p)?),
+        _ => None,
+    };
+    let mut dp = match plan {
+        Plan::Delimited(d, cols) => crate::parse::delimited::DelimParser::from_layout(*d, cols.clone()),
+        _ => crate::parse::delimited::DelimParser::new(None),
+    };
+    if matches!(plan, Plan::None) {
+        return Ok(0);
+    }
+    let mut rows = 0usize;
+
+    {
+        let mut push = |r: RawRow| {
+            if r.ents.len() < 2 {
+                return;
+            }
+            let rec = rows as u32;
+            rows += 1;
+            for e in &r.ents {
+                out.push(Ent {
+                    kind: e.kind as u8,
+                    rec,
+                    flags: e.flags,
+                    key: e.key.clone().into_boxed_str(),
+                });
+            }
+        };
+
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(start))?;
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        let mut line: Vec<u8> = Vec::new();
+        let mut pos = start;
+        let mut first = true;
+        while pos < end {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            pos += n as u64;
+            if first {
+                first = false;
+                if !at_line_start {
+                    continue;
+                }
+            }
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let s = decode_bytes(&line);
+            handle(&s, use_labeled, &re, &mut dp, &mut push);
+        }
+        if !use_labeled && re.is_none() {
+            for row in dp.finish() {
+                push(row);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn rows_of(
     path: &Path,
     format: crate::parse::Format,
@@ -463,36 +727,6 @@ fn rows_of(
         _ => None,
     };
 
-    fn handle(
-        line: &str,
-        ul: bool,
-        re: &Option<crate::parse::regexp::RegexParser>,
-        dp: &mut crate::parse::delimited::DelimParser,
-        f: &mut dyn FnMut(RawRow),
-    ) {
-        if line.trim().is_empty() {
-            return;
-        }
-        if let Some(rp) = re {
-            if let Some(row) = rp.parse_line(line) {
-                f(row);
-            }
-            return;
-        }
-        if ul {
-            if let Some(row) = crate::parse::labeled::parse_line(line) {
-                f(row);
-            }
-        } else {
-            if let Some(row) = dp.feed(line) {
-                f(row);
-            }
-            for row in dp.drain() {
-                f(row);
-            }
-        }
-    }
-
     loop {
         let n = reader.read(&mut raw)?;
         let done = n == 0;
@@ -552,67 +786,187 @@ fn rows_of(
 }
 
 pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
+    let t_all = std::time::Instant::now();
     fs::create_dir_all(&opts.dir)?;
     let spool = opts.dir.join("spool");
     fs::create_dir_all(&spool)?;
 
     let files = crate::ingest::collect_files(&opts.inputs)?;
+    let threads = if opts.threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+    } else {
+        opts.threads.max(1)
+    };
     let mut chunk: Vec<Ent> = Vec::with_capacity(opts.chunk);
     let mut runs: Vec<PathBuf> = Vec::new();
     let mut recno: u32 = 0;
     let mut bytes_in = 0u64;
 
+    let mut spent_sort = std::time::Duration::ZERO;
     let mut flush_chunk = |chunk: &mut Vec<Ent>, runs: &mut Vec<PathBuf>| -> Result<()> {
         if chunk.is_empty() {
             return Ok(());
         }
-        chunk.sort_unstable_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then_with(|| a.key.as_bytes().cmp(b.key.as_bytes()))
-                .then_with(|| a.rec.cmp(&b.rec))
-        });
+        let t = std::time::Instant::now();
+        let sorted = sort_parallel(std::mem::take(chunk), threads);
         let p = spool.join(format!("run-{:05}.bin", runs.len()));
-        write_run(&p, chunk)?;
+        write_run(&p, &sorted)?;
         runs.push(p);
         chunk.clear();
+        spent_sort += t.elapsed();
         Ok(())
     };
 
+    // ---- 并行解析：文本文件按 16 MB 切段，各线程独立解析，主线程按段序发记录号
+    const TASK_BYTES: u64 = 16 << 20;
+    struct Job {
+        ord: usize,
+        path: PathBuf,
+        start: u64,
+        end: u64,
+        whole: bool,
+        plan: Option<Plan>,
+    }
+
+    let mut jobs: Vec<Job> = Vec::new();
     for path in &files {
-        if let Ok(m) = fs::metadata(path) {
-            bytes_in += m.len();
-        }
-        let mut push = |r: RawRow| {
-            if r.ents.len() < 2 {
-                return;
-            }
-            let rec = recno;
-            recno += 1;
-            for e in &r.ents {
-                chunk.push(Ent {
-                    kind: e.kind as u8,
-                    rec,
-                    flags: e.flags,
-                    key: e.key.clone().into_boxed_str(),
+        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        bytes_in += size;
+        let ext_sql = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("sql"))
+            .unwrap_or(false);
+        // 表格和 SQL dump 不能按字节切（一个语句/一个工作簿是一个整体），整文件交给一个线程
+        let splittable =
+            threads > 1 && size > 2 * TASK_BYTES && !crate::parse::sheet::is_sheet(path) && !ext_sql;
+        if splittable {
+            let plan = match plan_for_file(path, opts.format, &opts.pattern) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("跳过 {}: {e}", path.display());
+                    continue;
+                }
+            };
+            let mut s0 = 0u64;
+            while s0 < size {
+                let e0 = (s0 + TASK_BYTES).min(size);
+                jobs.push(Job {
+                    ord: jobs.len(),
+                    path: path.clone(),
+                    start: s0,
+                    end: e0,
+                    whole: false,
+                    plan: Some(plan.clone()),
                 });
+                s0 = e0;
             }
-        };
-        if let Err(e) = rows_of(path, opts.format, &opts.pattern, &mut push) {
-            eprintln!("跳过 {}: {e}", path.display());
-        }
-        if chunk.len() >= opts.chunk {
-            flush_chunk(&mut chunk, &mut runs)?;
-        }
-        if recno % 200_000 == 0 {
-            eprintln!("  解析中：{recno} 条记录");
+        } else {
+            jobs.push(Job {
+                ord: jobs.len(),
+                path: path.clone(),
+                start: 0,
+                end: size,
+                whole: true,
+                plan: None,
+            });
         }
     }
+    eprintln!("  解析线程 {threads}，任务 {} 段", jobs.len());
+
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(usize, Vec<Ent>, usize, Option<String>)>();
+    let jobs_ref = &jobs;
+    std::thread::scope(|scope| -> Result<()> {
+        for _ in 0..threads.max(1) {
+            let tx = tx.clone();
+            let next = &next;
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= jobs_ref.len() {
+                    break;
+                }
+                let job = &jobs_ref[i];
+                let mut ents: Vec<Ent> = Vec::new();
+                let mut rows = 0usize;
+                let mut err: Option<String> = None;
+                if job.whole {
+                    let mut n = 0usize;
+                    {
+                        let mut push = |r: RawRow| {
+                            if r.ents.len() < 2 {
+                                return;
+                            }
+                            let rec = n as u32;
+                            n += 1;
+                            for e in &r.ents {
+                                ents.push(Ent {
+                                    kind: e.kind as u8,
+                                    rec,
+                                    flags: e.flags,
+                                    key: e.key.clone().into_boxed_str(),
+                                });
+                            }
+                        };
+                        if let Err(e) = rows_of(&job.path, opts.format, &opts.pattern, &mut push) {
+                            err = Some(e.to_string());
+                        }
+                    }
+                    rows = n;
+                } else {
+                    let plan = job.plan.as_ref().unwrap();
+                    match rows_of_range(&job.path, plan, job.start, job.end, &mut ents) {
+                        Ok(n) => rows = n,
+                        Err(e) => err = Some(e.to_string()),
+                    }
+                }
+                if tx.send((job.ord, ents, rows, err)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+
+        // 按段号顺序合并：段内记录号是局部的，这里统一加偏移，全局顺序与单线程完全一致
+        let mut pending: BTreeMap<usize, (Vec<Ent>, usize)> = BTreeMap::new();
+        let mut want = 0usize;
+        let mut report_at: u32 = 200_000;
+        while want < jobs_ref.len() {
+            let (ord, ents, rows, err) = match rx.recv() {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if let Some(e) = err {
+                eprintln!("跳过 {}: {e}", jobs_ref[ord].path.display());
+            }
+            pending.insert(ord, (ents, rows));
+            while let Some((mut ents, rows)) = pending.remove(&want) {
+                for e in ents.iter_mut() {
+                    e.rec += recno;
+                }
+                recno += rows as u32;
+                chunk.extend(ents);
+                if chunk.len() >= opts.chunk {
+                    flush_chunk(&mut chunk, &mut runs)?;
+                }
+                if recno >= report_at {
+                    eprintln!("  解析中：{recno} 条记录");
+                    report_at = recno + 200_000;
+                }
+                want += 1;
+            }
+        }
+        Ok(())
+    })?;
     flush_chunk(&mut chunk, &mut runs)?;
     if runs.is_empty() {
         anyhow::bail!("没有解析出任何数据（检查 --format / --pattern）");
     }
 
+    let t_parse = std::time::Instant::now();
     // ---- 多路归并
     let mut dw: Vec<Option<DictWriter>> = Vec::new();
     for k in Kind::ALL {
@@ -753,7 +1107,16 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         let _ = fs::remove_file(r);
     }
 
-    Ok(BuildStats { records: nrec, per_kind, edges, bytes_in, runs: readers.len() })
+    Ok(BuildStats {
+        records: nrec,
+        per_kind,
+        edges,
+        bytes_in,
+        runs: readers.len(),
+        t_parse: (t_parse.elapsed().as_secs_f64() - spent_sort.as_secs_f64()).max(0.0),
+        t_sort: spent_sort.as_secs_f64(),
+        t_merge: t_parse.elapsed().as_secs_f64(),
+    })
 }
 // ---------------------------------------------------------------- 段读取
 
