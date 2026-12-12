@@ -666,6 +666,20 @@ Sample output:
   结论：每条记录都只有一个人，但它们确实是 2 条独立来源的记录……
 ```
 
+### Everything is text
+
+The corpus is text-only by contract — no column is ever interpreted as a number, and no key ever
+passes through a float.
+
+- Keys are the characters that are in the field (after normalisation), nothing else.
+- A value that looks like a formatted float (`…1231.0`, `5.101E+17`, `1.38E+10`) is **rejected**
+  for ID / phone: the original digits are already gone, and keeping it would merge unrelated people
+  onto one hub.
+- Leading zeros survive: `010000` stays `010000`, `010-12345678` becomes `01012345678`.
+- Numeric spreadsheet cells are counted and reported per file:
+  `N 个 11 位以上的数字单元格` — for a text-only corpus this must be `0`. Anything else means that
+  file was saved with numbers, and its phone/ID values were already rounded by the spreadsheet.
+
 ### ID cards and dirty numbers
 
 An 18-digit ID is what glues records together, so a wrong one is far more damaging than a missing

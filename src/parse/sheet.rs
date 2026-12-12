@@ -18,6 +18,12 @@ use super::{map_header, row_from_fields, Field};
 use crate::model::{RawRow, KIND_COUNT};
 
 /// 把单元格变成字符串；数字型去掉无意义的小数点
+/// 累计「11 位以上的数字单元格」个数。
+///
+/// 语料约定全是文本，出现这种单元格说明表格里把电话/身份证按数字存过 ——
+/// 这是精度丢失的唯一来源，必须在导入时就能看见，而不是等查出来全是错的人。
+static BIG_NUMERIC_CELLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn cell_text(d: &Data) -> String {
     match d {
         Data::Empty => String::new(),
@@ -28,7 +34,11 @@ fn cell_text(d: &Data) -> String {
             // 0128 之类）。这种值绝对不能当身份证/电话用：不同的人会塌缩成同一个
             // 字符串，图上就把毫无关系的人连成一片。宁可丢掉，也不能污染关联。
             if f.abs() > 9_007_199_254_740_992.0 {
+                BIG_NUMERIC_CELLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return String::new();
+            }
+            if f.abs() >= 1e11 {
+                BIG_NUMERIC_CELLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
                 format!("{}", *f as i64)
@@ -36,7 +46,12 @@ fn cell_text(d: &Data) -> String {
                 format!("{f}")
             }
         }
-        Data::Int(i) => format!("{i}"),
+        Data::Int(i) => {
+            if (*i as f64).abs() >= 1e11 {
+                BIG_NUMERIC_CELLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            format!("{i}")
+        }
         Data::Bool(b) => if *b { "1".into() } else { "0".into() },
         Data::DateTime(dt) => format!("{}", dt.as_f64()),
         Data::DateTimeIso(s) => s.clone(),
@@ -69,6 +84,7 @@ pub fn parse_workbook<F>(path: &Path, from: (u32, u32), mut on_row: F) -> Result
 where
     F: FnMut(u32, u32, RawRow),
 {
+    let num0 = BIG_NUMERIC_CELLS.load(std::sync::atomic::Ordering::Relaxed);
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("打开表格失败: {}", path.display()))?;
     let names = wb.sheet_names().to_owned();
@@ -218,6 +234,13 @@ where
             }
         }
         let _ = KIND_COUNT;
+    }
+    let big = BIG_NUMERIC_CELLS.load(std::sync::atomic::Ordering::Relaxed) - num0;
+    if big > 0 {
+        eprintln!(
+            "  {}: {big} 个 11 位以上的数字单元格（表格按数字存了电话/身份证，值可能已被四舍五入）；文本格式导出可避免",
+            path.display()
+        );
     }
     Ok((last.0, last.1, emitted))
 }

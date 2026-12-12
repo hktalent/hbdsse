@@ -60,6 +60,9 @@ pub fn norm_name(s: &str) -> Option<String> {
 /// - 座机：0 开头带区号（10~12 位）；或 7~8 位无区号
 pub fn norm_phone(s: &str) -> Option<(String, bool)> {
     let t = norm_text(s);
+    if numeric_artifact(&t) {
+        return None; // 1.38E10 之类，原号已经不可恢复
+    }
     let mut digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
@@ -113,8 +116,34 @@ pub fn id_checksum_ok(id: &str) -> bool {
 
 /// 身份证归一化：支持 15 位旧号、18 位（末位 X 大写）；
 /// 返回 (号码, 校验位是否通过)
+/// 文本形态的"数字痕迹"：小数点、科学计数法。
+///
+/// 我们的语料约定全是文本，所以出现这些就说明某个系统把浮点格式化后写进了文本字段
+/// —— `5.1010419900101E+17` 原值早就不在了，拿它当身份证/电话的键会把不同的人
+/// 粘成一个。这类值只能是噪声。
+fn numeric_artifact(t: &str) -> bool {
+    let b = t.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'.' && i > 0 && i + 1 < b.len() && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit()
+        {
+            return true;
+        }
+        if (b[i] == b'E' || b[i] == b'e') && i > 0 && b[i - 1].is_ascii_digit() {
+            if let Some(n) = b.get(i + 1) {
+                if n.is_ascii_digit() || *n == b'+' || *n == b'-' {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn norm_id(s: &str) -> Option<(String, bool)> {
     let t = norm_text(s);
+    if numeric_artifact(&t) {
+        return None; // "510104199001011231.0" / "5.101E+17" 都是丢过精度的值
+    }
     let mut id: String = t
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -294,5 +323,17 @@ mod postal_guard {
         assert!(norm_id("510104199001011231").is_some());
         // 校验位不对但不像浮点痕迹的，保留（真实语料很脏）
         assert!(norm_id("510104199001011234").is_some());
+    }
+
+    #[test]
+    fn text_only_no_float_artifacts() {
+        // 文本里出现 .0 / E+17 说明原值是浮点格式化出来的，不能当键
+        assert!(norm_id("510104199001011231.0").is_none());
+        assert!(norm_id("5.1010419900101E+17").is_none());
+        assert!(norm_phone("1.3800000001E+10").is_none());
+        assert!(norm_phone("13800000001.0").is_none());
+        // 纯文本原样保留，前导 0 不能被吃掉
+        assert_eq!(norm_postal("010000").as_deref(), Some("010000"));
+        assert_eq!(norm_phone("010-12345678").map(|(p, _)| p).as_deref(), Some("01012345678"));
     }
 }

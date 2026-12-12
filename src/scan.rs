@@ -250,6 +250,24 @@ fn scan_one(path: &Path, limit: u64, show: usize) -> Result<(u64, u64, [u64; 6])
         }
     }
 
+    // 收尾：分隔符解析器前 8 行是预热（攒一批再定案），不足 8 行的小文件
+    // 全在缓冲里，不 finish 就会误报「0 行生效」
+    if !is_sql && !use_labeled {
+        for r in delim.finish() {
+            if r.ents.len() < 2 {
+                continue;
+            }
+            ok += 1;
+            for e in &r.ents {
+                per_kind[e.kind as usize] += 1;
+            }
+            if shown < 3 {
+                show_row(&r);
+                shown += 1;
+            }
+        }
+    }
+
     println!("   抽样 {lines} 行 → 生效 {ok} 行");
     if ok == 0 {
         println!("   ❌ 一行都没生效：切出来的字段没有映射到已知类型");
