@@ -81,6 +81,40 @@ impl NodeView {
 }
 
 /// 关键词检索：先精确命中所有类型，再按需做前缀补全
+/// 查询串"本身是什么"就只按那几类去试。
+///
+/// 以前是无脑试全部 6 类：一串长地址会被 `norm_postal` 抽掉所有字母只剩数字
+/// （「…示例大道东三段示例花园小区11栋1单元401室」→ `111401`），恰好命中一个邮编，
+/// 于是搜地址返回「111401 命中」。判定输入形态比暴力归一化可靠得多。
+fn query_kinds(q: &str) -> Vec<Kind> {
+    use crate::normalize::{addr_kw_count, is_cjk, is_digit_like, norm_text};
+
+    if is_digit_like(q) {
+        let d: String = norm_text(q).chars().filter(|c| c.is_ascii_digit()).collect();
+        return match d.len() {
+            6 => vec![Kind::Postal],
+            7..=12 => vec![Kind::Phone],
+            15 | 18 | 20 => vec![Kind::IdCard],
+            _ => vec![Kind::Phone, Kind::IdCard, Kind::Postal],
+        };
+    }
+    if q.chars().any(is_cjk) {
+        // 两个以上地址关键词 = 地址，不要再去人名空间瞎试
+        if addr_kw_count(q) >= 2 {
+            return vec![Kind::Address];
+        }
+        return vec![Kind::Name, Kind::Agent, Kind::Address];
+    }
+    vec![
+        Kind::Name,
+        Kind::Phone,
+        Kind::IdCard,
+        Kind::Address,
+        Kind::Postal,
+        Kind::Agent,
+    ]
+}
+
 pub fn search(store: &dyn GraphStore, q: &str, kind: Option<Kind>, limit: usize) -> Result<Vec<NodeView>> {
     let q = q.trim();
     let mut out: Vec<NodeView> = Vec::new();
@@ -89,7 +123,7 @@ pub fn search(store: &dyn GraphStore, q: &str, kind: Option<Kind>, limit: usize)
     // 1) 精确命中：按类型分别归一化后直接算 ID
     let kinds: Vec<Kind> = match kind {
         Some(k) => vec![k],
-        None => vec![Kind::Name, Kind::Phone, Kind::IdCard, Kind::Address, Kind::Postal, Kind::Agent],
+        None => query_kinds(q),
     };
     for k in kinds {
         let key = match k {
@@ -113,6 +147,21 @@ pub fn search(store: &dyn GraphStore, q: &str, kind: Option<Kind>, limit: usize)
                         let (deg, capped) = store.deg_of(id, 500)?;
                         out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped));
                     }
+                }
+            }
+        }
+    }
+    // 2) 兜底：精确和前缀都没命中时，才做子串扫描（地址/姓名只记得中间几个字）
+    if out.is_empty() {
+        let kinds: Vec<Kind> = match kind {
+            Some(k) => vec![k],
+            None => vec![Kind::Address, Kind::Name, Kind::Agent],
+        };
+        for k in kinds {
+            for (id, rec) in store.contains(k, q, limit)? {
+                if seen.insert(id) {
+                    let (deg, capped) = store.deg_of(id, 500)?;
+                    out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped));
                 }
             }
         }
@@ -214,4 +263,29 @@ pub fn subgraph(store: &dyn GraphStore, seeds: &[u64], depth: u32, fanout: usize
     // 度数大的排前面，画图更稳
     nodes.sort_by(|a, b| a.level.cmp(&b.level).then(b.deg.cmp(&a.deg)));
     Ok(SubGraph { nodes, edges, truncated })
+}
+
+#[cfg(test)]
+mod qk {
+    use super::*;
+
+    #[test]
+    fn long_address_never_becomes_postal() {
+        // 回归：整串地址曾被抽成 111401 当邮编命中
+        let q = "四川省成都市青羊区示例大道东三段示例花园小区11栋1单元401室";
+        assert_eq!(query_kinds(q), vec![Kind::Address]);
+    }
+
+    #[test]
+    fn digit_only_goes_to_numeric_spaces() {
+        assert_eq!(query_kinds("111401"), vec![Kind::Postal]);
+        assert_eq!(query_kinds("13900002222"), vec![Kind::Phone]);
+        assert_eq!(query_kinds("139-0000-2222"), vec![Kind::Phone]);
+        assert_eq!(query_kinds("510104199001011234"), vec![Kind::IdCard]);
+    }
+
+    #[test]
+    fn short_name_keeps_address_prefix() {
+        assert_eq!(query_kinds("赵六"), vec![Kind::Name, Kind::Agent, Kind::Address]);
+    }
 }

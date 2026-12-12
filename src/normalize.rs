@@ -24,7 +24,7 @@ pub fn norm_text(s: &str) -> String {
     out.trim().to_string()
 }
 
-fn is_cjk(c: char) -> bool {
+pub fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2FA1F)
 }
 
@@ -192,12 +192,43 @@ pub fn split_addrs(s: &str) -> Vec<&str> {
 
 /// 邮编：6 位数字，首位 0-9 且不能全 0
 pub fn norm_postal(s: &str) -> Option<String> {
-    let digits: String = norm_text(s).chars().filter(|c| c.is_ascii_digit()).collect();
+    let t = norm_text(s);
+    // 守卫：输入本身必须是邮编形态（6 位数字，允许「邮编」前缀和少量分隔符），
+    // 不能从一长串里"抽"数字 —— 否则「…11栋1单元401室」会被抽成 111401 当邮编。
+    if t.chars().count() > 10 {
+        return None;
+    }
+    let noise = t
+        .chars()
+        .filter(|c| !c.is_ascii_digit() && !matches!(c, ' ' | '-' | '邮' | '编' | ':' | '：'))
+        .count();
+    if noise > 0 {
+        return None;
+    }
+    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() == 6 && digits != "000000" {
         Some(digits)
     } else {
         None
     }
+}
+
+/// 查询串的形态：判断它"本身是什么"，而不是把每种归一化都试一遍。
+/// 纯数字（允许空格/横线/+括号）→ 数字型；含汉字 → 文本型。
+pub fn is_digit_like(s: &str) -> bool {
+    let t = norm_text(s);
+    let mut any = false;
+    for c in t.chars() {
+        if c.is_ascii_digit() {
+            any = true;
+            continue;
+        }
+        if matches!(c, ' ' | '-' | '+' | '(' | ')' | '.') {
+            continue;
+        }
+        return false;
+    }
+    any
 }
 
 /// 拆分一个字段里的多个值（家庭成员的多个姓名、多个电话、多个地址）
@@ -231,5 +262,19 @@ mod tests {
     fn t_fullwidth() {
         assert_eq!(norm_text("李　刚（成都）"), "李 刚(成都)");
         assert_eq!(norm_name("李 刚").unwrap(), "赵六");
+    }
+}
+
+#[cfg(test)]
+mod postal_guard {
+    use super::*;
+
+    #[test]
+    fn postal_is_not_extracted_from_long_text() {
+        assert_eq!(norm_postal("四川省成都市青羊区示例大道东三段示例花园小区11栋1单元401室"), None);
+        assert_eq!(norm_postal("示例路12号3栋2单元501号"), None);
+        assert_eq!(norm_postal("111401"), Some("111401".into()));
+        assert_eq!(norm_postal("邮编：610000"), Some("610000".into()));
+        assert_eq!(norm_postal("000000"), None);
     }
 }

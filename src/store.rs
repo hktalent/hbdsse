@@ -478,6 +478,12 @@ pub trait GraphStore: Send + Sync {
     fn get_node(&self, id: u64) -> Result<Option<NodeRec>>;
     fn find_exact(&self, kind: Kind, key: &str) -> Result<Option<(u64, NodeRec)>>;
     fn prefix(&self, kind: Kind, prefix: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>>;
+
+    /// 子串兜底搜索。默认不实现（v1 redb 没有便宜的子串索引），
+    /// v2 段存储用它兜住「用户只记得地址中间几个字」的情况。
+    fn contains(&self, _kind: Kind, _needle: &str, _limit: usize) -> Result<Vec<(u64, NodeRec)>> {
+        Ok(Vec::new())
+    }
     fn deg_of(&self, id: u64, cap: usize) -> Result<([u32; KIND_COUNT], bool)>;
     fn neighbors_grouped(
         &self,

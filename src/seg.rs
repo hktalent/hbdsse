@@ -272,6 +272,30 @@ impl Dict {
         Ok(keys.get(want).cloned())
     }
 
+    /// 子串搜索：字典序排不上用场，只能从头扫块。
+    /// hits 上限 + 毫秒预算兜住最坏情况 —— 大库上它是兜底，不是主路径。
+    pub fn contains(&self, needle: &str, limit: usize, budget_ms: u64) -> Result<Vec<(u64, String)>> {
+        let mut out = Vec::new();
+        if needle.is_empty() || self.idx.is_empty() {
+            return Ok(out);
+        }
+        let t0 = std::time::Instant::now();
+        for (off, no, base) in self.idx.iter() {
+            if out.len() >= limit || t0.elapsed().as_millis() as u64 > budget_ms {
+                break;
+            }
+            for (i, k) in self.read_block(*off, base)?.into_iter().enumerate() {
+                if k.contains(needle) {
+                    out.push((*no as u64 + i as u64, k));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn prefix(&self, p: &str, limit: usize) -> Result<Vec<(u64, String)>> {
         let mut out = Vec::new();
         if self.idx.is_empty() {
@@ -1357,6 +1381,23 @@ impl SegDb {
         Ok(Some((id, rec)))
     }
 
+    /// 子串兜底搜索（前缀没命中时用），按 hits 降序
+    pub fn contains(&self, kind: Kind, needle: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>> {
+        let d = &self.dicts[kind as usize];
+        let mut out = Vec::new();
+        for (idx, key) in d.contains(needle, limit.max(1) * 4, 250)? {
+            let id = pack_id(kind as u8, idx);
+            let hits = self.counts[kind as usize].get(idx as usize).copied().unwrap_or(0) as u64;
+            out.push((
+                id,
+                NodeRec { kind: kind as u8, hits, deg: [0; KIND_COUNT], value: key },
+            ));
+        }
+        out.sort_by(|a, b| b.1.hits.cmp(&a.1.hits));
+        out.truncate(limit);
+        Ok(out)
+    }
+
     pub fn prefix(&self, kind: Kind, p: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>> {
         let d = &self.dicts[kind as usize];
         let mut out = Vec::new();
@@ -1500,6 +1541,9 @@ impl crate::store::GraphStore for SegDb {
     }
     fn find_exact(&self, kind: Kind, key: &str) -> Result<Option<(u64, NodeRec)>> {
         SegDb::find_exact(self, kind, key)
+    }
+    fn contains(&self, kind: Kind, needle: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>> {
+        SegDb::contains(self, kind, needle, limit)
     }
     fn prefix(&self, kind: Kind, p: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>> {
         SegDb::prefix(self, kind, p, limit)

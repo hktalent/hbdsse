@@ -141,6 +141,17 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
     // 只要像地址，就走 norm_addr —— 绝不让 norm_name 把门牌号吃掉。
     let addr_in_name_col =
         delimited::looks_like_addr(raw) || crate::normalize::addr_kw_count(raw) >= 2;
+
+    // 强地址：关键词 ≥3 且够长，任何列都必须按地址收。
+    // 否则列投票把地址判成电话列时，norm_phone 会把「…11栋1单元401室」抽成 111401 假座机。
+    if raw.chars().count() >= 10 && crate::normalize::addr_kw_count(raw) >= 3 {
+        if let Some(a) = norm_addr(raw) {
+            let flags = if field == Field::Agent { FLAG_AGENT } else { 0 };
+            out.push(Entity::new(Kind::Address, a, raw.to_string(), flags));
+            return;
+        }
+    }
+
     match field {
         Field::Name if addr_in_name_col => {
             if let Some(a) = norm_addr(raw) {
