@@ -1,6 +1,10 @@
-# PII Graph
+# HBDSSE
+
+**黑客大数据社工搜索引擎**（Hacker Big Data Social-Engineering Search Engine）
 
 [English](README.md) · **简体中文**
+
+> 项目名是 HBDSSE；二进制和命令行仍叫 `pii-graph`，老脚本不用改。
 
 用 Rust 写的实体去重图引擎：把几十 TB「每行一个人」的脏数据（txt / csv / sql dump）
 ——姓名、家庭成员、身份证、电话、家庭/办公地址、邮编、经办人——归一化成**一张去重后的实体图**，

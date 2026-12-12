@@ -1,6 +1,11 @@
-# PII Graph
+# HBDSSE
+
+**Hacker Big Data Social-Engineering Search Engine**
 
 **English** · [简体中文](README.zh-CN.md)
+
+> Project name: HBDSSE. The binary and CLI are still called `pii-graph` so existing
+> scripts keep working.
 
 A Rust engine that turns tens of terabytes of messy `txt` / `csv` / `sql` dumps of
 people's basic information (name, family members, national ID, phone, home & work
