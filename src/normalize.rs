@@ -122,6 +122,14 @@ pub fn norm_id(s: &str) -> Option<(String, bool)> {
         .collect();
     if id.len() == 18 && id.chars().all(|c| c.is_ascii_digit() || c == 'X') {
         let ok = id_checksum_ok(&id);
+        // 精度丢失的身份证号必须丢掉，不能入库。
+        // Excel/Navicat 把 18 位号存成 double 时只剩 15~16 位有效数字，
+        // 末位被四舍五入成 0000 —— 成百上千个不同的人会塌缩成同一个字符串，
+        // 一旦它变成图上的锚点，就会把毫无关系的人连成一片（"查谁都是错的"）。
+        // 校验位不过 + 尾部至少 4 个 0，几乎可以断定就是这个情况。
+        if !ok && id.ends_with("0000") {
+            return None;
+        }
         return Some((id, ok));
     }
     if id.len() == 15 && id.chars().all(|c| c.is_ascii_digit()) {
@@ -276,5 +284,15 @@ mod postal_guard {
         assert_eq!(norm_postal("111401"), Some("111401".into()));
         assert_eq!(norm_postal("邮编：610000"), Some("610000".into()));
         assert_eq!(norm_postal("000000"), None);
+    }
+
+    #[test]
+    fn drops_float_rounded_id() {
+        // Excel/Navicat 把 18 位号存成 double 后末位被四舍五入成 0000，校验位必然不对
+        assert!(norm_id("510104199001020000").is_none());
+        // 真正合法的号照收（哪怕末尾恰好是 0000）
+        assert!(norm_id("510104199001011231").is_some());
+        // 校验位不对但不像浮点痕迹的，保留（真实语料很脏）
+        assert!(norm_id("510104199001011234").is_some());
     }
 }

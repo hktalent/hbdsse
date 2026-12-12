@@ -23,7 +23,14 @@ fn cell_text(d: &Data) -> String {
         Data::Empty => String::new(),
         Data::String(s) => s.trim().to_string(),
         Data::Float(f) => {
-            if f.fract() == 0.0 && f.abs() < 1e15 {
+            // f64 只有 53 位尾数（≈9.007e15）。超过这个范围的整数已经没法精确表示，
+            // Excel 里一个 18 位身份证号读出来就是四舍五入后的值（末几位变成 0 或
+            // 0128 之类）。这种值绝对不能当身份证/电话用：不同的人会塌缩成同一个
+            // 字符串，图上就把毫无关系的人连成一片。宁可丢掉，也不能污染关联。
+            if f.abs() > 9_007_199_254_740_992.0 {
+                return String::new();
+            }
+            if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
                 format!("{}", *f as i64)
             } else {
                 format!("{f}")

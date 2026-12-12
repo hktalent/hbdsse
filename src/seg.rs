@@ -1568,6 +1568,49 @@ fn read_current(root: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// 删掉除当前代之外的所有代 + 早期扁平布局的遗留文件，返回释放的字节数。
+///
+/// 只在 build 成功、CURRENT 已经指向新代之后调用 —— 这样即便中途磁盘满或被
+/// 强杀，旧库也还在，不会出现"reset 完发现没数据"。
+pub fn purge_old_gens(root: &Path) -> Result<u64> {
+    let keep = read_current(root).unwrap_or_default();
+    let mut freed = 0u64;
+    let Ok(rd) = fs::read_dir(root) else { return Ok(0) };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let p = e.path();
+        if name.starts_with("gen-") && p.is_dir() {
+            if name == keep {
+                continue;
+            }
+            freed += dir_bytes(&p);
+            let _ = fs::remove_dir_all(&p);
+            continue;
+        }
+        // v2 早期把段文件直接放在库根目录下
+        let legacy = name == "manifest.json"
+            || name == "CURRENT.tmp"
+            || name.starts_with("dict-")
+            || name.starts_with("post-")
+            || name.starts_with("cnt-")
+            || name == "refs.dat"
+            || name == "refs.idx";
+        if legacy && p.is_file() {
+            freed += e.metadata().map(|m| m.len()).unwrap_or(0);
+            let _ = fs::remove_file(&p);
+        }
+    }
+    Ok(freed)
+}
+
+fn dir_bytes(p: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(p) else { return 0 };
+    rd.flatten()
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| if m.is_dir() { 0 } else { m.len() })
+        .sum()
+}
+
 /// 真正的数据目录：有 CURRENT 就用 <root>/<gen>，否则就是 root 本身（兼容老库）
 pub fn data_dir(root: &Path) -> PathBuf {
     match read_current(root) {

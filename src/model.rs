@@ -63,6 +63,7 @@ impl Kind {
 /// 边标记位
 pub const FLAG_FAMILY: u8 = 1; // 该关联涉及家庭成员字段
 pub const FLAG_AGENT: u8 = 2; // 该关联涉及经办人字段（工作人员，弱关联）
+pub const FLAG_ID_BAD: u8 = 4; // 身份证校验位不对（脏号，可能是导出时被截断/四舍五入）
 
 /// 一条记录里抽出来的单个实体
 #[derive(Clone, Debug)]

@@ -1,6 +1,7 @@
 //! pii-graph: 海量人员信息 → 实体去重图 → 3 层可视化探查
 
 mod api;
+mod audit;
 mod demo;
 mod graph;
 mod ingest;
@@ -77,6 +78,20 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         show: usize,
     },
+    /// 核对：把一个值（姓名/身份证/电话/地址）所在的每条记录原样打出来，看有没有串人
+    Audit {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        /// 要核对的值，例如自己的身份证号
+        #[arg(long, short)]
+        q: String,
+        /// 每个实体最多看多少条记录
+        #[arg(long, default_value_t = 10)]
+        records: usize,
+        /// 每条记录最多打几个实体
+        #[arg(long, default_value_t = 12)]
+        ents: usize,
+    },
     /// 排查：某条数据为什么没进库（定位原文 + 各解析器结果 + 库里是否存在）
     Why {
         #[arg(long = "input", short = 'i', num_args = 1..)]
@@ -131,6 +146,9 @@ enum Cmd {
         /// 解析前看文件头 500 KB 预判：认不出姓名/电话/身份证/地址的文件直接跳过（不读、不拷贝）
         #[arg(long, default_value = "on")]
         precheck: String,
+        /// 构建成功后删掉所有旧代与遗留文件，只保留本次结果（关系完全重新生成）
+        #[arg(long)]
+        reset: bool,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -369,7 +387,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(api::serve(st, db.clone(), web, port))?;
         }
-        Cmd::Build { db, input, format, pattern, chunk, threads, stage, stage_dir, precheck } => {
+        Cmd::Build { db, input, format, pattern, chunk, threads, stage, stage_dir, precheck, reset } => {
             let t0 = std::time::Instant::now();
             let st = seg_db::build(&seg_db::BuildOpts {
                 dir: db.clone(),
@@ -409,6 +427,14 @@ fn main() -> Result<()> {
                 size as f64 / 1e6,
                 size as f64 / st.bytes_in.max(1) as f64
             );
+            if reset {
+                // 新代已经写好并切换过去了，这时候删旧代才安全
+                let freed = seg_db::purge_old_gens(&db)?;
+                println!("  --reset：已删除旧代与遗留文件，释放 {:.1} MB", freed as f64 / 1e6);
+            }
+        }
+        Cmd::Audit { db, q, records, ents } => {
+            audit::run(audit::AuditOpts { db, q, records, ents })?;
         }
         Cmd::Scan { input, limit, show } => {
             scan::run(scan::ScanOpts { inputs: input, limit, show })?;

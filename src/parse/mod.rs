@@ -12,7 +12,7 @@ pub mod regexp;
 pub mod sql;
 pub mod sheet;
 
-use crate::model::{Entity, Kind, RawRow, FLAG_AGENT, FLAG_FAMILY};
+use crate::model::{Entity, Kind, RawRow, FLAG_AGENT, FLAG_FAMILY, FLAG_ID_BAD};
 use crate::normalize::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -183,7 +183,9 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
         }
         Field::IdCard => {
             if let Some((id, ok)) = norm_id(raw) {
-                let flags = if ok { 0 } else { 0 };
+                // 校验位不对的号照样收（真实语料里脏数据很多，删了会丢人），
+                // 但打上标记，图上可以显示"这号有问题"
+                let flags = if ok { 0 } else { FLAG_ID_BAD };
                 out.push(Entity::new(Kind::IdCard, id.clone(), raw.to_string(), flags));
             }
         }

@@ -624,6 +624,62 @@ Two consequences worth knowing:
 - Re-reading without a checkpoint is safe but wasteful: identical records are dropped by the
   fingerprint table (`重复数据自动丢弃 N 条`), so the result is correct, it just costs the I/O again.
 
+#### v2 `build --reset`
+
+v1 `ingest` checkpoints per file and `--reset` wipes the redb database. v2 `build` is different: it
+rebuilds the whole corpus into a new immutable generation and swaps `CURRENT` atomically.
+
+So `build --reset` does exactly one thing: **after the new generation is written and live, delete
+every other generation (and any leftover flat-layout files)**, leaving one generation on disk — the
+relations you just rebuilt. The old data is never removed before the new data exists, so an
+interrupted run cannot leave you with an empty database.
+
+```bash
+./target/release/pii-graph build --db ./data/db4 \
+  --input /path/to/sg1 \
+  --input /path/to/sg2 \
+  --threads 16 --reset
+```
+
+Anything that exists only in the input is added by the same run; anything that no longer parses the
+same way disappears, because the whole graph is derived from the inputs again.
+
+### Audit one value: does this record really belong to one person?
+
+```bash
+./target/release/pii-graph audit --db ./data/db4 --q 510104199001011231 --records 10
+```
+
+It prints every record containing that value with **all of its entities on one line**, plus a
+verdict:
+
+- a record with two names or two ID cards → parser/column problem (look at that file's header)
+- every record has exactly one person, but records disagree with each other → the source data
+  really does hand that number to different people; no dedup rule can decide which one is true
+
+Sample output:
+
+```
+[idcard] 510104199001011231   出现记录数=2  邻居=[1, 1, 0, 1, 0, 0]
+  R818: name=张三 | phone=13800000001 | idcard=510104199001011231 | address=四川省成都市青羊区示例路1号
+  R991: name=李四 | phone=13800000002 | idcard=510104199001011231 | address=成都市武侯区人民南路4段
+  结论：每条记录都只有一个人，但它们确实是 2 条独立来源的记录……
+```
+
+### ID cards and dirty numbers
+
+An 18-digit ID is what glues records together, so a wrong one is far more damaging than a missing
+one — a single corrupted value becomes a hub that merges hundreds of unrelated people.
+
+- checksum fails **and** the value ends in `0000` → **dropped**. This is the Excel/Navicat float
+  rounding signature (`510104199001011231` stored as a double becomes `510104199001011200`):
+  different people would collapse onto the same string.
+- a numeric cell above 2^53 (≈9.007e15) cannot hold 18 digits exactly any more, so the cell is
+  treated as empty instead of being written as a wrong ID. If your spreadsheet stores ID cards in
+  numeric format, export it as text / `.sql` / `.txt` to keep them.
+- any other 18-digit value with a bad checksum is kept — real corpora are dirty and dropping it
+  would lose people — but flagged `FLAG_ID_BAD`.
+
 ### Which files a directory walk picks up
 
 `--input <dir>` is recursive and accepts: `txt csv tsv psv dsv dat log lst data sql
@@ -634,6 +690,8 @@ xls xlsx xlsm xlsb ods`, plus files without an extension. Anything else (images,
 
 ```bash
 ./target/release/pii-graph query --db ./data/big-db --q 赵六 --depth 2 --fanout 20
+./target/release/pii-graph audit --db ./data/big-db --q 510104199001011231 --records 10   # per-record consistency
+./target/release/pii-graph scan  --input ./data/one.xls --show 20                        # per-row entities, no DB
 ```
 
 ### Spreadsheet formats: what is actually verified
