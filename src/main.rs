@@ -128,6 +128,9 @@ enum Cmd {
         /// 暂存目录（默认系统临时目录，处理后自动删除）
         #[arg(long)]
         stage_dir: Option<PathBuf>,
+        /// 解析前看文件头 500 KB 预判：认不出姓名/电话/身份证/地址的文件直接跳过（不读、不拷贝）
+        #[arg(long, default_value = "on")]
+        precheck: String,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -366,7 +369,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(api::serve(st, db.clone(), web, port))?;
         }
-        Cmd::Build { db, input, format, pattern, chunk, threads, stage, stage_dir } => {
+        Cmd::Build { db, input, format, pattern, chunk, threads, stage, stage_dir, precheck } => {
             let t0 = std::time::Instant::now();
             let st = seg_db::build(&seg_db::BuildOpts {
                 dir: db.clone(),
@@ -378,6 +381,7 @@ fn main() -> Result<()> {
                 stage: stage::StageMode::parse(&stage)
                     .ok_or_else(|| anyhow::anyhow!("--stage 只接受 auto / on / off"))?,
                 stage_dir,
+                precheck: !matches!(precheck.as_str(), "off" | "false" | "0" | "no"),
             })?;
             println!("段已生成：{}（当前代 {}）", db.display(), seg_db::current_stamp(&db));
             println!(

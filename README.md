@@ -328,8 +328,9 @@ open "http://127.0.0.1:8811/?q=赵六"
 
 ```bash
 # build one immutable segment from files or whole directories
+# (--precheck on by default: files that yield no people are skipped and never copied)
 ./target/release/pii-graph build --db ./data/seg \
-  --input /path/to/sg1 --input /path/to/sg2 --chunk 4000000
+  --input /path/to/sg1 --input /path/to/sg2 --chunk 4000000 --precheck on
 
 # query it
 ./target/release/pii-graph query --db ./data/seg --seg --q 赵六
@@ -399,6 +400,33 @@ such files to a local temp dir and parses them from local disk** — but as a pi
 - Staging happens before a file is parsed, so segment output is **byte-identical** to reading the
   files in place — you can switch `--stage` back and forth between runs on the same corpus.
 - For inputs already on a local SSD, `auto` stages nothing: the copy would only add I/O.
+
+### Precheck: skip files that hold no people
+
+A tens-of-TB share is mostly *not* the data you want: logs, HTML reports, archive lists, empty
+tables, `CREATE TABLE`-only scripts. `build` therefore looks at the **first 500 KB of every file
+before doing anything else**, and skips files it cannot get a single usable record out of:
+
+```
+  预检跳过 b.log（72.0 B）：前 72.0 B 内认不出姓名/电话/身份证/地址，或没有一条能提取出 2 个以上字段的记录
+  预检：跳过 2 / 5 个文件（129.0 B 不读、不拷贝），保留 3 个
+```
+
+- A "usable record" means the same parser used for ingestion extracted **2+ fields** (name, phone,
+  ID card, address, postal code, operator). Rows with one field are dropped by ingestion anyway,
+  so nothing real is lost.
+- The check runs **before** the staging decision, so a skipped file is never copied to local disk —
+  that is the whole point on a network volume.
+- If the head yields nothing, `build` keeps reading **only when there is a reason**:
+  - `.sql`: while the file still looks like a dump (`INSERT INTO` / `CREATE TABLE` / `LOCK TABLES`
+    / starts with `--`) it reads on, up to **32 MB**, because MySQL dumps put hundreds of KB of
+    comments and DDL before the first `INSERT`;
+  - plain text: reads on to **4 MB** only if the head mentions 姓名/身份证/电话/地址, i.e. it looks
+    like an export with a long preamble.
+  Junk files never trigger this, so their cost stays at 500 KB.
+- Spreadsheets (`.xls/.xlsx/.xlsm/.xlsb`) are binary containers — they are handed to the workbook
+  parser unchecked instead of being judged by a text precheck.
+- Turn it off with `--precheck off` if a run should touch every file regardless.
 
 `--db` defaults to `db` on every subcommand, so the short form works out of the box:
 

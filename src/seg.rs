@@ -422,6 +422,8 @@ pub struct BuildOpts {
     pub stage: crate::stage::StageMode,
     /// 暂存目录
     pub stage_dir: Option<PathBuf>,
+    /// 解析前先看文件头 500 KB，跳掉没有可用数据的文件（默认开）
+    pub precheck: bool,
 }
 
 pub struct BuildStats {
@@ -533,13 +535,43 @@ enum Plan {
     None,
 }
 
-/// 看文件头，定这个文件怎么解析（与单线程时的判定完全同一套逻辑）。
-fn plan_for_file(
-    path: &Path,
+/// 预检读多少字节：够看清前几行是不是本系统能处理的数据，又不会因为一个几十 GB
+/// 的无用文件（压缩包、日志、HTML 报表）而多读。
+pub const HEAD_BYTES: u64 = 500 * 1024;
+
+/// 读文件头，切成非空行（最多 `max_lines` 行 / `max_bytes` 字节）。
+fn head_lines(path: &Path, max_bytes: u64, max_lines: usize) -> Result<Vec<String>> {
+    use crate::parse::decode_bytes;
+    let mut sample: Vec<String> = Vec::new();
+    let f = File::open(path)?;
+    let mut r = BufReader::with_capacity(1 << 16, f.take(max_bytes));
+    let mut line = Vec::new();
+    while sample.len() < max_lines {
+        line.clear();
+        if r.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let t = decode_bytes(&line);
+        if !t.trim().is_empty() {
+            sample.push(t);
+        }
+    }
+    Ok(sample)
+}
+
+/// 用一批样例行决定这个文件怎么解析（纯函数，预检与实际解析共用）。
+fn plan_from_sample(
+    sample: &[String],
     format: crate::parse::Format,
     pattern: &Option<String>,
 ) -> Result<Plan> {
-    use crate::parse::{decode_bytes, Format};
+    use crate::parse::Format;
     if format == Format::Regex {
         let p = pattern
             .as_ref()
@@ -549,40 +581,17 @@ fn plan_for_file(
     if format == Format::Labeled {
         return Ok(Plan::Labeled);
     }
-    // 取文件前 200 个非空行
-    let mut sample: Vec<String> = Vec::new();
-    {
-        let f = File::open(path)?;
-        let mut r = BufReader::with_capacity(1 << 16, f);
-        let mut line = Vec::new();
-        while sample.len() < 200 {
-            line.clear();
-            if r.read_until(b'\n', &mut line)? == 0 {
-                break;
-            }
-            if line.last() == Some(&b'\n') {
-                line.pop();
-            }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let t = decode_bytes(&line);
-            if !t.trim().is_empty() {
-                sample.push(t);
-            }
-        }
-    }
     if sample.is_empty() {
         return Ok(Plan::None);
     }
     if format != Format::Delimited
-        && crate::parse::count_rows_labeled(&sample) > crate::parse::count_rows_delimited(&sample)
+        && crate::parse::count_rows_labeled(sample) > crate::parse::count_rows_delimited(sample)
     {
         return Ok(Plan::Labeled);
     }
     // 分隔符式：把样本喂给一个解析器，让它定案，然后复用这套布局
     let mut dp = crate::parse::delimited::DelimParser::new(None);
-    for l in &sample {
+    for l in sample {
         dp.feed(l);
         if dp.layout().is_some() {
             break;
@@ -594,13 +603,185 @@ fn plan_for_file(
         None => {
             if format == Format::Delimited {
                 Plan::None
-            } else if crate::parse::count_rows_labeled(&sample) > 0 {
+            } else if crate::parse::count_rows_labeled(sample) > 0 {
                 Plan::Labeled
             } else {
                 Plan::None
             }
         }
     })
+}
+
+/// 看文件头，定这个文件怎么解析（与单线程时的判定完全同一套逻辑）。
+fn plan_for_file(
+    path: &Path,
+    format: crate::parse::Format,
+    pattern: &Option<String>,
+) -> Result<Plan> {
+    use crate::parse::Format;
+    if matches!(format, Format::Regex | Format::Labeled) {
+        return plan_from_sample(&[], format, pattern);
+    }
+    let sample = head_lines(path, 64 << 10, 200)?;
+    plan_from_sample(&sample, format, pattern)
+}
+
+/// 读文件开头 `n` 字节。
+fn read_head(path: &Path, n: u64) -> Result<Vec<u8>> {
+    let f = File::open(path)?;
+    let mut r = BufReader::with_capacity(1 << 16, f.take(n));
+    let mut buf = Vec::with_capacity(n.min(1 << 20) as usize);
+    r.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// 头部是否出现人员字段的字眼（用于判断「是不是带前言的导出文件」）。
+fn has_pii_keyword(head: &[u8]) -> bool {
+    const KW: [&str; 9] = ["姓名", "身份证", "电话", "手机", "地址", "邮编", "经办", "户口", "单位"];
+    let t = crate::parse::decode_bytes(head);
+    KW.iter().any(|k| t.contains(k))
+}
+
+/// 预检结论：这个文件值不值得读（更值不值得先拷到本地）。
+#[derive(Clone, Debug)]
+pub struct Verdict {
+    pub usable: bool,
+    /// 前 500 KB 里真正能落成记录的条数（同一条记录至少 2 个字段）
+    pub rows: usize,
+    /// 命中了哪几种字段（name / phone / idcard / address / postal / operator）
+    pub kinds: u8,
+    pub why: String,
+}
+
+/// 只看文件头就决定「这个文件有没有我们要的数据」。
+///
+/// 目的：几十 TB 的目录里混着日志、HTML 报表、压缩包、空表、纯 CREATE TABLE 的
+/// 建表脚本 —— 这些文件不值得读一遍，更不值得先拷到本地盘。判定用与正式解析
+/// 完全相同的解析器，只是范围限于开头 500 KB，所以不会出现「预检说能处理、
+/// 实际一条都解析不出来」的偏差。
+pub fn precheck(
+    path: &Path,
+    format: crate::parse::Format,
+    pattern: &Option<String>,
+) -> Result<Verdict> {
+    use crate::parse::{decode_bytes, Format};
+
+    let skip = |why: String| Verdict { usable: false, rows: 0, kinds: 0, why };
+
+    let len = fs::metadata(path)?.len();
+    if len == 0 {
+        return Ok(skip("空文件".into()));
+    }
+    if crate::parse::sheet::is_sheet(path) {
+        // 工作簿是二进制容器，文本预检没意义：交给表格解析器，别在这里误杀
+        return Ok(Verdict {
+            usable: true,
+            rows: 0,
+            kinds: 0,
+            why: "工作簿（预检跳过）".into(),
+        });
+    }
+
+    let is_sql = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("sql"))
+        .unwrap_or(false);
+    let fmt = if format == Format::Auto && is_sql { Format::Sql } else { format };
+
+    // 先看 500 KB。解析不出数据时，只有「看起来还有下文」才继续往下读：
+    //   .sql：dump 开头常是几百 KB 注释/建表语句，数据在 INSERT 里 —— 最多读到 32 MB
+    //   文本：头里出现了姓名/身份证/电话/地址等字眼（说明是带前言的导出文件）—— 最多 4 MB
+    // 真正的垃圾文件（日志、说明、空表脚本）不会触发续读，代价就停在 500 KB。
+    let mut budget = HEAD_BYTES.min(len).max(1);
+    let max_budget = if fmt == Format::Sql { 32 << 20 } else { 4 << 20 };
+    loop {
+        let head = read_head(path, budget)?;
+        if head.is_empty() {
+            return Ok(skip("空文件".into()));
+        }
+        if head.iter().take(4096).any(|b| *b == 0) {
+            return Ok(skip("二进制文件（含 NUL 字节）".into()));
+        }
+
+        let mut rows = 0usize;
+        let mut kinds: u8 = 0;
+        {
+            let mut push = |r: RawRow| {
+                if r.ents.len() < 2 {
+                    return;
+                }
+                rows += 1;
+                for e in &r.ents {
+                    kinds |= 1 << (e.kind as u8);
+                }
+            };
+            if fmt == Format::Sql {
+                let mut splitter = crate::parse::sql::SqlSplitter::new();
+                let mut parser = crate::parse::sql::SqlParser::new();
+                for stmt in splitter.push(&head) {
+                    for r in parser.parse(&stmt) {
+                        push(r);
+                    }
+                }
+            } else {
+                let sample: Vec<String> = decode_bytes(&head)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(3000)
+                    .map(|l| l.to_string())
+                    .collect();
+                let plan = plan_from_sample(&sample, fmt, pattern)?;
+                if !matches!(plan, Plan::None) {
+                    let re = match &plan {
+                        Plan::Regex(p) => Some(crate::parse::regexp::RegexParser::new(p)?),
+                        _ => None,
+                    };
+                    let mut dp = match &plan {
+                        Plan::Delimited(d, cols) => {
+                            crate::parse::delimited::DelimParser::from_layout(*d, cols.clone())
+                        }
+                        _ => crate::parse::delimited::DelimParser::new(None),
+                    };
+                    let ul = matches!(plan, Plan::Labeled);
+                    for l in &sample {
+                        handle(l, ul, &re, &mut dp, &mut push);
+                    }
+                }
+            }
+        }
+
+        if rows > 0 {
+            return Ok(Verdict {
+                usable: true,
+                rows,
+                kinds,
+                why: format!("前 {} 内 {} 行可解析", crate::stage::human_bytes(budget), rows),
+            });
+        }
+        // 没数据：判断还有没有「往下看看」的理由
+        let more = if budget >= len || budget >= max_budget {
+            false
+        } else if fmt == Format::Sql {
+            // 看着像 dump 就继续往下找 INSERT（文件本身很短时上面已经因为 budget>=len 停了）
+            let low = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            low.contains("insert into")
+                || low.contains("create table")
+                || low.contains("lock tables")
+                || low.starts_with("--")
+        } else {
+            has_pii_keyword(&head)
+        };
+        if !more {
+            break;
+        }
+        budget = (budget * 4).min(max_budget).min(len);
+    }
+
+    Ok(skip(format!(
+        "前 {} 内认不出姓名/电话/身份证/地址，或没有一条能提取出 2 个以上字段的记录",
+        crate::stage::human_bytes(budget)
+    )))
 }
 
 /// 解析文本文件的 [start, end) 字节范围，结果直接压进 `out`（记录号从 0 开始，主线程再加偏移）。
@@ -827,7 +1008,44 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let spool = out.join("spool");
     fs::create_dir_all(&spool)?;
 
-    let files = crate::ingest::collect_files(&opts.inputs)?;
+    let mut files = crate::ingest::collect_files(&opts.inputs)?;
+    // ---- 预检：先看前 500 KB，判不出姓名/电话/身份证/地址的文件直接放弃。
+    // 关键是它发生在 stage::plan 之前 —— 无用的文件连本地盘都不会拷。
+    if opts.precheck {
+        let total = files.len();
+        let mut skipped: Vec<(PathBuf, u64, String)> = Vec::new();
+        let mut kept: Vec<PathBuf> = Vec::with_capacity(total);
+        for p in files.drain(..) {
+            let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            match precheck(&p, opts.format, &opts.pattern) {
+                Ok(v) if v.usable => kept.push(p),
+                Ok(v) => skipped.push((p, size, v.why)),
+                Err(e) => skipped.push((p, size, format!("预检失败：{e}"))),
+            }
+        }
+        files = kept;
+        for (p, size, why) in &skipped {
+            eprintln!(
+                "  预检跳过 {}（{}）：{}",
+                p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
+                crate::stage::human_bytes(*size),
+                why
+            );
+        }
+        if !skipped.is_empty() {
+            let bytes: u64 = skipped.iter().map(|x| x.1).sum();
+            eprintln!(
+                "  预检：跳过 {} / {} 个文件（{} 不读、不拷贝），保留 {} 个",
+                skipped.len(),
+                total,
+                crate::stage::human_bytes(bytes),
+                files.len()
+            );
+        }
+        if files.is_empty() {
+            anyhow::bail!("预检后没有可处理的文件（全部无法识别；用 --precheck off 强制处理）");
+        }
+    }
     // 网络卷（SMB/AFP/外置）上的文件先顺序拷到本地盘：随机小读过网络会被 RTT 拖死。
     // 守卫是 Staged 的 Drop —— build 中途报错也会把暂存目录删掉。
     // 逐文件判定要不要搬到本地盘；真正的拷贝放在解析流水线里（拷贝与解析重叠）
@@ -1783,6 +2001,38 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn precheck_separates_junk_from_data() {
+        use crate::parse::Format;
+        let d = std::env::temp_dir().join("pii-precheck-test");
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let junk = d.join("a.log");
+        fs::write(&junk, "2026-12-12 10:00:01 INFO service started\n").unwrap();
+        let data = d.join("b.txt");
+        fs::write(
+            &data,
+            "张伟|510104199001011234|13900000001|四川省成都市青羊区示例路1号1栋1单元101室\n",
+        )
+        .unwrap();
+        let ddl = d.join("c.sql");
+        fs::write(&ddl, "CREATE TABLE t (id int, name varchar(20));\n").unwrap();
+        // Navicat 风格：注释块在 CREATE TABLE 前面（曾导致整段被丢掉）
+        let navicat = d.join("d.sql");
+        fs::write(
+            &navicat,
+            "/*\n Navicat Premium Data Transfer\n*/\nCREATE TABLE `t` (`name` varchar(20), `phone` varchar(20));\nINSERT INTO `t` VALUES ('赵六','13800138000');\n",
+        )
+        .unwrap();
+
+        assert!(!precheck(&junk, Format::Auto, &None).unwrap().usable);
+        assert!(precheck(&data, Format::Auto, &None).unwrap().usable);
+        assert!(!precheck(&ddl, Format::Auto, &None).unwrap().usable);
+        let v = precheck(&navicat, Format::Auto, &None).unwrap();
+        assert!(v.usable, "Navicat dump 应可解析：{}", v.why);
+        assert_eq!(v.rows, 1);
     }
 
     #[test]

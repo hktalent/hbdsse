@@ -67,6 +67,29 @@ impl SqlSplitter {
     }
 }
 
+/// 剥掉语句开头的空白与注释：`-- ...` 行注释、`/* ... */` 块注释（可连续多个）。
+fn strip_leading_comments(s: &str) -> &str {
+    let mut cur = s;
+    loop {
+        let t = cur.trim_start();
+        if let Some(r) = t.strip_prefix("--") {
+            cur = match r.find('\n') {
+                Some(p) => &r[p + 1..],
+                None => "",
+            };
+            continue;
+        }
+        if t.starts_with("/*") {
+            cur = match t.find("*/") {
+                Some(p) => &t[p + 2..],
+                None => "",
+            };
+            continue;
+        }
+        return t;
+    }
+}
+
 pub struct SqlParser {
     table_cols: HashMap<String, Vec<Field>>,
 }
@@ -77,7 +100,10 @@ impl SqlParser {
     }
 
     pub fn parse(&mut self, stmt: &str) -> Vec<RawRow> {
-        let s = stmt.trim();
+        // 真实的 dump 常以注释开头（Navicat 导出就是 /* ... */ 一整段），
+        // 而语句是按 ';' 切的：注释没有分号，会和后面的 CREATE TABLE 粘成一条。
+        // 不先剥掉，head 既不是 create 也不是 insert，整条语句（含建表列序）就都丢了。
+        let s = strip_leading_comments(stmt).trim();
         if s.is_empty() {
             return Vec::new();
         }
