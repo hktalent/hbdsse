@@ -73,7 +73,10 @@ pub fn map_header(h: &str) -> Field {
     if has(&["单位地址", "工作地址", "办公地址", "公司地址", "work_addr", "office"]) {
         return Field::AddrWork;
     }
-    if has(&["地址", "住址", "住所", "address", "addr", "dz"]) {
+    if has(&[
+        "地址", "住址", "住所", "居住地", "居住地址", "户籍地", "户籍所在", "通讯地址", "详细地址",
+        "address", "addr", "dz", "wz",
+    ]) {
         return Field::AddrHome;
     }
     if has(&["手机", "电话", "联系方式", "固话", "座机", "tel", "phone", "mobile", "lxdh"]) {
@@ -131,7 +134,21 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
     if raw.is_empty() || raw.eq_ignore_ascii_case("null") || raw == "NULL" || raw == "\\N" {
         return;
     }
+    // 列判错时的兜底：姓名/成员/经办人列里如果放的是地址，绝不能丢给 norm_name ——
+    // norm_name 只保留汉字，会把「示例路12号3栋2单元501号」变成「示例路号栋单元号」，
+    // 门牌号全丢。这里直接按地址收，数字一个不动。
+    let addr_in_name_col = delimited::looks_like_addr(raw);
     match field {
+        Field::Name if addr_in_name_col => {
+            if let Some(a) = norm_addr(raw) {
+                out.push(Entity::new(Kind::Address, a.clone(), raw.to_string(), 0));
+            }
+        }
+        Field::Agent if addr_in_name_col => {
+            if let Some(a) = norm_addr(raw) {
+                out.push(Entity::new(Kind::Address, a.clone(), raw.to_string(), FLAG_AGENT));
+            }
+        }
         Field::Name => {
             if let Some(n) = norm_name(raw) {
                 out.push(Entity::new(Kind::Name, n.clone(), raw.to_string(), 0));
@@ -139,6 +156,12 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
         }
         Field::Family => {
             for part in split_multi(raw) {
+                if delimited::looks_like_addr(part) {
+                    if let Some(a) = norm_addr(part) {
+                        out.push(Entity::new(Kind::Address, a.clone(), part.to_string(), FLAG_FAMILY));
+                    }
+                    continue;
+                }
                 if let Some(n) = norm_name(part) {
                     out.push(Entity::new(Kind::Name, n.clone(), part.to_string(), FLAG_FAMILY));
                 }
@@ -223,5 +246,38 @@ mod tests {
         field_to_entities(Field::IdCard, "510108199712200260", &mut v);
         assert_eq!(v.len(), 1, "身份证未解析成实体");
         assert_eq!(v[0].key, "510108199712200260");
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use crate::model::Kind;
+
+    #[test]
+    fn address_in_name_column_keeps_digits() {
+        // 列被判成姓名时，地址里的门牌号一个都不能丢
+        let mut ents = Vec::new();
+        field_to_entities(Field::Name, "成都市青羊区示例路12号3栋2单元501号", &mut ents);
+        assert!(ents.iter().any(|e| e.kind == Kind::Address
+            && e.key.contains("12号3栋2单元501号")), "{:?}", ents);
+        assert!(!ents.iter().any(|e| e.kind == Kind::Name));
+
+        let mut ents = Vec::new();
+        field_to_entities(Field::Family, "示例路12号,张三", &mut ents);
+        assert!(ents.iter().any(|e| e.kind == Kind::Address && e.key.contains("12号")), "{:?}", ents);
+        assert!(ents.iter().any(|e| e.kind == Kind::Name && e.key == "张三"), "{:?}", ents);
+    }
+
+    #[test]
+    fn short_address_column_votes_address() {
+        use crate::parse::delimited::sniff_columns;
+        let f = sniff_columns(&["示例路12号".to_string()]);
+        assert_eq!(f[0], Field::AddrHome, "短地址不能判成姓名");
+        let f = sniff_columns(&["青羊区光华村".to_string()]);
+        assert_eq!(f[0], Field::AddrHome);
+        // 正常姓名不受影响
+        let f = sniff_columns(&["赵六".to_string()]);
+        assert_eq!(f[0], Field::Name);
     }
 }

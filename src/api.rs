@@ -134,7 +134,14 @@ async fn graph_handler(
     State(st): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let depth: u32 = q.get("depth").and_then(|v| v.parse().ok()).unwrap_or(3).min(3);
+    // 首屏只给两层（中心 + 一层邻居）：搜索一律 depth=1，展开靠用户逐次点击。
+    // 服务端强制，避免旧版前端传 depth=2/3 一上来就画三层。
+    let is_search = q.get("seed").is_none();
+    let depth: u32 = if is_search {
+        1
+    } else {
+        q.get("depth").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 2)
+    };
     let fanout: usize = q.get("fanout").and_then(|v| v.parse().ok()).unwrap_or(30).clamp(1, 500);
 
     let s = st.store.clone();

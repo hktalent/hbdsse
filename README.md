@@ -304,11 +304,15 @@ physical device, not globally.
 
 | Action | Effect |
 |---|---|
-| type a name / phone / ID / address → Enter | exact hit + prefix suggestions, seeds the graph |
+| type a name / phone / ID / address → Enter | exact hit + prefix suggestions; **first screen is two levels only** (center + one ring). The server forces `depth=1` on every search, so an old client cannot paint three levels at once |
 | click a node | expand one more level (hard stop at 3) |
 | `+N` badge | how many children are still collapsed |
 | drag / wheel / double-click | pan / zoom / focus |
 | `?q=赵六&expand=phone,address` | shareable link that auto-expands the first child of each kind |
+
+The `+N` badge on a ring node is the number of children still collapsed, so you can tell at a glance
+whether a branch is worth opening. Each click on a node adds exactly one more ring; the hard stop is
+three rings total.
 
 ### HTTP API
 
@@ -547,6 +551,14 @@ Consequences:
   records for a child, 20 k records per expansion, 1.2 k distinct peers for the badge). Hot
   nodes (a case handler appearing 800 k times) get `≥` semantics; the badge may under-count,
   it never fabricates.
+- **redb is not an in-memory database — but it behaves like one until it runs out of RAM.**
+  It is a single-file on-disk B-tree with an in-process page cache, and every commit walks the
+  dirty pages to rewrite their checksums. That walk is free only while those pages are still
+  resident. Past that point each commit `pread`s them back, and throughput drops by an order of
+  magnitude (see *The cliff* above: 1.3 MB/s → 0.2 MB/s at 17 GB). So the honest answer to "can a
+  single redb file hold several TB" is **no**: keep each database comfortably smaller than RAM
+  (a practical ceiling of ~5–8 GB on a 32 GB machine), or move to the sort-based build, which
+  writes purely sequentially and has no per-commit random-read step.
 - **Record IDs are `u32`** — the ceiling is 4.29 B stored records (≈ 1 TB of text). Beyond
   that the record-ID width must grow.
 - **Single writer.** Parsing is parallel, landing is serialised by design (redb is

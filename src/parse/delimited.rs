@@ -244,12 +244,32 @@ fn looks_like_phone(v: &str) -> bool {
     other == 0 && (7..=12).contains(&d) && !t.starts_with('0') || (11..=13).contains(&d) && t.starts_with('0')
 }
 
-fn looks_like_addr(v: &str) -> bool {
-    ["省", "市", "区", "县", "路", "街", "巷", "号", "小区", "苑", "栋", "单元", "室", "村", "镇"]
+fn addr_kw(v: &str) -> usize {
+    ["省", "市", "区", "县", "路", "街", "巷", "号", "小区", "苑", "栋", "幢", "单元", "室", "村", "镇", "乡", "大道", "花园", "公寓", "大厦", "号楼"]
         .iter()
         .filter(|k| v.contains(*k))
         .count()
-        >= 2
+}
+
+fn cjk_count(v: &str) -> usize {
+    v.chars().filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c)).count()
+}
+
+/// 地址判定。原来要求「≥2 个关键词」，结果像「示例路12号」「青羊区光华村」这种短地址
+/// 一个关键词都不够，整列被判成姓名，再走 norm_name 只留汉字 —— 门牌号全被吃掉
+/// （成都市青羊区示例路12号3栋2单元501号 会变成 成都市青羊区示例路号栋单元号）。
+/// 现在：≥2 个关键词，或「1 个关键词 + 足够长」，或「带数字 + 地址关键词」都算地址。
+pub(crate) fn looks_like_addr(v: &str) -> bool {
+    let kw = addr_kw(v);
+    let cjk = cjk_count(v);
+    if kw >= 2 {
+        return true;
+    }
+    if kw >= 1 && cjk >= 6 {
+        return true;
+    }
+    let has_digit = v.chars().any(|c| c.is_ascii_digit());
+    has_digit && kw >= 1 && cjk >= 4
 }
 
 fn looks_like_postal(v: &str) -> bool {
@@ -340,6 +360,9 @@ pub(crate) fn sniff_columns(vals: &[String]) -> Vec<Field> {
                 }
             } else if cjk >= 2 && len <= 12 {
                 out[i] = Field::Family;
+            } else if looks_like_addr(v) {
+                // 兜底：值本身像地址，别因为上面长度规则判成姓名
+                out[i] = Field::AddrHome;
             }
         }
     }
