@@ -79,9 +79,8 @@ What you get on screen, in words:
 1. **Root query** (`/?q=赵六`) — the name node in the centre, one ring of neighbours around it
    (phones, IDs, addresses, postcodes). The header carries segment-wide totals (records, nodes,
    edges, counts per kind); each node is labelled `value · record count` with a `+N` badge for the
-   children still collapsed. The silhouette of a node carries its kind as well as the colour:
-   circle = name, card = ID, hexagon = phone, pin = address, diamond = postcode, pentagon = case
-   handler — a wall of identical circles is unreadable once a few hundred nodes are on screen.
+   children still collapsed. Each kind gets its own icon on a tinted disc, so a wall of nodes is
+   still readable at a glance: 💙 name, 🆔 ID card, ☎️ phone, 🏠 address, ✉️ postcode, ⛄ case handler.
 2. **Second layer** (`/?q=赵六&expand=phone,address`) — expanding a phone and an address pulls in the
    *other* people who share them, and the right-hand panel lists those peers with their record
    counts. One click = one more ring, hard stop at three.
@@ -573,7 +572,7 @@ any other CJK text → name + agent + address prefix. A full address can therefo
 `111401` and answered as a postal code.
 | drag / wheel / double-click | pan / zoom / focus |
 | `Ctrl/⌘ + click` a node (or a neighbour row in the detail panel) | copy that node's full text to the clipboard — handy for pasting an ID into another tool |
-| node shape | the silhouette encodes the kind as well as the colour: circle = name, card = ID, hexagon = phone, pin = address, diamond = postcode, pentagon = case handler |
+| node icon | 💙 name · 🆔 ID card · ☎️ phone · 🏠 address · ✉️ postcode · ⛄ case handler; icon size and the `+N` badge carry the hit count |
 | `[` / `]` | toggle the left (hits + legend) / right (detail) panel; both start hidden so the canvas gets the whole window, the choice is remembered in `localStorage` |
 | `?q=赵六&expand=phone,address` | shareable link that auto-expands the first child of each kind |
 | `?q=赵六&panels=left,right` (or `panels=1`) | open the link with the side panels already visible |

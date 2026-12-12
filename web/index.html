@@ -50,7 +50,8 @@
   .legend{display:flex;flex-direction:column;gap:6px}
   .li{display:flex;align-items:center;gap:8px;cursor:pointer;padding:4px 6px;border-radius:6px}
   .li:hover{background:#141d2a}
-  .li svg{flex:0 0 auto}
+  .li .ico{flex:0 0 auto;width:16px;text-align:center}
+  .hit .ico{margin-right:4px}
   .li.off{opacity:.35}
   #stage{position:relative;overflow:hidden;min-width:0}
   canvas{display:block;width:100%;height:100%;cursor:grab}
@@ -90,7 +91,7 @@
     <div class="legend" id="legend"></div>
     <div class="sec">读图方式</div>
     <div style="color:var(--dim);line-height:1.7">
-      形状区分类别：<b>圆</b>姓名 · <b>卡片</b>身份证 · <b>六边形</b>电话 · <b>水滴</b>地址 · <b>菱形</b>邮编 · <b>五边形</b>经办人<br>
+      图标区分类别：<b>💙</b>姓名 · <b>🆔</b>身份证 · <b>☎️</b>电话 · <b>🏠</b>地址 · <b>✉️</b>邮编 · <b>⛄</b>经办人<br>
       节点标签后是<b>统计数</b>（人数 / 关联数）<br>
       带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点<br>
       单击节点展开下一层，最多 3 层<br>
@@ -114,12 +115,12 @@
 
 <script>
 const KIND = {
-  name:    {color:'#4f9dff', label:'姓名',   shape:'circle'},
-  phone:   {color:'#33c48d', label:'电话',   shape:'hex'},
-  idcard:  {color:'#f0a23b', label:'身份证', shape:'card'},
-  address: {color:'#b07cff', label:'地址',   shape:'pin'},
-  postal:  {color:'#8892a6', label:'邮编',   shape:'diamond'},
-  agent:   {color:'#ff6b8b', label:'经办人', shape:'pentagon'},
+  name:    {color:'#4f9dff', label:'姓名',   icon:'💙'},
+  phone:   {color:'#33c48d', label:'电话',   icon:'☎️'},
+  idcard:  {color:'#f0a23b', label:'身份证', icon:'🆔'},
+  address: {color:'#b07cff', label:'地址',   icon:'🏠'},
+  postal:  {color:'#8892a6', label:'邮编',   icon:'✉️'},
+  agent:   {color:'#ff6b8b', label:'经办人', icon:'⛄'},
 };
 const MAX_LEVEL = 3;
 
@@ -168,12 +169,19 @@ let W=0, H=0, DPR=Math.min(devicePixelRatio||1, 2);
 
 function resize(){
   const r = cv.parentElement.getBoundingClientRect();
+  const ow = W, oh = H;
   W = r.width; H = r.height;
   cv.width = W*DPR; cv.height = H*DPR;
   ctx.setTransform(DPR,0,0,DPR,0,0);
-  draw();
+  if (Math.abs(W-ow) < 1 && Math.abs(H-oh) < 1) { draw(); return; }
+  // 侧栏开合改变了可用画布：自动取景状态下重新适配，否则只按中心偏移补偿，别打断用户手动的视图
+  if (state.fitted) fitView();
+  else { state.view.x += (W-ow)/2; state.view.y += (H-oh)/2; draw(); }
 }
 addEventListener('resize', resize);
+// 侧栏显隐会改变画布宽度；grid 过渡结束和 ResizeObserver 都要重新量一次，否则视图仍按全宽居中
+document.getElementById('app').addEventListener('transitionend', resize);
+new ResizeObserver(resize).observe(document.getElementById('stage'));
 
 /* ---------- 力导向 ---------- */
 function tick(n){
@@ -224,7 +232,7 @@ let autoFit = false;
 function runSim(ticks){
   // 先同步跑一段（rAF 在后台标签页会被节流，甚至一次不来），
   // 这样即使动画没跑完，布局和取景也已经是收敛后的样子
-  const warm = Math.min(ticks, 90);
+  const warm = Math.min(ticks, 170);
   for (let i = 0; i < warm; i++) tick(6);
   const left = ticks - warm;
   if (left <= 0){ autoFit = false; fitView(); draw(); return; }
@@ -258,83 +266,32 @@ function visible(n){
   return !state.hiddenKinds.has(n.kind);
 }
 
-/* ---------- 按类型画不同轮廓：圆=姓名，卡片=身份证，六边形=电话，水滴=地址，菱形=邮编，五边形=经办人 ---------- */
-function roundRect(ctx, x, y, w, h, r){
-  const rr = Math.min(r, w/2, h/2);
-  ctx.moveTo(x+rr, y);
-  ctx.lineTo(x+w-rr, y); ctx.quadraticCurveTo(x+w, y, x+w, y+rr);
-  ctx.lineTo(x+w, y+h-rr); ctx.quadraticCurveTo(x+w, y+h, x+w-rr, y+h);
-  ctx.lineTo(x+rr, y+h); ctx.quadraticCurveTo(x, y+h, x, y+h-rr);
-  ctx.lineTo(x, y+rr); ctx.quadraticCurveTo(x, y, x+rr, y);
-  ctx.closePath();
-}
+/* ---------- 用 emoji 当节点图标：💙姓名 🆔身份证 ☎️电话 🏠地址 ✉️邮编 ⛄经办人 ---------- */
+const EMOJI_FONT = '"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji","EmojiOne Color",sans-serif';
 
-function shapeOf(kind){ return (KIND[kind]||{}).shape || 'circle'; }
+function iconOf(kind){ return (KIND[kind]||{}).icon || '●'; }
 
-// 形状的半高（用于标签避让、+N 角标、点击命中）
-function extentOf(kind, r){
-  switch (shapeOf(kind)){
-    case 'card':     return r*0.94;
-    case 'pin':      return r*1.18;
-    case 'hex':      return r*0.98;
-    case 'pentagon': return r*1.05;
-    case 'diamond':  return r*1.12;
-    default:         return r;
+// 图标的半高（用于标签避让、+N 角标、点击命中）
+function extentOf(kind, r){ return r * 0.98; }
+
+function drawIcon(kind, x, y, r, sel){
+  const c = (KIND[kind]||{}).color || '#888';
+  // 直径跟着记录数走，外面留一圈很淡的同色底，密集时也能看出体量差异
+  const size = r * 1.62;
+  ctx.beginPath(); ctx.arc(x, y, size*0.62, 0, 7);
+  ctx.fillStyle = c; ctx.globalAlpha = sel ? 0.26 : 0.13; ctx.fill(); ctx.globalAlpha = 1;
+  if (sel){
+    ctx.beginPath(); ctx.arc(x, y, size*0.62, 0, 7);
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.stroke();
   }
+  ctx.font = `${size}px ${EMOJI_FONT}`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(iconOf(kind), x, y + size*0.04);
 }
 
-function pathNode(ctx, kind, x, y, r){
-  ctx.beginPath();
-  switch (shapeOf(kind)){
-    case 'card': {                       // 身份证：横放的圆角卡片
-      const w = r*1.32, h = r*0.9;
-      roundRect(ctx, x-w, y-h, w*2, h*2, Math.max(2.5, r*0.34));
-      break;
-    }
-    case 'hex': {                        // 电话：六边形
-      for (let i=0;i<6;i++){
-        const a = Math.PI/180*(60*i - 30);
-        const px = x + r*Math.cos(a), py = y + r*Math.sin(a);
-        i ? ctx.lineTo(px,py) : ctx.moveTo(px,py);
-      }
-      ctx.closePath();
-      break;
-    }
-    case 'pin': {                        // 地址：水滴/地图针
-      ctx.moveTo(x, y + r*1.18);
-      ctx.bezierCurveTo(x - r*0.95, y + r*0.1, x - r*0.92, y - r*0.95, x, y - r*0.95);
-      ctx.bezierCurveTo(x + r*0.92, y - r*0.95, x + r*0.95, y + r*0.1, x, y + r*1.18);
-      ctx.closePath();
-      break;
-    }
-    case 'diamond':                      // 邮编：菱形
-      ctx.moveTo(x, y - r*1.12);
-      ctx.lineTo(x + r*1.12, y); ctx.lineTo(x, y + r*1.12); ctx.lineTo(x - r*1.12, y);
-      ctx.closePath();
-      break;
-    case 'pentagon': {                   // 经办人：五边形
-      for (let i=0;i<5;i++){
-        const a = Math.PI/180*(72*i - 90);
-        const px = x + r*1.05*Math.cos(a), py = y + r*1.05*Math.sin(a);
-        i ? ctx.lineTo(px,py) : ctx.moveTo(px,py);
-      }
-      ctx.closePath();
-      break;
-    }
-    default:                             // 姓名：圆
-      ctx.arc(x, y, r, 0, 7);
-  }
-}
-
-// 图例用同款轮廓（16×16）
+// 图例/列表里的小图标
 function shapeSVG(kind, color, size){
-  const g = {circle:'<circle cx="8" cy="8" r="6"/>',
-    card:'<rect x="1.6" y="4" width="12.8" height="8" rx="2.2"/>',
-    hex:'<polygon points="8,1.6 13.6,4.8 13.6,11.2 8,14.4 2.4,11.2 2.4,4.8"/>',
-    pin:'<path d="M8 15.2C4.6 11.6 2.6 9.2 2.6 6.6a5.4 5.4 0 0 1 10.8 0c0 2.6-2 5-5.4 8.6z"/>',
-    diamond:'<polygon points="8,1.4 14.6,8 8,14.6 1.4,8"/>',
-    pentagon:'<polygon points="8,1.5 14.3,6.1 11.9,13.6 4.1,13.6 1.7,6.1"/>'}[shapeOf(kind)] || '';
-  return `<svg width="${size||14}" height="${size||14}" viewBox="0 0 16 16" fill="${color}" aria-hidden="true">${g}</svg>`;
+  return `<span class="ico" style="font-size:${(size||13)+1}px;line-height:1">${iconOf(kind)}</span>`;
 }
 
 function draw(){
@@ -357,17 +314,7 @@ function draw(){
   const ordered = [...state.nodes.values()].filter(visible).sort((a,b)=>radius(b)-radius(a));
   for (const n of ordered){
     const r = radius(n);
-    const c = (KIND[n.kind]||{}).color || '#888';
-    const sel = state.selected === n.id;
-    if (sel){
-      pathNode(ctx, n.kind, n.x, n.y, r+7);
-      ctx.fillStyle = 'rgba(79,157,255,.14)'; ctx.fill();
-    }
-    pathNode(ctx, n.kind, n.x, n.y, r);
-    ctx.fillStyle = c; ctx.globalAlpha = 0.92; ctx.fill(); ctx.globalAlpha = 1;
-    ctx.lineWidth = sel ? 3 : 1.4;
-    ctx.strokeStyle = sel ? '#ffffff' : 'rgba(8,12,18,.75)';
-    ctx.stroke();
+    drawIcon(n.kind, n.x, n.y, r, state.selected === n.id);
   }
 
   // 标签：躲已画标签，也躲别的节点（压住超过 45% 面积就让位）
@@ -428,7 +375,7 @@ function draw(){
     const r = radius(n);
     const hidden = Math.max(0, (n.deg||0) - (n.childrenShown||0));
     if (n.hasMore && (n.level||0) < MAX_LEVEL && hidden >= 2){
-      const bx = n.x + r*0.85, by = n.y - extentOf(n.kind, r)*0.9;
+      const bx = n.x + r*1.05, by = n.y - r*1.05;
       ctx.beginPath(); ctx.arc(bx, by, 8, 0, 7);
       ctx.fillStyle = 'rgba(255,209,102,.92)'; ctx.fill();
       ctx.fillStyle = '#20160a'; ctx.font = '600 9px sans-serif';
@@ -636,7 +583,7 @@ cv.addEventListener('mousedown', ev=>{
   const mx = ev.clientX-r.left, my = ev.clientY-r.top;
   const n = pick(mx,my);
   if (n){ state.drag = {id:n.id, dx:n.x-(mx-state.view.x)/state.view.k, dy:n.y-(my-state.view.y)/state.view.k, moved:false}; }
-  else { state.panning = {x:mx, y:my, ox:state.view.x, oy:state.view.y}; }
+  else { state.panning = {x:mx, y:my, ox:state.view.x, oy:state.view.y}; state.fitted = false; }
 });
 
 cv.addEventListener('mousemove', ev=>{
@@ -713,6 +660,7 @@ cv.addEventListener('wheel', ev=>{
   const before = toWorld(mx,my);
   const k = Math.min(3, Math.max(0.15, state.view.k * (ev.deltaY < 0 ? 1.1 : 0.9)));
   state.view.k = k;
+  state.fitted = false;
   state.view.x = mx - before.x*k;
   state.view.y = my - before.y*k;
   draw();
@@ -723,9 +671,9 @@ function fitView(){
   if (!ns.length) return;
   let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
   for (const n of ns){ minx=Math.min(minx,n.x); miny=Math.min(miny,n.y); maxx=Math.max(maxx,n.x); maxy=Math.max(maxy,n.y); }
-  const pad = 56;
+  const pad = 96;   // 留出图标直径 + 标签文字的余量，别贴边被侧栏切掉
   const k = Math.min(1.6, Math.max(0.12, Math.min((W-pad*2)/(maxx-minx+1), (H-pad*2)/(maxy-miny+1))));
-  state.view.k = k;
+  state.view.k = k; state.fitted = true;
   state.view.x = W/2 - (minx+maxx)/2*k;
   state.view.y = H/2 - (miny+maxy)/2*k;
   draw();
