@@ -28,23 +28,31 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2FA1F)
 }
 
-/// 姓名归一化：只保留汉字/字母/间隔号「·」，去掉空格与标点
+/// 姓名归一化：保留汉字/字母/数字/间隔号「·」，去掉空格与标点。
+///
+/// 必须保留数字：导出系统会给重名加序号（张0 / 张1 / 赵六2），
+/// 以前把数字当噪声扔掉，几十万个不同的人会被合并成同一个「张」。
 pub fn norm_name(s: &str) -> Option<String> {
     let mut out = String::new();
     for ch in norm_text(s).chars() {
-        if is_cjk(ch) || ch == '·' || ch == '•' || ch.is_ascii_alphabetic() {
+        if is_cjk(ch) || ch == '·' || ch == '•' || ch.is_ascii_alphanumeric() {
             out.push(if ch == '•' { '·' } else { ch });
         }
     }
     let len = out.chars().count();
-    if (2..=20).contains(&len) && !out.chars().all(|c| c.is_ascii_alphabetic()) {
-        Some(out)
-    } else if (1..=20).contains(&len) {
-        // 单字少数民族名 / 全拼名字也收，但要求不是纯数字（前面已过滤）
-        Some(out)
-    } else {
-        None
+    if !(1..=20).contains(&len) {
+        return None;
     }
+    // 纯数字 / 纯字母撇开：那是电话或编码，不是名字（"李" 这种单字要保留）
+    let all_digit = out.chars().all(|c| c.is_ascii_digit());
+    if all_digit {
+        return None;
+    }
+    if out.chars().all(|c| c.is_ascii_alphabetic()) && len > 1 {
+        // 全拼名字也收，但 "abc" 这种太短的噪声不要
+        return Some(out);
+    }
+    Some(out)
 }
 
 /// 电话归一化：统一成「纯数字」形态
@@ -112,20 +120,18 @@ pub fn norm_id(s: &str) -> Option<(String, bool)> {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_uppercase())
         .collect();
-    // 去掉可能的 "身份证" 前缀残留
-    if id.len() > 18 && id.ends_with(|c: char| c.is_ascii_digit()) {
-        let cut = id.len() - 18;
-        let cand = &id[cut..];
-        if cand.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-            id = cand.to_string();
-        }
-    }
     if id.len() == 18 && id.chars().all(|c| c.is_ascii_digit() || c == 'X') {
         let ok = id_checksum_ok(&id);
         return Some((id, ok));
     }
     if id.len() == 15 && id.chars().all(|c| c.is_ascii_digit()) {
         return Some((id, true));
+    }
+    // 真实语料里有 14–22 位的脏号码（拼接了前缀、或导出系统自己加位）。
+    // 以前会「取后 18 位」，这会把两个不同的人截成同一个号 —— 那是灾难。
+    // 现在原样保留，长度在 14–22 且至少一位数字就收。
+    if (14..=22).contains(&id.len()) && id.chars().any(|c| c.is_ascii_digit()) {
+        return Some((id, false));
     }
     None
 }

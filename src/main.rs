@@ -8,6 +8,8 @@ mod model;
 mod normalize;
 mod parse;
 mod scan;
+mod seg;
+use seg as seg_db;
 mod store;
 
 use std::path::PathBuf;
@@ -96,6 +98,23 @@ enum Cmd {
         web: PathBuf,
         #[arg(long, default_value_t = 8787)]
         port: u16,
+        /// 读 v2 段目录（build 产出的目录）而不是 redb 库
+        #[arg(long)]
+        seg: bool,
+    },
+    /// 构建 v2 段：解析 → 外部排序 → 顺序写出（无随机写，无悬崖）
+    Build {
+        #[arg(long, default_value = "./data/seg")]
+        db: PathBuf,
+        #[arg(long)]
+        input: Vec<PathBuf>,
+        #[arg(long, default_value = "auto")]
+        format: String,
+        #[arg(long)]
+        pattern: Option<String>,
+        /// 排序块内存预算（条数）
+        #[arg(long, default_value_t = 4_000_000)]
+        chunk: usize,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -106,11 +125,15 @@ enum Cmd {
     Stats {
         #[arg(long, default_value = "./data/db")]
         db: PathBuf,
+        #[arg(long)]
+        seg: bool,
     },
     /// 命令行快速查一个人
     Query {
         #[arg(long, default_value = "./data/db")]
         db: PathBuf,
+        #[arg(long)]
+        seg: bool,
         #[arg(long, short)]
         q: String,
         #[arg(long, default_value_t = 2)]
@@ -291,9 +314,43 @@ fn main() -> Result<()> {
                 eprintln!("   如果这不是预期，加 --reset 从空库重建。");
             }
         }
-        Cmd::Serve { db, web, port } => {
+        Cmd::Serve { db, web, port, seg } => {
+            let st: std::sync::Arc<dyn store::GraphStore> = if seg {
+                std::sync::Arc::new(seg_db::SegDb::open(&db)?)
+            } else {
+                std::sync::Arc::new(store::Store::open(&db)?)
+            };
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            rt.block_on(api::serve(db, web, port))?;
+            rt.block_on(api::serve(st, db.clone(), web, port))?;
+        }
+        Cmd::Build { db, input, format, pattern, chunk } => {
+            let t0 = std::time::Instant::now();
+            let st = seg_db::build(&seg_db::BuildOpts {
+                dir: db.clone(),
+                inputs: input,
+                format: parse::Format::parse(&format),
+                pattern,
+                chunk,
+            })?;
+            println!("段已生成：{}", db.display());
+            println!(
+                "  记录 {}  实体 [{}]  边 {}",
+                st.records,
+                st.per_kind.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "),
+                st.edges
+            );
+            println!("  读入 {:.2} GB  耗时 {:.1}s", st.bytes_in as f64 / 1e9, t0.elapsed().as_secs_f64());
+            let size: u64 = std::fs::read_dir(&db)?
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.metadata().ok())
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .sum();
+            println!(
+                "  落盘 {:.1} MB（{:.3}× 原文）",
+                size as f64 / 1e6,
+                size as f64 / st.bytes_in.max(1) as f64
+            );
         }
         Cmd::Scan { input, limit, show } => {
             scan::run(scan::ScanOpts { inputs: input, limit, show })?;
@@ -351,13 +408,24 @@ fn main() -> Result<()> {
             }
             let _ = std::fs::remove_file(&pid_file);
         }
-        Cmd::Stats { db } => {
-            let s = store::Store::open(&db)?;
-            println!("{}", serde_json::to_string_pretty(&s.stats()?)?);
+        Cmd::Stats { db, seg } => {
+            let v: serde_json::Value = if seg {
+                let s = seg_db::SegDb::open(&db)?;
+                s.stats()?
+            } else {
+                let s = store::Store::open(&db)?;
+                s.stats()?
+            };
+            println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        Cmd::Query { db, q, depth, fanout } => {
-            let s = store::Store::open(&db)?;
-            let hits = graph::search(&s, &q, None, 10)?;
+        Cmd::Query { db, seg, q, depth, fanout } => {
+            let handle: Box<dyn store::GraphStore> = if seg {
+                Box::new(seg_db::SegDb::open(&db)?)
+            } else {
+                Box::new(store::Store::open(&db)?)
+            };
+            let s: &dyn store::GraphStore = handle.as_ref();
+            let hits = graph::search(s, &q, None, 10)?;
             if hits.is_empty() {
                 println!("没有命中：{q}");
                 return Ok(());
@@ -372,7 +440,7 @@ fn main() -> Result<()> {
                 );
             }
             let seeds: Vec<u64> = hits.iter().filter_map(|h| graph::unhex(&h.id)).collect();
-            let g = graph::subgraph(&s, &seeds, depth, fanout)?;
+            let g = graph::subgraph(s, &seeds, depth, fanout)?;
             println!("\n子图：{} 个节点 / {} 条边", g.nodes.len(), g.edges.len());
             for n in g.nodes.iter().take(60) {
                 println!(

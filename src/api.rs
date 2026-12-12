@@ -16,15 +16,19 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::graph::{self, hex, unhex};
 use crate::model::Kind;
-use crate::store::Store;
+use crate::store::GraphStore;
 
 pub struct AppState {
-    pub store: Arc<Store>,
+    pub store: Arc<dyn GraphStore>,
 }
 
-pub async fn serve(db_path: PathBuf, web_dir: PathBuf, port: u16) -> Result<()> {
-    let store = Store::open(&db_path)?;
-    let state = Arc::new(AppState { store: Arc::new(store) });
+pub async fn serve(
+    store: Arc<dyn GraphStore>,
+    db_path: PathBuf,
+    web_dir: PathBuf,
+    port: u16,
+) -> Result<()> {
+    let state = Arc::new(AppState { store });
 
     let index = web_dir.join("index.html");
     let static_srv = ServeDir::new(&web_dir).not_found_service(ServeFile::new(index));
@@ -122,7 +126,7 @@ async fn search(
     let kind = q.get("kind").and_then(|k| Kind::from_str_opt(k));
     let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
     let s = st.store.clone();
-    match tokio::task::spawn_blocking(move || graph::search(&s, &kw, kind, limit)).await {
+    match tokio::task::spawn_blocking(move || graph::search(&*s, &kw, kind, limit)).await {
         Ok(Ok(nodes)) => Json(json!({"nodes": nodes})).into_response(),
         Ok(Err(e)) => err(e),
         Err(e) => err(anyhow::anyhow!(e)),
@@ -157,7 +161,7 @@ async fn graph_handler(
             if kw.trim().is_empty() {
                 return Ok(json!({"nodes": [], "edges": [], "truncated": false}));
             }
-            let hits = graph::search(&s, &kw, None, 8)?;
+            let hits = graph::search(&*s, &kw, None, 8)?;
             for h in hits {
                 if let Some(id) = unhex(&h.id) {
                     seeds.push(id);
@@ -167,7 +171,7 @@ async fn graph_handler(
         if seeds.is_empty() {
             return Ok(json!({"nodes": [], "edges": [], "truncated": false}));
         }
-        let g = graph::subgraph(&s, &seeds, depth, fanout)?;
+        let g = graph::subgraph(&*s, &seeds, depth, fanout)?;
         Ok(serde_json::to_value(g)?)
     })
     .await;

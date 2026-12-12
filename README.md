@@ -7,6 +7,11 @@ people's basic information (name, family members, national ID, phone, home & wor
 address, postcode, case handler) into **one deduplicated entity graph**, then answers
 "who is connected to whom" over HTTP with an interactive 3-layer force-directed view.
 
+Two storage engines ship in one binary: **v1** (redb B-tree, resumable ingest, good to a few
+hundred million entities) and **v2** (immutable sorted segment, 0.36× the raw text, 10 MB/s
+single-threaded, built for the tens-of-terabytes case). Same parsers, same API, same UI —
+pick per database with `--seg`.
+
 > One row of input ≠ one node. Every distinct name / phone / ID / address is stored
 > **exactly once**, and each source record is stored once as a link set. Import the same
 > data ten times and the database does not grow.
@@ -22,6 +27,7 @@ address, postcode, case handler) into **one deduplicated entity graph**, then an
 - [How each file's format is decided](#how-each-files-format-is-decided)
 - [Data model & deduplication](#data-model--deduplication)
 - [Measured performance](#measured-performance)
+- [Storage v2 — the segmented store](#storage-v2--the-segmented-store-implemented)
 - [Build](#build)
 - [Run](#run)
 - [Usage](#usage)
@@ -38,7 +44,7 @@ address, postcode, case handler) into **one deduplicated entity graph**, then an
 |---|---|---|
 | Match semantics | approximate nearest neighbour, top-k | **exact**: same normalised value ⇒ same ID ⇒ same node |
 | "Is this the same ID card?" | a distance threshold you have to tune | equality on a hash, collision resolved by re-reading the value |
-| Storage for 10 GB of text | ~10⁸ entities × 1024-d fp32 ≈ **400 GB** of vectors alone, ×1.3–2 for the index | ≈ **15 GB** net, **20–30 GB** on disk |
+| Storage for 10 GB of text | ~10⁸ entities × 1024-d fp32 ≈ **400 GB** of vectors alone, ×1.3–2 for the index | **≈ 3.6 GB** with the v2 segment (0.36× the text); 20–30 GB with the v1 B-tree |
 | Cost of one more duplicate row | new vector + index entry | one lookup in a fingerprint table, then discarded |
 | Query "all phones connected to this name" | still needs a graph layer on top | one posting-list join |
 
@@ -254,6 +260,21 @@ To get below 1× of the input size, three things are not implemented yet (ordere
 payoff): skip `vidx` for numeric kinds (≈ 20 %), fold chunk metadata into the chunk header
 (≈ 7 %), zstd-dictionary the value strings (≈ 25–35 %).
 
+### v2 segment vs v1 B-tree, same file
+
+203 MB / 2 000 000 rows (name, 20-digit ID, mobile, address), 8-core Mac, internal SSD:
+
+| | v1 redb | v2 segment |
+|---|---|---|
+| On disk | ≈ 1.68 GB (8.3×) | **73.4 MB (0.36×)** |
+| Wall time | ≈ 24 min (1.3 MB/s, decaying) | **19.2 s (10.1 MB/s, flat)** |
+| Records stored | 1 917 064 (bug, see below) | **2 000 000** (all of them) |
+| Entities | — | 200 000 names, 2 000 000 phones, 99 990 IDs, 450 000 addresses, 0 postcodes |
+| Edges | 11 502 384 rows | 0 stored (12 000 000 implied by the record table) |
+
+Same machine, the same 2 M rows took v1 25 minutes and 1.7 GB; v2 takes 19 seconds and 73 MB.
+That is the whole argument for v2 in two lines.
+
 ## Build
 
 Requires a recent stable Rust toolchain (edition 2021, `cargo` 1.75+).
@@ -261,7 +282,7 @@ Requires a recent stable Rust toolchain (edition 2021, `cargo` 1.75+).
 ```bash
 git clone <this repo> pii-graph && cd pii-graph
 cargo build --release          # binary at ./target/release/pii-graph
-cargo test --release           # 10 unit tests
+cargo test --release           # 14 unit tests
 ```
 
 No C dependencies, no external services, one static binary.
@@ -290,6 +311,27 @@ No C dependencies, no external services, one static binary.
 ./target/release/pii-graph serve --db ./data/big-db --web ./web --port 8811
 open "http://127.0.0.1:8811/?q=赵六"
 ```
+
+### v2 segment (recommended above a few GB)
+
+```bash
+# build one immutable segment from files or whole directories
+./target/release/pii-graph build --db ./data/seg \
+  --input /path/to/sg1 --input /path/to/sg2 --chunk 4000000
+
+# query it
+./target/release/pii-graph query --db ./data/seg --seg --q 赵六
+./target/release/pii-graph stats --db ./data/seg --seg
+
+# serve it (the segment directory is read-only while serving, so a rebuild can run beside it)
+./target/release/pii-graph serve --db ./data/seg --seg --web ./web --port 8811
+open "http://127.0.0.1:8811/?q=赵六"
+```
+
+`build` flags: `--input` (repeatable), `--format auto|labeled|delimited|sql|regex`,
+`--pattern`, `--chunk` (rows held in memory before spilling a sorted run, default 4 000 000).
+Pointing `build` at an existing segment directory **rewrites it**; there is no per-file resume
+in v2 yet (v1 `ingest` has it).
 
 `ingest` flags: `--input` (repeatable), `--format auto|labeled|delimited|sql|regex`,
 `--pattern`, `--workers 0` (0 = auto), `--per-disk 2`, `--ckpt-secs 5`, `--batch 200000`,
@@ -541,14 +583,37 @@ Consequences:
   then split across shards, so `hits`/degree become sums of partial views. Not enabled by default;
   30 TB at 1.4 MB/s is ~8 months, so it is the only way to finish such a corpus in weeks.
 
-## Storage v2 (designed, measured, not yet implemented)
+## Storage v2 — the segmented store (implemented)
 
-The redb cliff has a way out that is also 6× smaller: sort the keys once, front-code them into
-4 KB blocks, delta-encode the postings, and delete the edge table (relations are already implied by
-"these entities share a record"). Measured on 203 MB / 2 M records: **0.31× the raw text** against
-**8.3×** for redb, with purely sequential writes and no exclusive lock, so building and serving can
-run at the same time. Full design, numbers and reasoning — including why a literal pointer trie over
-characters would be slower and bigger — in [docs/design-v2.md](docs/design-v2.md).
+The redb cliff has a way out that is also 20× smaller on disk: sort the keys once, front-code them
+into 4 KB blocks, delta-encode the postings, and delete the edge table — "these two entities are
+related" is exactly "they appear in the same record", so the record table *is* the edge list.
+
+One segment is a directory of append-only files:
+
+| File | Content |
+|---|---|
+| `manifest.json` | format version, counts per kind, byte totals |
+| `dict-<kind>.dat` | sorted keys, 4 KB blocks, `[shared-prefix u8][suffix][0x00]` (front coding) |
+| `dict-<kind>.idx` | one entry per block: offset, first key, key length — the entire in-RAM index |
+| `post-<kind>.dat` | posting list per entity: record IDs as delta varint |
+| `cnt-<kind>.bin` | posting count per entity (varint), so a posting list is located in O(1) |
+| `refs.dat` / `refs.idx` | record → its entities (`u64 = kind << 56 \| index`), offset every 1 024 records |
+
+The node ID is `(kind << 56) | index`, so a node costs 8 bytes everywhere and expanding it is one
+dictionary lookup plus one posting scan. Identical values become one dictionary entry *by
+construction* — dedup is no longer a hash table you maintain, it is a consequence of sorting.
+
+Why not a literal trie over characters (the "store each Chinese character once" idea): a name is
+2–4 characters, so a pointer trie adds 2–4 pointer hops before you reach a value, and a mobile
+number is 11 digits — 11 dependent lookups instead of 2 binary-search compares inside a 4 KB block
+that is already in cache. The sorted block *is* a compressed trie, with the prefix sharing done for
+free and no pointer per node. Numbers and reasoning in
+[docs/design-v2.md](docs/design-v2.md).
+
+Measured on 203 MB / 2 M rows: **0.36×** the raw text against **8.3×** for redb, 19 s against
+25 min, purely sequential writes, no exclusive lock — so a rebuild into a new directory can run
+while the old segment is still being served.
 
 ## Limitations
 
@@ -568,8 +633,20 @@ characters would be slower and bigger — in [docs/design-v2.md](docs/design-v2.
   single redb file hold several TB" is **no**: keep each database comfortably smaller than RAM
   (a practical ceiling of ~5–8 GB on a 32 GB machine), or move to the sort-based build, which
   writes purely sequentially and has no per-commit random-read step.
-- **Record IDs are `u32`** — the ceiling is 4.29 B stored records (≈ 1 TB of text). Beyond
-  that the record-ID width must grow.
+- **Record IDs are `u32` in v1** — the ceiling is 4.29 B stored records (≈ 1 TB of text). v2 uses
+  `u32` record numbers too, but they are per segment, and a segment is meant to be one disk's worth,
+  not the whole corpus.
+- **v2 `build` is all-or-nothing and single-threaded.** The parse loop is one thread (≈ 10 MB/s
+  end-to-end at 4 entities/row); killing it mid-way leaves an incomplete segment directory that must
+  be deleted and rebuilt. There is no per-file checkpoint like v1 `ingest` has, and no multi-thread
+  parse yet — that is the next optimisation, worth roughly 3–4× on an 8-core box.
+- **v2 keeps one segment per database.** Query-time fan-out over many segments (the 30 TB case) is
+  designed but not implemented; today you either keep one segment per machine/disk and query them
+  separately, or wait for the fan-out layer.
+- **v2 stores values verbatim apart from front coding.** A corpus whose addresses are all unique and
+  100+ characters long costs roughly the size of those strings; the win over v1 comes from dropping
+  page overhead and the edge table, not from compressing payload bytes (zstd on value blocks is on
+  the list, ≈ 25–35 % more).
 - **Single writer.** Parsing is parallel, landing is serialised by design (redb is
   single-writer). On one NVMe, 4 workers saturate it; more workers do not help.
 - **B-tree write amplification.** redb costs ~1.5–2× page overhead and double-grows the

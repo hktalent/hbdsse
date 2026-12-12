@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::model::Kind;
-use crate::store::{NodeRec, Store};
+use crate::store::{GraphStore, NodeRec};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct NodeView {
@@ -81,7 +81,7 @@ impl NodeView {
 }
 
 /// 关键词检索：先精确命中所有类型，再按需做前缀补全
-pub fn search(store: &Store, q: &str, kind: Option<Kind>, limit: usize) -> Result<Vec<NodeView>> {
+pub fn search(store: &dyn GraphStore, q: &str, kind: Option<Kind>, limit: usize) -> Result<Vec<NodeView>> {
     let q = q.trim();
     let mut out: Vec<NodeView> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -123,7 +123,7 @@ pub fn search(store: &Store, q: &str, kind: Option<Kind>, limit: usize) -> Resul
 }
 
 /// 从若干种子出发做 BFS，最多 depth 层、每节点最多 fanout 个子节点
-pub fn subgraph(store: &Store, seeds: &[u64], depth: u32, fanout: usize) -> Result<SubGraph> {
+pub fn subgraph(store: &dyn GraphStore, seeds: &[u64], depth: u32, fanout: usize) -> Result<SubGraph> {
     use std::collections::{HashMap, VecDeque};
 
     let mut level: HashMap<u64, u32> = HashMap::new();

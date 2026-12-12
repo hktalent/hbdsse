@@ -472,6 +472,64 @@ impl Store {
     }
 }
 
+/// 查询层与存储层之间的唯一契约。
+/// v1（redb B 树）和 v2（排序段）都实现它，graph/api 因此完全不关心底下是什么。
+pub trait GraphStore: Send + Sync {
+    fn get_node(&self, id: u64) -> Result<Option<NodeRec>>;
+    fn find_exact(&self, kind: Kind, key: &str) -> Result<Option<(u64, NodeRec)>>;
+    fn prefix(&self, kind: Kind, prefix: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>>;
+    fn deg_of(&self, id: u64, cap: usize) -> Result<([u32; KIND_COUNT], bool)>;
+    fn neighbors_grouped(
+        &self,
+        id: u64,
+        per_kind: usize,
+        scan_cap: usize,
+    ) -> Result<(HashMap<u8, Vec<Neighbor>>, u32)>;
+    fn neighbors(
+        &self,
+        id: u64,
+        kind_filter: Option<u8>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Neighbor>, u32)>;
+    fn stats(&self) -> Result<serde_json::Value>;
+}
+
+impl GraphStore for Store {
+    fn get_node(&self, id: u64) -> Result<Option<NodeRec>> {
+        Store::get_node(self, id)
+    }
+    fn find_exact(&self, kind: Kind, key: &str) -> Result<Option<(u64, NodeRec)>> {
+        Store::find_exact(self, kind, key)
+    }
+    fn prefix(&self, kind: Kind, prefix: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>> {
+        Store::prefix(self, kind, prefix, limit)
+    }
+    fn deg_of(&self, id: u64, cap: usize) -> Result<([u32; KIND_COUNT], bool)> {
+        Store::deg_of(self, id, cap)
+    }
+    fn neighbors_grouped(
+        &self,
+        id: u64,
+        per_kind: usize,
+        scan_cap: usize,
+    ) -> Result<(HashMap<u8, Vec<Neighbor>>, u32)> {
+        Store::neighbors_grouped(self, id, per_kind, scan_cap)
+    }
+    fn neighbors(
+        &self,
+        id: u64,
+        kind_filter: Option<u8>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Neighbor>, u32)> {
+        Store::neighbors(self, id, kind_filter, limit, offset)
+    }
+    fn stats(&self) -> Result<serde_json::Value> {
+        Store::stats(self)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Neighbor {
     pub id: u64,

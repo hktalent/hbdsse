@@ -1,0 +1,1171 @@
+//! 存储 v2：排序段 + 前缀压缩字典 + delta postings + 记录表。
+//!
+//! 与 v1（redb B 树）的根本区别：
+//!   - 写入只有追加，没有任何随机回写 → 没有「库大于内存就崩」的悬崖；
+//!   - 关系不存边表。两个实体相邻，是因为它们出现在同一条记录里，`refs.dat` 已经说了这件事。
+//!     邻居查询 = 实体 → postings（顺序读）→ 逐条记录展开，边表成本为 0；
+//!   - 前缀查询不需要单独索引：字典按字节序排好，二分到前缀再顺序前推。
+//!
+//! 磁盘布局（一个段 = 一个目录）：
+//!   manifest.json
+//!   dict-<kind>.dat   4KB 块，块内 front-coding：[共享前缀长度 u8][后缀][0x00]
+//!   dict-<kind>.idx   块索引：[offset u64][first_no u32][key_len u16][块首键]，常驻内存
+//!   post-<kind>.dat   实体 → 记录号，delta + varint，按字典序单调递增
+//!   cnt-<kind>.bin    每实体 posting 条数（varint），用来推偏移
+//!   refs.dat          记录 → [(类型, 实体序号)]
+//!   refs.idx          每 1024 条记录的字节偏移（u64）
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde_json::json;
+
+use crate::model::{Kind, RawRow, KIND_COUNT};
+use crate::store::{Neighbor, NodeRec};
+
+const BLOCK: usize = 4096;
+const REF_CKPT: usize = 1024;
+const IDX_MASK: u64 = (1u64 << 48) - 1;
+
+pub fn pack_id(kind: u8, idx: u64) -> u64 {
+    ((kind as u64) << 56) | (idx & IDX_MASK)
+}
+
+pub fn id_kind(id: u64) -> u8 {
+    (id >> 56) as u8
+}
+
+pub fn id_idx(id: u64) -> u64 {
+    id & IDX_MASK
+}
+
+// ---------------------------------------------------------------- varint
+
+fn put_vu(out: &mut Vec<u8>, mut n: u64) {
+    loop {
+        let b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn get_vu(b: &[u8], p: &mut usize) -> u64 {
+    let mut n = 0u64;
+    let mut shift = 0u32;
+    while *p < b.len() {
+        let c = b[*p];
+        *p += 1;
+        n |= ((c & 0x7f) as u64) << shift;
+        if c & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 63 {
+            break;
+        }
+    }
+    n
+}
+
+// ---------------------------------------------------------------- 字典写
+
+struct DictWriter {
+    dat: BufWriter<File>,
+    idx: Vec<(u64, u32, String)>,
+    block: Vec<u8>,
+    prev: String,
+    off: u64,
+    /// 块首键对应的实体序号；u64::MAX = 下一块重新记
+    block_first: u64,
+    count: u64,
+}
+
+impl DictWriter {
+    fn new(dir: &Path, kind: Kind) -> Result<Self> {
+        let p = dir.join(format!("dict-{}.dat", kind.as_str()));
+        Ok(DictWriter {
+            dat: BufWriter::with_capacity(1 << 20, File::create(&p)?),
+            idx: Vec::new(),
+            block: Vec::with_capacity(BLOCK + 256),
+            prev: String::new(),
+            off: 0,
+            block_first: u64::MAX,
+            count: 0,
+        })
+    }
+
+    fn push(&mut self, key: &str) -> Result<()> {
+        if self.block_first == u64::MAX {
+            self.block_first = self.count;
+            self.idx.push((self.off, self.count as u32, key.to_string()));
+            self.prev.clear();
+        }
+        let kb = key.as_bytes();
+        let pb = self.prev.as_bytes();
+        let mut shared = 0usize;
+        let lim = pb.len().min(kb.len()).min(255);
+        while shared < lim && pb[shared] == kb[shared] {
+            shared += 1;
+        }
+        // 字节前缀可能停在多字节字符中间，退到字符边界
+        while shared > 0 && !key.is_char_boundary(shared) {
+            shared -= 1;
+        }
+        self.block.push(shared as u8);
+        self.block.extend_from_slice(&kb[shared..]);
+        self.block.push(0);
+        self.prev.clear();
+        self.prev.push_str(key);
+        self.count += 1;
+        if self.block.len() >= BLOCK {
+            self.flush_block()?;
+        }
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<()> {
+        if self.block.is_empty() {
+            return Ok(());
+        }
+        self.dat.write_all(&self.block)?;
+        self.off += self.block.len() as u64;
+        self.block.clear();
+        self.block_first = u64::MAX;
+        Ok(())
+    }
+
+    fn finish(mut self, dir: &Path, kind: Kind) -> Result<u64> {
+        self.flush_block()?;
+        self.dat.flush()?;
+        let mut ib = Vec::with_capacity(self.idx.len() * 32);
+        for (o, no, k) in &self.idx {
+            ib.extend_from_slice(&o.to_le_bytes());
+            ib.extend_from_slice(&no.to_le_bytes());
+            ib.extend_from_slice(&(k.len() as u16).to_le_bytes());
+            ib.extend_from_slice(k.as_bytes());
+        }
+        fs::write(dir.join(format!("dict-{}.idx", kind.as_str())), &ib)?;
+        Ok(self.count)
+    }
+}
+
+// ---------------------------------------------------------------- 字典读
+
+pub struct Dict {
+    dat: File,
+    /// (块偏移, 块首实体序号, 块首键)
+    idx: Vec<(u64, u32, Box<str>)>,
+    len: u64,
+}
+
+impl Dict {
+    fn open(dir: &Path, kind: Kind) -> Result<Self> {
+        let dat = File::open(dir.join(format!("dict-{}.dat", kind.as_str())))?;
+        let raw = fs::read(dir.join(format!("dict-{}.idx", kind.as_str())))?;
+        let mut idx = Vec::with_capacity(raw.len() / 32 + 1);
+        let mut p = 0usize;
+        while p + 14 <= raw.len() {
+            let off = u64::from_le_bytes(raw[p..p + 8].try_into().unwrap());
+            p += 8;
+            let no = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap());
+            p += 4;
+            let kl = u16::from_le_bytes(raw[p..p + 2].try_into().unwrap()) as usize;
+            p += 2;
+            if p + kl > raw.len() {
+                break;
+            }
+            let k = String::from_utf8_lossy(&raw[p..p + kl]).into_owned();
+            p += kl;
+            idx.push((off, no, k.into_boxed_str()));
+        }
+        let mut d = Dict { dat, idx, len: 0 };
+        if let Some((_, no, _)) = d.idx.last() {
+            // 实体总数在 manifest 里更准，这里只做上界
+            d.len = *no as u64;
+        }
+        Ok(d)
+    }
+
+    fn read_block(&self, boff: u64, base: &str) -> Result<Vec<String>> {
+        let mut buf = vec![0u8; BLOCK + 1024];
+        let n = self.dat.read_at(&mut buf, boff)?;
+        buf.truncate(n);
+        let mut out = Vec::with_capacity(160);
+        let mut cur = String::from(base);
+        let mut p = 0usize;
+        while p < buf.len() {
+            let shared = buf[p] as usize;
+            p += 1;
+            let st = p;
+            while p < buf.len() && buf[p] != 0 {
+                p += 1;
+            }
+            if p >= buf.len() {
+                break;
+            }
+            let suffix = String::from_utf8_lossy(&buf[st..p]).into_owned();
+            p += 1; // 跳过 0
+            let mut keep = shared.min(cur.len());
+            while keep > 0 && !cur.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            let mut s = String::with_capacity(keep + suffix.len());
+            s.push_str(&cur[..keep]);
+            s.push_str(&suffix);
+            cur = s.clone();
+            out.push(s);
+        }
+        Ok(out)
+    }
+
+    fn block_for_key(&self, key: &str) -> usize {
+        if self.idx.is_empty() {
+            return 0;
+        }
+        match self.idx.binary_search_by(|(_, _, k)| k.as_ref().cmp(key)) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        }
+    }
+
+    pub fn exact(&self, key: &str) -> Result<Option<u64>> {
+        if self.idx.is_empty() {
+            return Ok(None);
+        }
+        let bi = self.block_for_key(key);
+        let (off, no, base) = &self.idx[bi];
+        for (i, k) in self.read_block(*off, base)?.iter().enumerate() {
+            match k.as_str().cmp(key) {
+                std::cmp::Ordering::Equal => return Ok(Some(*no as u64 + i as u64)),
+                std::cmp::Ordering::Greater => return Ok(None),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn key_at(&self, idx: u64) -> Result<Option<String>> {
+        if self.idx.is_empty() {
+            return Ok(None);
+        }
+        // 按块首实体序号二分
+        let bi = match self.idx.binary_search_by(|(_, no, _)| (*no as u64).cmp(&idx)) {
+            Ok(i) => i,
+            Err(0) => return Ok(None),
+            Err(i) => i - 1,
+        };
+        let (off, no, base) = &self.idx[bi];
+        let want = (idx - *no as u64) as usize;
+        let keys = self.read_block(*off, base)?;
+        Ok(keys.get(want).cloned())
+    }
+
+    pub fn prefix(&self, p: &str, limit: usize) -> Result<Vec<(u64, String)>> {
+        let mut out = Vec::new();
+        if self.idx.is_empty() {
+            return Ok(out);
+        }
+        let mut bi = self.block_for_key(p);
+        while bi < self.idx.len() && out.len() < limit {
+            let (off, no, base) = &self.idx[bi];
+            for (i, k) in self.read_block(*off, base)?.into_iter().enumerate() {
+                if k.starts_with(p) {
+                    out.push((*no as u64 + i as u64, k));
+                    if out.len() >= limit {
+                        break;
+                    }
+                } else if k.as_str() > p {
+                    // 字典序已经越过前缀范围
+                    return Ok(out);
+                }
+            }
+            bi += 1;
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------- 构建
+
+#[derive(Clone)]
+struct Ent {
+    kind: u8,
+    rec: u32,
+    flags: u8,
+    key: Box<str>,
+}
+
+struct RunReader {
+    r: BufReader<File>,
+}
+
+impl RunReader {
+    fn new(p: &Path) -> Result<Self> {
+        Ok(RunReader { r: BufReader::with_capacity(1 << 20, File::open(p)?) })
+    }
+
+    fn next(&mut self) -> Result<Option<Ent>> {
+        let mut hdr = [0u8; 8];
+        match self.r.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let kind = hdr[0];
+        let rec = u32::from_le_bytes(hdr[1..5].try_into().unwrap());
+        let flags = hdr[5];
+        let kl = u16::from_le_bytes(hdr[6..8].try_into().unwrap()) as usize;
+        let mut kb = vec![0u8; kl];
+        if self.r.read_exact(&mut kb).is_err() {
+            return Ok(None);
+        }
+        let key = String::from_utf8_lossy(&kb).into_owned();
+        Ok(Some(Ent { kind, rec, flags, key: key.into_boxed_str() }))
+    }
+}
+
+fn write_run(path: &Path, v: &[Ent]) -> Result<()> {
+    let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
+    for e in v {
+        w.write_all(&[e.kind])?;
+        w.write_all(&e.rec.to_le_bytes())?;
+        w.write_all(&[e.flags])?;
+        w.write_all(&(e.key.len() as u16).to_le_bytes())?;
+        w.write_all(e.key.as_bytes())?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+struct HeapItem {
+    kind: u8,
+    key: String,
+    rec: u32,
+    flags: u8,
+    src: usize,
+}
+
+impl PartialEq for HeapItem {
+    fn eq(&self, o: &Self) -> bool {
+        self.kind == o.kind && self.key == o.key && self.rec == o.rec
+    }
+}
+impl Eq for HeapItem {}
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for HeapItem {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.kind
+            .cmp(&o.kind)
+            .then_with(|| self.key.as_bytes().cmp(o.key.as_bytes()))
+            .then_with(|| self.rec.cmp(&o.rec))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ref {
+    rec: u32,
+    kind: u8,
+    idx: u32,
+}
+
+pub struct BuildOpts {
+    pub dir: PathBuf,
+    pub inputs: Vec<PathBuf>,
+    pub format: crate::parse::Format,
+    pub pattern: Option<String>,
+    /// 排序块内存预算（条数），默认 400 万
+    pub chunk: usize,
+}
+
+pub struct BuildStats {
+    pub records: u64,
+    pub per_kind: [u64; KIND_COUNT],
+    pub edges: u64,
+    pub bytes_in: u64,
+    pub runs: usize,
+}
+
+/// 一个文件 → 逐行解析，回调里拿到 RawRow
+fn rows_of(
+    path: &Path,
+    format: crate::parse::Format,
+    pattern: &Option<String>,
+    mut f: impl FnMut(RawRow),
+) -> Result<()> {
+    use crate::parse::{decode_bytes, Format};
+
+    if crate::parse::sheet::is_sheet(path) {
+        crate::parse::sheet::parse_workbook(path, (0, 0), |_, _, r| f(r))?;
+        return Ok(());
+    }
+    let is_sql = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("sql"))
+        .unwrap_or(false);
+    let fmt = if format == Format::Auto && is_sql { Format::Sql } else { format };
+
+    let file = File::open(path).with_context(|| format!("打开失败 {}", path.display()))?;
+
+    if fmt == Format::Sql {
+        let mut reader = BufReader::with_capacity(8 << 20, file);
+        let mut splitter = crate::parse::sql::SqlSplitter::new();
+        let mut parser = crate::parse::sql::SqlParser::new();
+        let mut buf = vec![0u8; 8 << 20];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for stmt in splitter.push(&buf[..n]) {
+                for r in parser.parse(&stmt) {
+                    f(r);
+                }
+            }
+        }
+        if let Some(s) = splitter.finish() {
+            for r in parser.parse(&s) {
+                f(r);
+            }
+        }
+        return Ok(());
+    }
+
+    // 文本：按 8MB 块解码（UTF-8 失败回落 GB18030），跨块保留半行
+    let mut reader = BufReader::with_capacity(8 << 20, file);
+    let mut raw = vec![0u8; 8 << 20];
+    let mut rest: Vec<u8> = Vec::new();
+    let mut sample: Vec<String> = Vec::new();
+    let mut use_labeled = matches!(fmt, Format::Labeled);
+    let mut decided = matches!(fmt, Format::Labeled | Format::Delimited);
+
+    let mut dp = crate::parse::delimited::DelimParser::new(None);
+    let mut re = match fmt {
+        Format::Regex => {
+            Some(crate::parse::regexp::RegexParser::new(
+                pattern.as_ref().ok_or_else(|| anyhow::anyhow!("--format regex 需要 --pattern"))?,
+            )?)
+        }
+        _ => None,
+    };
+
+    fn handle(
+        line: &str,
+        ul: bool,
+        re: &Option<crate::parse::regexp::RegexParser>,
+        dp: &mut crate::parse::delimited::DelimParser,
+        f: &mut dyn FnMut(RawRow),
+    ) {
+        if line.trim().is_empty() {
+            return;
+        }
+        if let Some(rp) = re {
+            if let Some(row) = rp.parse_line(line) {
+                f(row);
+            }
+            return;
+        }
+        if ul {
+            if let Some(row) = crate::parse::labeled::parse_line(line) {
+                f(row);
+            }
+        } else {
+            if let Some(row) = dp.feed(line) {
+                f(row);
+            }
+            for row in dp.drain() {
+                f(row);
+            }
+        }
+    }
+
+    loop {
+        let n = reader.read(&mut raw)?;
+        let done = n == 0;
+        if n > 0 {
+            rest.extend_from_slice(&raw[..n]);
+        }
+        // 切出完整行
+        let mut from = 0usize;
+        let mut lines: Vec<String> = Vec::new();
+        while let Some(p) = rest[from..].iter().position(|b| *b == b'\n') {
+            let mut end = from + p;
+            if end > from && rest[end - 1] == b'\r' {
+                end -= 1;
+            }
+            lines.push(decode_bytes(&rest[from..end]));
+            from = from + p + 1;
+        }
+        if done {
+            if from < rest.len() {
+                lines.push(decode_bytes(&rest[from..]));
+            }
+            rest.clear();
+        } else {
+            rest.drain(..from);
+        }
+
+        // 前 200 行决定用标签式还是分隔符式（决定完照常把这一块全部处理掉）
+        if !decided {
+            for l in &lines {
+                if sample.len() >= 200 {
+                    break;
+                }
+                sample.push(l.clone());
+            }
+            if sample.len() >= 200 || done {
+                use_labeled = crate::parse::count_rows_labeled(&sample)
+                    >= crate::parse::count_rows_delimited(&sample);
+                decided = true;
+                sample.clear();
+            }
+        }
+        if decided {
+            for l in &lines {
+                handle(l, use_labeled, &re, &mut dp, &mut f);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if !use_labeled && re.is_none() {
+        for row in dp.finish() {
+            f(row);
+        }
+    }
+    Ok(())
+}
+
+pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
+    fs::create_dir_all(&opts.dir)?;
+    let spool = opts.dir.join("spool");
+    fs::create_dir_all(&spool)?;
+
+    let files = crate::ingest::collect_files(&opts.inputs)?;
+    let mut chunk: Vec<Ent> = Vec::with_capacity(opts.chunk);
+    let mut runs: Vec<PathBuf> = Vec::new();
+    let mut recno: u32 = 0;
+    let mut bytes_in = 0u64;
+
+    let mut flush_chunk = |chunk: &mut Vec<Ent>, runs: &mut Vec<PathBuf>| -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        chunk.sort_unstable_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.key.as_bytes().cmp(b.key.as_bytes()))
+                .then_with(|| a.rec.cmp(&b.rec))
+        });
+        let p = spool.join(format!("run-{:05}.bin", runs.len()));
+        write_run(&p, chunk)?;
+        runs.push(p);
+        chunk.clear();
+        Ok(())
+    };
+
+    for path in &files {
+        if let Ok(m) = fs::metadata(path) {
+            bytes_in += m.len();
+        }
+        let mut push = |r: RawRow| {
+            if r.ents.len() < 2 {
+                return;
+            }
+            let rec = recno;
+            recno += 1;
+            for e in &r.ents {
+                chunk.push(Ent {
+                    kind: e.kind as u8,
+                    rec,
+                    flags: e.flags,
+                    key: e.key.clone().into_boxed_str(),
+                });
+            }
+        };
+        if let Err(e) = rows_of(path, opts.format, &opts.pattern, &mut push) {
+            eprintln!("跳过 {}: {e}", path.display());
+        }
+        if chunk.len() >= opts.chunk {
+            flush_chunk(&mut chunk, &mut runs)?;
+        }
+        if recno % 200_000 == 0 {
+            eprintln!("  解析中：{recno} 条记录");
+        }
+    }
+    flush_chunk(&mut chunk, &mut runs)?;
+    if runs.is_empty() {
+        anyhow::bail!("没有解析出任何数据（检查 --format / --pattern）");
+    }
+
+    // ---- 多路归并
+    let mut dw: Vec<Option<DictWriter>> = Vec::new();
+    for k in Kind::ALL {
+        dw.push(Some(DictWriter::new(&opts.dir, k)?));
+    }
+    let mut post: Vec<BufWriter<File>> = Vec::new();
+    let mut cnt: Vec<Vec<u8>> = vec![Vec::new(); KIND_COUNT];
+    for k in Kind::ALL {
+        post.push(BufWriter::with_capacity(1 << 20, File::create(
+            opts.dir.join(format!("post-{}.dat", k.as_str())),
+        )?));
+    }
+    let mut refs: Vec<Ref> = Vec::with_capacity(recno as usize * 6);
+    let mut per_kind = [0u64; KIND_COUNT];
+
+    let mut heap: BinaryHeap<Reverse<HeapItem>> = BinaryHeap::new();
+    let mut readers: Vec<RunReader> = Vec::new();
+    for (i, p) in runs.iter().enumerate() {
+        let mut r = RunReader::new(p)?;
+        if let Some(e) = r.next()? {
+            heap.push(Reverse(HeapItem {
+                kind: e.kind,
+                key: e.key.to_string(),
+                rec: e.rec,
+                flags: e.flags,
+                src: i,
+            }));
+        }
+        readers.push(r);
+    }
+
+    let mut cur_kind: u8 = 255;
+    let mut cur_key = String::new();
+    let mut post_buf: Vec<u8> = Vec::new();
+    let mut post_n = 0u32;
+    let mut prev_rec: u32 = 0;
+
+    loop {
+        let Some(Reverse(it)) = heap.pop() else { break };
+        if it.kind != cur_kind || it.key != cur_key {
+            if post_n > 0 {
+                post[cur_kind as usize].write_all(&post_buf)?;
+                put_vu(&mut cnt[cur_kind as usize], post_n as u64);
+                per_kind[cur_kind as usize] += 1;
+                post_buf.clear();
+                post_n = 0;
+            }
+            cur_kind = it.kind;
+            cur_key = it.key.clone();
+            prev_rec = 0;
+            dw[cur_kind as usize]
+                .as_mut()
+                .unwrap()
+                .push(&it.key)?;
+        }
+        // 同一条记录里同一个键只算一次（重复出现不重复记边）
+        if post_n == 0 || it.rec != prev_rec {
+            put_vu(&mut post_buf, it.rec as u64);
+            prev_rec = it.rec;
+            post_n += 1;
+            let idx = per_kind[cur_kind as usize];
+            refs.push(Ref { rec: it.rec, kind: it.kind, idx: idx as u32 });
+        }
+        // 注意：refs 里同一个 (rec,kind,key) 只应出现一次，重复键在 post 层已去重
+        if let Some(e) = readers[it.src].next()? {
+            heap.push(Reverse(HeapItem {
+                kind: e.kind,
+                key: e.key.to_string(),
+                rec: e.rec,
+                flags: e.flags,
+                src: it.src,
+            }));
+        }
+    }
+    if post_n > 0 {
+        post[cur_kind as usize].write_all(&post_buf)?;
+        put_vu(&mut cnt[cur_kind as usize], post_n as u64);
+        per_kind[cur_kind as usize] += 1;
+    }
+    for p in post.iter_mut() {
+        p.flush()?;
+    }
+    for (i, k) in Kind::ALL.iter().enumerate() {
+        fs::write(opts.dir.join(format!("cnt-{}.bin", k.as_str())), &cnt[i])?;
+        if let Some(w) = dw[i].take() {
+            let n = w.finish(&opts.dir, *k)?;
+            if n != per_kind[i] {
+                eprintln!("⚠️  {} 字典 {} 条，实体计数 {}", k.as_str(), n, per_kind[i]);
+            }
+        }
+    }
+
+    // ---- 记录表
+    refs.sort_unstable_by_key(|r| r.rec);
+    let mut rf = BufWriter::with_capacity(1 << 22, File::create(opts.dir.join("refs.dat"))?);
+    let mut ri = BufWriter::with_capacity(1 << 16, File::create(opts.dir.join("refs.idx"))?);
+    let mut off = 0u64;
+    let mut edges = 0u64;
+    let mut i = 0usize;
+    let mut nrec = 0u64;
+    while i < refs.len() {
+        let rec = refs[i].rec;
+        let mut j = i;
+        while j < refs.len() && refs[j].rec == rec {
+            j += 1;
+        }
+        let n = j - i;
+        if nrec % REF_CKPT as u64 == 0 {
+            ri.write_all(&off.to_le_bytes())?;
+        }
+        let mut buf = Vec::with_capacity(8 + n * 6);
+        buf.push(n.min(255) as u8);
+        for r in &refs[i..j] {
+            buf.push(r.kind);
+            put_vu(&mut buf, r.idx as u64);
+        }
+        rf.write_all(&buf)?;
+        off += buf.len() as u64;
+        let n64 = n as u64;
+        edges += n64 * (n64 - 1) / 2;
+        nrec += 1;
+        i = j;
+    }
+    rf.flush()?;
+    ri.flush()?;
+
+    let manifest = json!({
+        "version": 2,
+        "records": nrec,
+        "entities": per_kind,
+        "edges": edges,
+        "bytes_in": bytes_in,
+        "inputs": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+    });
+    fs::write(opts.dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
+    let _ = fs::remove_dir_all(&spool);
+    for r in runs {
+        let _ = fs::remove_file(r);
+    }
+
+    Ok(BuildStats { records: nrec, per_kind, edges, bytes_in, runs: readers.len() })
+}
+// ---------------------------------------------------------------- 段读取
+
+fn vu_len(mut n: u64) -> usize {
+    let mut l = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        l += 1;
+    }
+    l
+}
+
+pub struct SegDb {
+    pub dir: PathBuf,
+    dicts: Vec<Dict>,
+    posts: Vec<File>,
+    counts: Vec<Vec<u32>>,
+    ckoff: Vec<Vec<u64>>,
+    refs: File,
+    refoff: Vec<u64>,
+    pub records: u64,
+    pub per_kind: [u64; KIND_COUNT],
+    pub edges: u64,
+    pub bytes_in: u64,
+}
+
+impl SegDb {
+    pub fn open(dir: &Path) -> Result<Self> {
+        let man: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.join("manifest.json"))
+                .with_context(|| format!("不是段目录（缺 manifest.json）: {}", dir.display()))?,
+        )?;
+        let records = man["records"].as_u64().unwrap_or(0);
+        let edges = man["edges"].as_u64().unwrap_or(0);
+        let bytes_in = man["bytes_in"].as_u64().unwrap_or(0);
+        let mut per_kind = [0u64; KIND_COUNT];
+        for (i, k) in Kind::ALL.iter().enumerate() {
+            per_kind[i] = man["entities"][i].as_u64().unwrap_or(0);
+            let _ = k;
+        }
+
+        let mut dicts = Vec::new();
+        let mut posts = Vec::new();
+        let mut counts: Vec<Vec<u32>> = Vec::new();
+        let mut ckoff: Vec<Vec<u64>> = Vec::new();
+        for k in Kind::ALL {
+            let d = Dict::open(dir, k)?;
+            dicts.push(d);
+            posts.push(File::open(dir.join(format!("post-{}.dat", k.as_str())))?);
+            let raw = fs::read(dir.join(format!("cnt-{}.bin", k.as_str()))).unwrap_or_default();
+            let mut v = Vec::with_capacity(per_kind[k as usize] as usize);
+            let mut p = 0usize;
+            let mut off = 0u64;
+            let mut ck = Vec::new();
+            while p < raw.len() {
+                if v.len() % 4096 == 0 {
+                    ck.push(off);
+                }
+                let c = get_vu(&raw, &mut p);
+                v.push(c as u32);
+                off += vu_len(c) as u64;
+            }
+            counts.push(v);
+            ckoff.push(ck);
+        }
+
+        let refs = File::open(dir.join("refs.dat"))?;
+        let rawi = fs::read(dir.join("refs.idx")).unwrap_or_default();
+        let refoff: Vec<u64> = rawi
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        Ok(SegDb {
+            dir: dir.to_path_buf(),
+            dicts,
+            posts,
+            counts,
+            ckoff,
+            refs,
+            refoff,
+            records,
+            per_kind,
+            edges,
+            bytes_in,
+        })
+    }
+
+    fn post_offset(&self, kind: usize, idx: u64) -> u64 {
+        let base = (idx as usize / 4096) * 4096;
+        let mut off = self.ckoff[kind].get(idx as usize / 4096).copied().unwrap_or(0);
+        for i in base..idx as usize {
+            if let Some(c) = self.counts[kind].get(i) {
+                off += vu_len(*c as u64) as u64;
+            }
+        }
+        off
+    }
+
+    /// 实体的记录号列表（升序）
+    pub fn postings(&self, kind: usize, idx: u64) -> Result<Vec<u32>> {
+        let cnt = self.counts[kind].get(idx as usize).copied().unwrap_or(0) as usize;
+        if cnt == 0 {
+            return Ok(Vec::new());
+        }
+        let off = self.post_offset(kind, idx);
+        let mut buf = vec![0u8; cnt * 5 + 8];
+        let n = self.posts[kind].read_at(&mut buf, off)?;
+        buf.truncate(n);
+        let mut out = Vec::with_capacity(cnt);
+        let mut p = 0usize;
+        let mut prev = 0u64;
+        for _ in 0..cnt {
+            if p >= buf.len() {
+                break;
+            }
+            prev += get_vu(&buf, &mut p);
+            out.push(prev as u32);
+        }
+        Ok(out)
+    }
+
+    pub fn postings_of(&self, id: u64) -> Result<Vec<u32>> {
+        self.postings(id_kind(id) as usize, id_idx(id))
+    }
+
+    /// 顺序读若干条记录（recs 必须升序；按块流式前进，不做随机 seek）
+    fn read_records(&self, recs: &[u32]) -> Result<Vec<Vec<(u8, u32)>>> {
+        let mut out = Vec::with_capacity(recs.len());
+        if recs.is_empty() {
+            return Ok(out);
+        }
+        let first = recs[0] as u64;
+        let mut off = self
+            .refoff
+            .get((first as usize) / REF_CKPT)
+            .copied()
+            .unwrap_or(0);
+        let mut cur = (first as usize / REF_CKPT) * REF_CKPT;
+        let mut win = vec![0u8; 1 << 16];
+        let mut wn = 0usize;
+        let mut wp = 0usize;
+        let mut want = 0usize;
+
+        loop {
+            if want >= recs.len() {
+                break;
+            }
+            if wp >= wn {
+                wn = self.refs.read_at(&mut win, off)?;
+                wp = 0;
+                if wn == 0 {
+                    break;
+                }
+            }
+            let start = wp;
+            let n = win[wp] as usize;
+            wp += 1;
+            let mut ents = Vec::with_capacity(n);
+            for _ in 0..n {
+                if wp >= wn {
+                    // 记录跨越窗口：补齐
+                    off += start as u64;
+                    wn = self.refs.read_at(&mut win, off)?;
+                    wp = 0;
+                    if wn == 0 {
+                        return Ok(out);
+                    }
+                }
+                let k = win[wp];
+                wp += 1;
+                let mut p = wp;
+                let idx = get_vu(&win[..wn], &mut p);
+                wp = p;
+                ents.push((k, idx as u32));
+            }
+            off += start as u64;
+            if want < recs.len() && cur == recs[want] as usize {
+                out.push(ents);
+                want += 1;
+            }
+            cur += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn record(&self, rec: u32) -> Result<Vec<(u8, u32)>> {
+        Ok(self.read_records(&[rec])?.pop().unwrap_or_default())
+    }
+
+    /// 以记录为桥做一次连接：返回 peer id → 共现次数
+    fn co_occur(&self, id: u64, cap: usize) -> Result<(std::collections::HashMap<u64, u32>, usize, bool)> {
+        let recs = self.postings_of(id)?;
+        let capped = recs.len() > cap;
+        let take = recs.len().min(cap);
+        let rows = self.read_records(&recs[..take])?;
+        let mut counts: std::collections::HashMap<u64, u32> =
+            std::collections::HashMap::with_capacity(take * 6);
+        for ents in rows {
+            let n = ents.len() as u64;
+            if n < 2 {
+                continue;
+            }
+            for (k, i) in ents {
+                let pid = pack_id(k, i as u64);
+                if pid == id {
+                    continue;
+                }
+                *counts.entry(pid).or_insert(0) += 1;
+            }
+        }
+        Ok((counts, take, capped))
+    }
+
+    fn rec_of(&self, id: u64) -> Option<NodeRec> {
+        let kind = id_kind(id);
+        let idx = id_idx(id);
+        if kind as usize >= KIND_COUNT {
+            return None;
+        }
+        let key = self.dicts[kind as usize].key_at(idx).ok()??;
+        let hits = self.counts[kind as usize].get(idx as usize).copied().unwrap_or(0) as u64;
+        Some(NodeRec { kind, hits, deg: [0; KIND_COUNT], value: key })
+    }
+
+    pub fn get_node(&self, id: u64) -> Result<Option<NodeRec>> {
+        let Some(mut rec) = self.rec_of(id) else { return Ok(None) };
+        let (deg, _) = self.deg_of(id, 300)?;
+        rec.deg = deg;
+        rec.hits = self.counts[id_kind(id) as usize]
+            .get(id_idx(id) as usize)
+            .copied()
+            .unwrap_or(0) as u64;
+        Ok(Some(rec))
+    }
+
+    pub fn find_exact(&self, kind: Kind, key: &str) -> Result<Option<(u64, NodeRec)>> {
+        let d = &self.dicts[kind as usize];
+        let Some(idx) = d.exact(key)? else { return Ok(None) };
+        let id = pack_id(kind as u8, idx);
+        let Some(rec) = self.rec_of(id) else { return Ok(None) };
+        Ok(Some((id, rec)))
+    }
+
+    pub fn prefix(&self, kind: Kind, p: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>> {
+        let d = &self.dicts[kind as usize];
+        let mut out = Vec::new();
+        for (idx, key) in d.prefix(p, limit * 8)? {
+            let id = pack_id(kind as u8, idx);
+            let hits = self.counts[kind as usize].get(idx as usize).copied().unwrap_or(0) as u64;
+            out.push((
+                id,
+                NodeRec { kind: kind as u8, hits, deg: [0; KIND_COUNT], value: key },
+            ));
+        }
+        out.sort_by(|a, b| b.1.hits.cmp(&a.1.hits));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    pub fn deg_of(&self, id: u64, cap: usize) -> Result<([u32; KIND_COUNT], bool)> {
+        let (counts, _, capped) = self.co_occur(id, cap)?;
+        let mut deg = [0u32; KIND_COUNT];
+        for (pid, _) in counts.iter().take(1200) {
+            let k = id_kind(*pid) as usize;
+            if k < KIND_COUNT {
+                deg[k] = deg[k].saturating_add(1);
+            }
+        }
+        Ok((deg, capped))
+    }
+
+    pub fn neighbors_grouped(
+        &self,
+        id: u64,
+        per_kind: usize,
+        scan_cap: usize,
+    ) -> Result<(std::collections::HashMap<u8, Vec<Neighbor>>, u32)> {
+        let (counts, scanned, _) = self.co_occur(id, scan_cap)?;
+        let mut bucket: std::collections::HashMap<u8, Vec<(u64, u32)>> = Default::default();
+        let mut pairs: Vec<(u64, u32)> = counts.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        pairs.truncate(3000);
+        for (pid, w) in pairs {
+            bucket.entry(id_kind(pid)).or_default().push((pid, w));
+        }
+        let mut groups: std::collections::HashMap<u8, Vec<Neighbor>> = Default::default();
+        for (kind, mut list) in bucket {
+            list.sort_by(|a, b| b.1.cmp(&a.1));
+            list.truncate(per_kind.max(1));
+            let mut out = Vec::with_capacity(list.len());
+            for (pid, w) in list {
+                let Some(rec) = self.rec_of(pid) else { continue };
+                let (deg, capped) = self.deg_of(pid, 300)?;
+                out.push(Neighbor {
+                    id: pid,
+                    kind: rec.kind,
+                    value: rec.value,
+                    hits: rec.hits,
+                    deg: deg.iter().copied().fold(0u32, u32::saturating_add),
+                    deg_by_kind: deg,
+                    weight: w,
+                    flags: 0,
+                    capped,
+                });
+            }
+            groups.insert(kind, out);
+        }
+        Ok((groups, scanned as u32))
+    }
+
+    pub fn neighbors(
+        &self,
+        id: u64,
+        kind_filter: Option<u8>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Neighbor>, u32)> {
+        let (counts, _scanned, _) = self.co_occur(id, 20_000)?;
+        let total = counts.len() as u32;
+        let mut pairs: Vec<(u64, u32)> = counts.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        pairs.truncate(3000);
+        let mut out = Vec::new();
+        for (pid, w) in pairs.into_iter().skip(offset) {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(rec) = self.rec_of(pid) else { continue };
+            if let Some(kf) = kind_filter {
+                if rec.kind != kf {
+                    continue;
+                }
+            }
+            let (deg, capped) = self.deg_of(pid, 300)?;
+            out.push(Neighbor {
+                id: pid,
+                kind: rec.kind,
+                value: rec.value,
+                hits: rec.hits,
+                deg: deg.iter().copied().fold(0u32, u32::saturating_add),
+                deg_by_kind: deg,
+                weight: w,
+                flags: 0,
+                capped,
+            });
+        }
+        Ok((out, total))
+    }
+
+    pub fn stats(&self) -> Result<serde_json::Value> {
+        let mut per_kind = serde_json::Map::new();
+        for (i, k) in Kind::ALL.iter().enumerate() {
+            per_kind.insert(k.as_str().to_string(), json!(self.per_kind[i]));
+        }
+        let size = dir_size(&self.dir).unwrap_or(0);
+        Ok(json!({
+            "engine": "seg-v2",
+            "records": self.records,
+            "nodes": self.per_kind.iter().sum::<u64>(),
+            "edges": self.edges,
+            "per_kind": per_kind,
+            "bytes_in": self.bytes_in,
+            "bytes_on_disk": size,
+            "ratio": if self.bytes_in > 0 { size as f64 / self.bytes_in as f64 } else { 0.0 },
+        }))
+    }
+}
+
+fn dir_size(p: &Path) -> Result<u64> {
+    let mut n = 0u64;
+    for e in fs::read_dir(p)? {
+        let e = e?;
+        let m = e.metadata()?;
+        if m.is_file() {
+            n += m.len();
+        }
+    }
+    Ok(n)
+}
+
+impl crate::store::GraphStore for SegDb {
+    fn get_node(&self, id: u64) -> Result<Option<NodeRec>> {
+        SegDb::get_node(self, id)
+    }
+    fn find_exact(&self, kind: Kind, key: &str) -> Result<Option<(u64, NodeRec)>> {
+        SegDb::find_exact(self, kind, key)
+    }
+    fn prefix(&self, kind: Kind, p: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>> {
+        SegDb::prefix(self, kind, p, limit)
+    }
+    fn deg_of(&self, id: u64, cap: usize) -> Result<([u32; KIND_COUNT], bool)> {
+        SegDb::deg_of(self, id, cap)
+    }
+    fn neighbors_grouped(
+        &self,
+        id: u64,
+        per_kind: usize,
+        scan_cap: usize,
+    ) -> Result<(std::collections::HashMap<u8, Vec<Neighbor>>, u32)> {
+        SegDb::neighbors_grouped(self, id, per_kind, scan_cap)
+    }
+    fn neighbors(
+        &self,
+        id: u64,
+        kind_filter: Option<u8>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Neighbor>, u32)> {
+        SegDb::neighbors(self, id, kind_filter, limit, offset)
+    }
+    fn stats(&self) -> Result<serde_json::Value> {
+        SegDb::stats(self)
+    }
+}
