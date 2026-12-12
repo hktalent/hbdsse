@@ -1051,6 +1051,16 @@ with a single NVMe (23 MB/s measured, no decay as the corpus grows — the cost 
   blocked by macOS TCC in the development environment; the numbers above are measured on
   690 MB and scaled linearly.
 
+## No real personal data in this repository
+
+Every example in this repo — README snippets, unit-test fixtures, `gen-demo` output — is fabricated:
+
+- ID cards use the reserve-style Chengdu prefixes `510104` / `510107` / `510108` with `19900101`-style birthdays and sequential tails (`510104199001011230`), or the GB 11643 sample `11010519491231002X`;
+- phones are in the `138000000xx` / `139000000xx` test ranges, landlines are `028-8888xxxx`;
+- names are 张三 / 李四 / 王五 / 赵六, addresses are `示例路` / `示例花园` / `示例大厦`; buildings that exist in the real world were replaced on purpose.
+
+No dataset is ever committed: `/data`, `*.redb`, `*.redb.lock` and demo output are in `.gitignore`, and the binary makes no network calls — it only reads the paths you pass on the command line.
+
 ## Repository layout
 
 ```
@@ -1065,7 +1075,7 @@ src/
   api.rs           axum routes
   demo.rs          dirty-sample and household-benchmark generators
 web/index.html     single-page canvas force-directed UI (no dependencies)
-docs/              screenshots
+docs/              design notes (v1 / v2 storage)
 run-real.sh        one-command real-data import
 ```
 

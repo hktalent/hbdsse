@@ -2981,7 +2981,7 @@ mod tests {
             );
             let name = keys.iter().find(|(k, _)| *k == Kind::Name as u8).unwrap();
             let addr = keys.iter().find(|(k, _)| *k == Kind::Address as u8).unwrap();
-            assert!(addr.1.ends_with(&format!("街{}号", r)), "记录 {} 串到了别人：{:?}", r, keys);
+            assert!(addr.1.ends_with(&format!("路{}号", r)), "记录 {} 串到了别人：{:?}", r, keys);
             assert_eq!(name.1, format!("张{}", r));
         }
         // 邻居也必须是同一条记录里的

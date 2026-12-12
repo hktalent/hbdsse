@@ -297,8 +297,8 @@ mod tests {
 
     #[test]
     fn t_fullwidth() {
-        assert_eq!(norm_text("李　刚（成都）"), "李 刚(成都)");
-        assert_eq!(norm_name("李 刚").unwrap(), "赵六");
+        assert_eq!(norm_text("张　三（成都）"), "张 三(成都)");
+        assert_eq!(norm_name("张 三").unwrap(), "张三");
     }
 }
 
