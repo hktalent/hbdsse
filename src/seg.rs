@@ -417,6 +417,10 @@ pub struct BuildOpts {
     pub chunk: usize,
     /// 解析线程数，0 = 自动（min(核数, 8)）
     pub threads: usize,
+    /// 网络卷输入是否先暂存到本地盘
+    pub stage: crate::stage::StageMode,
+    /// 暂存目录
+    pub stage_dir: Option<PathBuf>,
 }
 
 pub struct BuildStats {
@@ -812,6 +816,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     fs::create_dir_all(&spool)?;
 
     let files = crate::ingest::collect_files(&opts.inputs)?;
+    // 网络卷（SMB/AFP/外置）上的文件先顺序拷到本地盘：随机小读过网络会被 RTT 拖死。
+    // 守卫是 Staged 的 Drop —— build 中途报错也会把暂存目录删掉。
+    let staged = crate::stage::prepare(&files, opts.stage, opts.stage_dir.as_deref())?;
+    let files = if staged.dir.is_some() { staged.files.clone() } else { files };
     let threads = if opts.threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())

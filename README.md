@@ -344,6 +344,27 @@ open "http://127.0.0.1:8811/?q=赵六"
 `--pattern`, `--chunk` (rows held in memory before spilling a sorted run, default 4 000 000),
 `--threads` (parse workers, **default 8**, `0` = auto = min(cores, 8)).
 
+### Inputs on a network volume
+
+A share under `/Volumes/…` (SMB/AFP/NFS, or a slow external disk) makes parsing crawl: the parser
+reads in small random chunks, and every one of them pays the network round trip. `build` therefore
+**copies such inputs to a local temp dir first**, then parses from local disk:
+
+```bash
+./target/release/pii-graph build --input /Volumes/share/sg1     # auto: stages, then parses
+./target/release/pii-graph build --input /Volumes/share/sg1 --stage off    # read in place
+./target/release/pii-graph build --input /fast-ssd/sg1 --stage on          # force staging
+./target/release/pii-graph build --input /Volumes/share/sg1 --stage-dir /Volumes/big/tmp
+```
+
+- Copies run 8 MB per read over **4 lanes** and print a running MB/s, so you can see the link speed.
+- The staging dir is removed when the build ends — including on error (RAII guard), so a failed run
+  never leaves tens of GB behind.
+- `auto` refuses to stage more than **500 GB** (tens of TB of corpus can never be copied); it prints
+  a line and reads in place instead. Force it with `--stage on` if you really have the space.
+- Staging is all-or-nothing per file and happens **before** parsing, so segment output is byte-identical
+  to reading the files in place.
+
 `--db` defaults to `db` on every subcommand, so the short form works out of the box:
 
 ```bash

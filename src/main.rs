@@ -9,6 +9,7 @@ mod normalize;
 mod parse;
 mod scan;
 mod seg;
+mod stage;
 use seg as seg_db;
 mod store;
 
@@ -118,6 +119,12 @@ enum Cmd {
         /// 解析线程数（0 = 自动，min(核数, 8)）
         #[arg(long, default_value_t = 8)]
         threads: usize,
+        /// 网络卷（/Volumes/...）上的输入先拷到本地盘再解析：auto | on | off
+        #[arg(long, default_value = "auto")]
+        stage: String,
+        /// 暂存目录（默认系统临时目录，处理后自动删除）
+        #[arg(long)]
+        stage_dir: Option<PathBuf>,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -326,7 +333,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(api::serve(st, db.clone(), web, port))?;
         }
-        Cmd::Build { db, input, format, pattern, chunk, threads } => {
+        Cmd::Build { db, input, format, pattern, chunk, threads, stage, stage_dir } => {
             let t0 = std::time::Instant::now();
             let st = seg_db::build(&seg_db::BuildOpts {
                 dir: db.clone(),
@@ -335,6 +342,9 @@ fn main() -> Result<()> {
                 pattern,
                 chunk,
                 threads,
+                stage: stage::StageMode::parse(&stage)
+                    .ok_or_else(|| anyhow::anyhow!("--stage 只接受 auto / on / off"))?,
+                stage_dir,
             })?;
             println!("段已生成：{}", db.display());
             println!(
