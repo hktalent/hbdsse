@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>PII Graph · 人员关系图谱</title>
+<title>HBDSSE · 人员关系图谱</title>
 <style>
   :root{
     --bg:#0b0f14; --panel:#111722cc; --line:#1f2937; --fg:#e5edf5; --dim:#8b9bb0;
@@ -50,7 +50,7 @@
   .legend{display:flex;flex-direction:column;gap:6px}
   .li{display:flex;align-items:center;gap:8px;cursor:pointer;padding:4px 6px;border-radius:6px}
   .li:hover{background:#141d2a}
-  .dot{width:10px;height:10px;border-radius:50%}
+  .li svg{flex:0 0 auto}
   .li.off{opacity:.35}
   #stage{position:relative;overflow:hidden;min-width:0}
   canvas{display:block;width:100%;height:100%;cursor:grab}
@@ -74,7 +74,7 @@
 <body>
 <div id="app">
   <header>
-    <div class="brand">PII <span>Graph</span></div>
+    <div class="brand">HBD<span>SSE</span></div>
     <input id="q" autocomplete="yes" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
     <button id="go">查询</button>
     <button id="fit">适配</button>
@@ -90,6 +90,7 @@
     <div class="legend" id="legend"></div>
     <div class="sec">读图方式</div>
     <div style="color:var(--dim);line-height:1.7">
+      形状区分类别：<b>圆</b>姓名 · <b>卡片</b>身份证 · <b>六边形</b>电话 · <b>水滴</b>地址 · <b>菱形</b>邮编 · <b>五边形</b>经办人<br>
       节点标签后是<b>统计数</b>（人数 / 关联数）<br>
       带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点<br>
       单击节点展开下一层，最多 3 层<br>
@@ -113,12 +114,12 @@
 
 <script>
 const KIND = {
-  name:    {color:'#4f9dff', label:'姓名'},
-  phone:   {color:'#33c48d', label:'电话'},
-  idcard:  {color:'#f0a23b', label:'身份证'},
-  address: {color:'#b07cff', label:'地址'},
-  postal:  {color:'#8892a6', label:'邮编'},
-  agent:   {color:'#ff6b8b', label:'经办人'},
+  name:    {color:'#4f9dff', label:'姓名',   shape:'circle'},
+  phone:   {color:'#33c48d', label:'电话',   shape:'hex'},
+  idcard:  {color:'#f0a23b', label:'身份证', shape:'card'},
+  address: {color:'#b07cff', label:'地址',   shape:'pin'},
+  postal:  {color:'#8892a6', label:'邮编',   shape:'diamond'},
+  agent:   {color:'#ff6b8b', label:'经办人', shape:'pentagon'},
 };
 const MAX_LEVEL = 3;
 
@@ -240,11 +241,90 @@ function loop(){
 
 /* ---------- 绘制 ---------- */
 function radius(n){
-  return 7 + Math.min(16, Math.log2(1 + (n.hits||1)) * 2.2);
+  return 7 + Math.min(13, Math.log2(1 + (n.hits||1)) * 2.2);
 }
 
 function visible(n){
   return !state.hiddenKinds.has(n.kind);
+}
+
+/* ---------- 按类型画不同轮廓：圆=姓名，卡片=身份证，六边形=电话，水滴=地址，菱形=邮编，五边形=经办人 ---------- */
+function roundRect(ctx, x, y, w, h, r){
+  const rr = Math.min(r, w/2, h/2);
+  ctx.moveTo(x+rr, y);
+  ctx.lineTo(x+w-rr, y); ctx.quadraticCurveTo(x+w, y, x+w, y+rr);
+  ctx.lineTo(x+w, y+h-rr); ctx.quadraticCurveTo(x+w, y+h, x+w-rr, y+h);
+  ctx.lineTo(x+rr, y+h); ctx.quadraticCurveTo(x, y+h, x, y+h-rr);
+  ctx.lineTo(x, y+rr); ctx.quadraticCurveTo(x, y, x+rr, y);
+  ctx.closePath();
+}
+
+function shapeOf(kind){ return (KIND[kind]||{}).shape || 'circle'; }
+
+// 形状的半高（用于标签避让、+N 角标、点击命中）
+function extentOf(kind, r){
+  switch (shapeOf(kind)){
+    case 'card':     return r*0.94;
+    case 'pin':      return r*1.18;
+    case 'hex':      return r*0.98;
+    case 'pentagon': return r*1.05;
+    case 'diamond':  return r*1.12;
+    default:         return r;
+  }
+}
+
+function pathNode(ctx, kind, x, y, r){
+  ctx.beginPath();
+  switch (shapeOf(kind)){
+    case 'card': {                       // 身份证：横放的圆角卡片
+      const w = r*1.32, h = r*0.9;
+      roundRect(ctx, x-w, y-h, w*2, h*2, Math.max(2.5, r*0.34));
+      break;
+    }
+    case 'hex': {                        // 电话：六边形
+      for (let i=0;i<6;i++){
+        const a = Math.PI/180*(60*i - 30);
+        const px = x + r*Math.cos(a), py = y + r*Math.sin(a);
+        i ? ctx.lineTo(px,py) : ctx.moveTo(px,py);
+      }
+      ctx.closePath();
+      break;
+    }
+    case 'pin': {                        // 地址：水滴/地图针
+      ctx.moveTo(x, y + r*1.18);
+      ctx.bezierCurveTo(x - r*0.95, y + r*0.1, x - r*0.92, y - r*0.95, x, y - r*0.95);
+      ctx.bezierCurveTo(x + r*0.92, y - r*0.95, x + r*0.95, y + r*0.1, x, y + r*1.18);
+      ctx.closePath();
+      break;
+    }
+    case 'diamond':                      // 邮编：菱形
+      ctx.moveTo(x, y - r*1.12);
+      ctx.lineTo(x + r*1.12, y); ctx.lineTo(x, y + r*1.12); ctx.lineTo(x - r*1.12, y);
+      ctx.closePath();
+      break;
+    case 'pentagon': {                   // 经办人：五边形
+      for (let i=0;i<5;i++){
+        const a = Math.PI/180*(72*i - 90);
+        const px = x + r*1.05*Math.cos(a), py = y + r*1.05*Math.sin(a);
+        i ? ctx.lineTo(px,py) : ctx.moveTo(px,py);
+      }
+      ctx.closePath();
+      break;
+    }
+    default:                             // 姓名：圆
+      ctx.arc(x, y, r, 0, 7);
+  }
+}
+
+// 图例用同款轮廓（16×16）
+function shapeSVG(kind, color, size){
+  const g = {circle:'<circle cx="8" cy="8" r="6"/>',
+    card:'<rect x="1.6" y="4" width="12.8" height="8" rx="2.2"/>',
+    hex:'<polygon points="8,1.6 13.6,4.8 13.6,11.2 8,14.4 2.4,11.2 2.4,4.8"/>',
+    pin:'<path d="M8 15.2C4.6 11.6 2.6 9.2 2.6 6.6a5.4 5.4 0 0 1 10.8 0c0 2.6-2 5-5.4 8.6z"/>',
+    diamond:'<polygon points="8,1.4 14.6,8 8,14.6 1.4,8"/>',
+    pentagon:'<polygon points="8,1.5 14.3,6.1 11.9,13.6 4.1,13.6 1.7,6.1"/>'}[shapeOf(kind)] || '';
+  return `<svg width="${size||14}" height="${size||14}" viewBox="0 0 16 16" fill="${color}" aria-hidden="true">${g}</svg>`;
 }
 
 function draw(){
@@ -266,16 +346,26 @@ function draw(){
   // 节点（先画大的，标签按面积占位做防重叠剔除）
   const ordered = [...state.nodes.values()].filter(visible).sort((a,b)=>radius(b)-radius(a));
   const boxes = [];
+  const nboxes = ordered.map(n=>{
+    const e = Math.max(4, extentOf(n.kind, radius(n)) * 0.9);
+    return {id:n.id, x:n.x-e, y:n.y-e, w:e*2, h:e*2};
+  });
+  const cover = (b, o) => {
+    const x = Math.max(0, Math.min(b[0]+b[2], o.x+o.w) - Math.max(b[0], o.x));
+    const y = Math.max(0, Math.min(b[1]+b[3], o.y+o.h) - Math.max(b[1], o.y));
+    return (x*y) / Math.max(1, b[2]*b[3]);
+  };
+  const buried = (b, skipId) => nboxes.some(o => o.id !== skipId && cover(b, o) > 0.45);
   for (const n of ordered){
     const r = radius(n);
     const c = (KIND[n.kind]||{}).color || '#888';
     const sel = state.selected === n.id;
 
     if (sel){
-      ctx.beginPath(); ctx.arc(n.x, n.y, r+7, 0, 7);
+      pathNode(ctx, n.kind, n.x, n.y, r+7);
       ctx.fillStyle = 'rgba(79,157,255,.14)'; ctx.fill();
     }
-    ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, 7);
+    pathNode(ctx, n.kind, n.x, n.y, r);
     ctx.fillStyle = c; ctx.globalAlpha = 0.92; ctx.fill(); ctx.globalAlpha = 1;
     ctx.lineWidth = sel ? 3 : 1.4;
     ctx.strokeStyle = sel ? '#ffffff' : 'rgba(8,12,18,.75)';
@@ -286,10 +376,11 @@ function draw(){
     ctx.font = (sel ? '600 ' : '') + '11px -apple-system,PingFang SC,sans-serif';
     ctx.textAlign = 'center'; ctx.textBaseline = 'top';
     const tw = ctx.measureText(text).width;
-    const ty = n.y + r + 4;
+    const ty = n.y + extentOf(n.kind, r) + 4;
     const box = [n.x - tw/2 - 3, ty - 1, tw + 6, 14];
-    let clash = sel || state.hover === n.id ? false : boxes.some(b =>
-      !(box[0] > b[0]+b[2] || box[0]+box[2] < b[0] || box[1] > b[1]+b[3] || box[1]+box[3] < b[1]));
+    let clash = sel || state.hover === n.id ? false :
+      boxes.some(b => !(box[0] > b[0]+b[2] || box[0]+box[2] < b[0] || box[1] > b[1]+b[3] || box[1]+box[3] < b[1])) ||
+      buried(box, n.id);
     if (!clash || sel || state.hover === n.id){
       boxes.push(box);
       ctx.fillStyle = 'rgba(8,12,18,.7)';
@@ -301,7 +392,7 @@ function draw(){
     // 可展开提示：显示还能展开多少个子节点
     const hidden = Math.max(0, (n.deg||0) - (n.childrenShown||0));
     if (n.hasMore && (n.level||0) < MAX_LEVEL && hidden >= 2){
-      const bx = n.x + r*0.8, by = n.y - r*0.8;
+      const bx = n.x + r*0.85, by = n.y - extentOf(n.kind, r)*0.9;
       ctx.beginPath(); ctx.arc(bx, by, 8, 0, 7);
       ctx.fillStyle = 'rgba(255,209,102,.92)'; ctx.fill();
       ctx.fillStyle = '#20160a'; ctx.font = '600 9px sans-serif';
@@ -482,7 +573,7 @@ async function loadDetail(id){
 function renderHits(n){
   const c = (KIND[n.kind]||{}).color || '#888';
   document.getElementById('hits').innerHTML =
-    `<div class="hit" title="Ctrl / ⌘ + 单击复制"><div class="t" style="color:${c}">${esc(n.label)}</div>
+    `<div class="hit" title="Ctrl / ⌘ + 单击复制"><div class="t" style="color:${c}">${shapeSVG(n.kind, c, 12)} ${esc(n.label)}</div>
       <div class="m">${KIND[n.kind]?.label||n.kind} · 命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}</div></div>`;
 }
 
@@ -498,7 +589,7 @@ function pick(px, py){
   for (const n of state.nodes.values()){
     if (!visible(n)) continue;
     const d = Math.hypot(n.x-p.x, n.y-p.y);
-    const tol = radius(n) + 8/Math.max(state.view.k, 0.2);
+    const tol = Math.max(radius(n), extentOf(n.kind, radius(n))) + 8/Math.max(state.view.k, 0.2);
     if (d < tol && d < bd){ bd = d; best = n; }
   }
   return best;
@@ -615,7 +706,7 @@ function fitNode(n){
 function renderLegend(){
   const el = document.getElementById('legend');
   el.innerHTML = Object.entries(KIND).map(([k,v])=>
-    `<div class="li" data-k="${k}"><span class="dot" style="background:${v.color}"></span>${v.label}</div>`).join('');
+    `<div class="li" data-k="${k}">${shapeSVG(k, v.color, 14)}${v.label}</div>`).join('');
   el.querySelectorAll('.li').forEach(li=>{
     li.onclick = ()=>{
       const k = li.dataset.k;
