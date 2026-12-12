@@ -19,11 +19,12 @@ use crate::model::Kind;
 use crate::store::GraphStore;
 
 pub struct AppState {
-    pub store: Arc<dyn GraphStore>,
+    /// 可热切换：build 换代后，后台线程直接换掉这里面的 Arc，旧文件句柄自然退役
+    pub store: Arc<std::sync::RwLock<Arc<dyn GraphStore>>>,
 }
 
 pub async fn serve(
-    store: Arc<dyn GraphStore>,
+    store: Arc<std::sync::RwLock<Arc<dyn GraphStore>>>,
     db_path: PathBuf,
     web_dir: PathBuf,
     port: u16,
@@ -103,7 +104,7 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn stats(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let s = st.store.clone();
+    let s = st.store.read().unwrap().clone();
     match tokio::task::spawn_blocking(move || s.stats()).await {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => err(e),
@@ -125,7 +126,7 @@ async fn search(
     }
     let kind = q.get("kind").and_then(|k| Kind::from_str_opt(k));
     let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
-    let s = st.store.clone();
+    let s = st.store.read().unwrap().clone();
     match tokio::task::spawn_blocking(move || graph::search(&*s, &kw, kind, limit)).await {
         Ok(Ok(nodes)) => Json(json!({"nodes": nodes})).into_response(),
         Ok(Err(e)) => err(e),
@@ -148,7 +149,7 @@ async fn graph_handler(
     };
     let fanout: usize = q.get("fanout").and_then(|v| v.parse().ok()).unwrap_or(30).clamp(1, 500);
 
-    let s = st.store.clone();
+    let s = st.store.read().unwrap().clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
         let mut seeds: Vec<u64> = Vec::new();
         if let Some(seed) = q.get("seed") {
@@ -187,7 +188,7 @@ async fn node_detail(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let s = st.store.clone();
+    let s = st.store.read().unwrap().clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
         let nid = match unhex(&id) {
             Some(v) => v,
@@ -243,7 +244,7 @@ async fn neighbors(
     let kind = q.get("kind").and_then(|k| Kind::from_str_opt(k)).map(|k| k as u8);
     let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100).min(2000);
     let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let s = st.store.clone();
+    let s = st.store.read().unwrap().clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
         let nid = unhex(&id).ok_or_else(|| anyhow::anyhow!("bad id"))?;
         let (nbrs, total) = s.neighbors(nid, kind, limit, offset)?;

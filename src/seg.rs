@@ -812,7 +812,18 @@ fn rows_of(
 pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let t_all = std::time::Instant::now();
     fs::create_dir_all(&opts.dir)?;
-    let spool = opts.dir.join("spool");
+    // 每次 build 写进一代新的子目录，全部写完后才原子替换 CURRENT。
+    // 好处：serve 可以在同一个 --db 上一直跑，不会读到写了一半的文件。
+    let stamp = format!(
+        "gen-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let out = opts.dir.join(&stamp);
+    fs::create_dir_all(&out)?;
+    let spool = out.join("spool");
     fs::create_dir_all(&spool)?;
 
     let files = crate::ingest::collect_files(&opts.inputs)?;
@@ -998,13 +1009,13 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     // ---- 多路归并
     let mut dw: Vec<Option<DictWriter>> = Vec::new();
     for k in Kind::ALL {
-        dw.push(Some(DictWriter::new(&opts.dir, k)?));
+        dw.push(Some(DictWriter::new(&out, k)?));
     }
     let mut post: Vec<BufWriter<File>> = Vec::new();
     let mut cnt: Vec<Vec<u8>> = vec![Vec::new(); KIND_COUNT];
     for k in Kind::ALL {
         post.push(BufWriter::with_capacity(1 << 20, File::create(
-            opts.dir.join(format!("post-{}.dat", k.as_str())),
+            out.join(format!("post-{}.dat", k.as_str())),
         )?));
     }
     let mut refs: Vec<Ref> = Vec::with_capacity(recno as usize * 6);
@@ -1078,9 +1089,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         p.flush()?;
     }
     for (i, k) in Kind::ALL.iter().enumerate() {
-        fs::write(opts.dir.join(format!("cnt-{}.bin", k.as_str())), &cnt[i])?;
+        fs::write(out.join(format!("cnt-{}.bin", k.as_str())), &cnt[i])?;
         if let Some(w) = dw[i].take() {
-            let n = w.finish(&opts.dir, *k)?;
+            let n = w.finish(&out, *k)?;
             if n != per_kind[i] {
                 eprintln!("⚠️  {} 字典 {} 条，实体计数 {}", k.as_str(), n, per_kind[i]);
             }
@@ -1089,8 +1100,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
 
     // ---- 记录表
     refs.sort_unstable_by_key(|r| r.rec);
-    let mut rf = BufWriter::with_capacity(1 << 22, File::create(opts.dir.join("refs.dat"))?);
-    let mut ri = BufWriter::with_capacity(1 << 16, File::create(opts.dir.join("refs.idx"))?);
+    let mut rf = BufWriter::with_capacity(1 << 22, File::create(out.join("refs.dat"))?);
+    let mut ri = BufWriter::with_capacity(1 << 16, File::create(out.join("refs.idx"))?);
     let mut off = 0u64;
     let mut edges = 0u64;
     let mut i = 0usize;
@@ -1129,7 +1140,26 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         "bytes_in": bytes_in,
         "inputs": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
     });
-    fs::write(opts.dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
+    fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
+
+    // ---- 原子切换：CURRENT 写临时文件再 rename（同目录内 rename 是原子的）
+    let prev = read_current(&opts.dir);
+    let tmp = opts.dir.join(format!(".{CURRENT}.tmp"));
+    fs::write(&tmp, format!("{stamp}\n"))?;
+    fs::rename(&tmp, opts.dir.join(CURRENT))?;
+    // 清理旧的一代（保留切换前那一代，方便回滚；更早的删掉）
+    if let Ok(rd) = fs::read_dir(&opts.dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("gen-") || name == stamp {
+                continue;
+            }
+            if Some(&name) == prev.as_ref() {
+                continue;
+            }
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
     let _ = fs::remove_dir_all(&spool);
     for r in runs {
         let _ = fs::remove_file(r);
@@ -1171,8 +1201,34 @@ pub struct SegDb {
     pub bytes_in: u64,
 }
 
+/// 指向"当前生效的那一代"的文件名。build 写完新的一代后原子替换它，
+/// 正在跑的 serve 仍然拿着旧一代的文件句柄（unix 下 unlink 也不影响已打开的文件），
+/// 于是「边导入边服务」不需要停机，也不会读到写了一半的数据。
+pub const CURRENT: &str = "CURRENT";
+
+fn read_current(root: &Path) -> Option<String> {
+    fs::read_to_string(root.join(CURRENT))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 真正的数据目录：有 CURRENT 就用 <root>/<gen>，否则就是 root 本身（兼容老库）
+pub fn data_dir(root: &Path) -> PathBuf {
+    match read_current(root) {
+        Some(g) => root.join(g),
+        None => root.to_path_buf(),
+    }
+}
+
+/// CURRENT 的指纹（用于 serve 热切换）
+pub fn current_stamp(root: &Path) -> String {
+    read_current(root).unwrap_or_default()
+}
+
 impl SegDb {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(root: &Path) -> Result<Self> {
+        let dir: &Path = &data_dir(root);
         let man: serde_json::Value = serde_json::from_slice(
             &fs::read(dir.join("manifest.json"))
                 .with_context(|| format!("不是段目录（缺 manifest.json）: {}", dir.display()))?,

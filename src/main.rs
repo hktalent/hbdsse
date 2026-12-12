@@ -102,6 +102,9 @@ enum Cmd {
         /// 读 v2 段目录（build 产出的目录）而不是 redb 库
         #[arg(long)]
         seg: bool,
+        /// 关掉「代切换热加载」（默认开：导入完成后 2 秒内自动用上新数据）
+        #[arg(long)]
+        no_reload: bool,
     },
     /// 构建 v2 段：解析 → 外部排序 → 顺序写出（无随机写，无悬崖）
     Build {
@@ -324,12 +327,42 @@ fn main() -> Result<()> {
                 eprintln!("   如果这不是预期，加 --reset 从空库重建。");
             }
         }
-        Cmd::Serve { db, web, port, seg } => {
-            let st: std::sync::Arc<dyn store::GraphStore> = if seg {
+        Cmd::Serve { db, web, port, seg, no_reload } => {
+            let inner: std::sync::Arc<dyn store::GraphStore> = if seg {
                 std::sync::Arc::new(seg_db::SegDb::open(&db)?)
             } else {
                 std::sync::Arc::new(store::Store::open(&db)?)
             };
+            let st = std::sync::Arc::new(std::sync::RwLock::new(inner));
+            // v2 段是不可变的：build 换个代（gen-xxx）再原子改 CURRENT，这里 2 秒内跟上。
+            // 于是「边导入边提供查询」不需要停机，也不会读到写了一半的数据。
+            if seg && !no_reload {
+                let hot = st.clone();
+                let root = db.clone();
+                std::thread::spawn(move || {
+                    let mut cur = seg_db::current_stamp(&root);
+                    eprintln!("热加载：监视 {}（当前代 {}）", root.display(), if cur.is_empty() { "扁平布局" } else { &cur });
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        let now = seg_db::current_stamp(&root);
+                        if now == cur {
+                            continue;
+                        }
+                        match seg_db::SegDb::open(&root) {
+                            Ok(s) => {
+                                let (rec, ents) = (s.records, s.per_kind);
+                                *hot.write().unwrap() = std::sync::Arc::new(s);
+                                eprintln!(
+                                    "已切到新一代 {}：{} 条记录 / 实体 {:?}",
+                                    now, rec, ents
+                                );
+                                cur = now;
+                            }
+                            Err(e) => eprintln!("新一代装载失败，继续用旧的：{e}"),
+                        }
+                    }
+                });
+            }
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(api::serve(st, db.clone(), web, port))?;
         }
@@ -346,7 +379,7 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("--stage 只接受 auto / on / off"))?,
                 stage_dir,
             })?;
-            println!("段已生成：{}", db.display());
+            println!("段已生成：{}（当前代 {}）", db.display(), seg_db::current_stamp(&db));
             println!(
                 "  记录 {}  实体 [{}]  边 {}",
                 st.records,

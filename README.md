@@ -335,7 +335,7 @@ open "http://127.0.0.1:8811/?q=赵六"
 ./target/release/pii-graph query --db ./data/seg --seg --q 赵六
 ./target/release/pii-graph stats --db ./data/seg --seg
 
-# serve it (the segment directory is read-only while serving, so a rebuild can run beside it)
+# serve it — and keep serving while the next build runs (see "Import while serving")
 ./target/release/pii-graph serve --db ./data/seg --seg --web ./web --port 8811
 open "http://127.0.0.1:8811/?q=赵六"
 ```
@@ -343,6 +343,30 @@ open "http://127.0.0.1:8811/?q=赵六"
 `build` flags: `--input` (repeatable), `--format auto|labeled|delimited|sql|regex`,
 `--pattern`, `--chunk` (rows held in memory before spilling a sorted run, default 4 000 000),
 `--threads` (parse workers, **default 8**, `0` = auto = min(cores, 8)).
+
+### Import while serving (v2 only)
+
+Yes — and this is the main reason v2 exists. v1 (redb) takes an exclusive lock, so `ingest` and
+`serve` can never share a database. v2 segments are immutable and **generation-scoped**:
+
+```
+db/                     -- the --db directory is now just a pointer + generations
+├── CURRENT             -- one line: gen-1797064999649   (replaced atomically via rename)
+├── gen-1797064993639/  -- previous generation (kept for rollback)
+│   └── manifest.json, dict-*.dat, post-*.dat, cnt-*.bin, refs.dat, refs.idx
+└── gen-1797064999649/  -- the one CURRENT points at
+```
+
+- `build` writes a **brand-new `gen-*` directory**; nothing already being read is touched.
+  Only when the last file is flushed does it rewrite `CURRENT` (temp file + `rename`, atomic).
+- `serve --seg` snapshots `CURRENT` at startup, and a watcher re-opens the new generation within
+  **2 s** of the swap. Queries keep answering from the old generation the whole time — no partial
+  reads, no downtime, no restart. Turn it off with `--no-reload`.
+- The previous generation is kept (rollback: point `CURRENT` back at it), anything older is deleted.
+- Measured: a 300-record segment being served while a 2 000 000-record build ran on the same `--db`
+  — 24 consecutive `/api/stats` polls all returned the old 300, then the count jumped to 2 000 000
+  with no error, no restart.
+- v1 is unchanged: `ingest` still needs `serve` stopped, because redb holds an exclusive lock.
 
 ### Inputs on a network volume
 
