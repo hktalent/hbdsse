@@ -691,6 +691,28 @@ builds install their own SIGTERM/SIGINT handlers, which overrides the inherited 
 for older binaries, or any case where the signal is filtered by a sandbox, `kill -9` is
 the only guaranteed option.
 
+### Coverage: was this file ever imported?
+
+"X does not show up in the graph" is usually a coverage question, not a parser question. This prints what the current generation was built from, whether those files are still where they were, and how much of any given directory is still missing:
+
+```bash
+./target/release/pii-graph coverage --db ./data/db4 --against /path/to/sg --top 8
+```
+
+```
+库：./data/db4（gen-1797138048662）
+记录 144573868 · 输入 41.3 GB · 文件 43 个
+源文件：仍在 0 个 · 已不在/不可读 43 个
+
+对照目录：/Volumes/share/sg
+  磁盘上 70 个文件 · 34.2 GB · 已入库 0 个 · **未入库 70 个 · 34.2 GB**
+  按后缀：txt(70) 34.2 GB
+  最大的未入库文件：
+        6.6 GB  /Volumes/share/sg/CDJY.CC03.txt
+```
+
+Files are matched by **name + size**, so a copy that moved from one disk to another still counts as imported. Note that every `build` produces a new generation from exactly the `--input` set given; it does not merge the previous batch. To cover everything, pass all roots in one command.
+
 ### Wipe data
 
 ```bash

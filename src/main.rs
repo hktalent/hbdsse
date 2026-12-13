@@ -184,6 +184,17 @@ enum Cmd {
         #[arg(long)]
         seg: bool,
     },
+    /// 数据覆盖：库里到底收过哪些文件、给定目录里还有多少没导入
+    Coverage {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        /// 要对照的目录（可重复）：打印其中还没入库的文件数与体积
+        #[arg(long = "against", num_args = 1..)]
+        against: Vec<PathBuf>,
+        /// 未入库清单最多列几个
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+    },
     /// 命令行快速查一个人
     Query {
         #[arg(long, default_value = "db")]
@@ -645,6 +656,9 @@ fn main() -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
+        Cmd::Coverage { db, against, top } => {
+            coverage(&db, &against, top)?;
+        }
         Cmd::Query { db, seg, q, depth, fanout } => {
             let handle: Box<dyn store::GraphStore> = open_graph_store(&db, seg)?;
             let s: &dyn store::GraphStore = handle.as_ref();
@@ -1030,4 +1044,172 @@ fn alive(pid: i32) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// 数据覆盖：列库里的输入文件，并把给定目录里「还没入库」的文件挑出来。
+/// 目的：回答「我查不到，是解析丢了，还是这份文件根本没导入」。
+fn coverage(db: &std::path::Path, against: &[PathBuf], top: usize) -> Result<()> {
+    use std::collections::HashSet;
+
+    let cur = std::fs::read_to_string(db.join("CURRENT"))
+        .map_err(|e| anyhow::anyhow!("{} 不是 v2 段库（读不到 CURRENT）：{e}", db.display()))?;
+    let gen = cur.trim();
+    let mpath = db.join(gen).join("manifest.json");
+    let m: serde_json::Value = serde_json::from_slice(&std::fs::read(&mpath)?)?;
+    let inputs: Vec<String> = m["inputs"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+
+    use std::io::Write;
+    println!("库：{}（{}）", db.display(), gen);
+    println!(
+        "记录 {} · 输入 {} · 文件 {} 个",
+        m["records"].as_u64().unwrap_or(0),
+        stage::human_bytes(m["bytes_in"].as_u64().unwrap_or(0)),
+        inputs.len()
+    );
+
+    let _ = std::io::stdout().flush();
+
+    // 库记录的源文件现在还在不在（数据搬过盘、换了挂载点，这里会立刻暴露）
+    // 文件名 + 大小 当作"这份文件已入库"的指纹：数据从 /Downloads 搬到 /Volumes 也能对上，
+    // 而且不用为每个文件多做一次 canonicalize（网络盘上那是成倍的往返）
+    let mut canon: HashSet<String> = HashSet::new();
+    let mut miss: Vec<(String, &'static str)> = Vec::new();
+    for s in &inputs {
+        let p = std::path::Path::new(s);
+        match std::fs::metadata(p) {
+            Ok(md) => {
+                canon.insert(fingerprint(p, md.len()));
+                canon.insert(s.clone());
+            }
+            Err(_) => miss.push((s.clone(), "不在原位置")),
+        }
+    }
+    println!(
+        "源文件：仍在 {} 个 · 已不在/不可读 {} 个",
+        inputs.len().saturating_sub(miss.len()),
+        miss.len()
+    );
+    if !miss.is_empty() && against.is_empty() {
+        let mut dirs: std::collections::BTreeMap<String, usize> = Default::default();
+        for (s, _) in &miss {
+            let d = std::path::Path::new(s)
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            *dirs.entry(d).or_insert(0) += 1;
+        }
+        for (d, n) in dirs.iter().take(5) {
+            println!("  · 原目录 {d}：{n} 个文件已不在");
+        }
+    }
+
+    for dir in against {
+        if !dir.exists() {
+            println!("\n对照目录 {}：不存在或不可读", dir.display());
+            continue;
+        }
+        let _ = std::io::stdout().flush();
+        let mut files: Vec<(PathBuf, u64)> = Vec::new();
+        walk_files(dir, &mut files)?;
+        let total_bytes: u64 = files.iter().map(|(_, b)| *b).sum();
+        let mut by_ext: std::collections::BTreeMap<String, (usize, u64)> = Default::default();
+        let mut missing: Vec<(PathBuf, u64)> = Vec::new();
+        let mut seen = 0usize;
+        for (p, b) in &files {
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let e = by_ext.entry(ext).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += *b;
+            if canon.contains(&fingerprint(p, *b)) || canon.contains(&p.display().to_string()) {
+                seen += 1;
+            } else {
+                missing.push((p.clone(), *b));
+            }
+        }
+        let miss_bytes: u64 = missing.iter().map(|(_, b)| *b).sum();
+        println!("\n对照目录：{}", dir.display());
+        println!(
+            "  磁盘上 {} 个文件 · {} · 已入库 {} 个 · **未入库 {} 个 · {}**",
+            files.len(),
+            stage::human_bytes(total_bytes),
+            seen,
+            missing.len(),
+            stage::human_bytes(miss_bytes)
+        );
+        if !by_ext.is_empty() {
+            let mut list: Vec<_> = by_ext.into_iter().collect();
+            list.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            let s: Vec<String> = list
+                .iter()
+                .take(6)
+                .map(|(k, (n, b))| format!("{}({}) {}", if k.is_empty() { "无后缀" } else { k }, n, stage::human_bytes(*b)))
+                .collect();
+            println!("  按后缀：{}", s.join(" · "));
+        }
+        if !missing.is_empty() {
+            missing.sort_by(|a, b| b.1.cmp(&a.1));
+            println!("  最大的未入库文件：");
+            for (p, b) in missing.iter().take(top) {
+                let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let parent = p.parent().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                println!("    {:>10}  {}/{}", stage::human_bytes(*b), parent, name);
+            }
+            println!(
+                "  导入这些文件（已解析过的文件会按 job 缓存跳过）：\n    pii-graph build --db {} --input {} --threads 16",
+                db.display(),
+                dir.display()
+            );
+            println!(
+                "  ⚠️  每次 build 都以本次 --input 生成新的一代（旧一代保留可回滚），不会把上一批文件并进来；\n     要覆盖全部数据，请把所有目录一次性 --input 进来。"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn fingerprint(p: &std::path::Path, size: u64) -> String {
+    let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("{name}|{size}")
+}
+
+fn walk_files(dir: &std::path::Path, out: &mut Vec<(PathBuf, u64)>) -> Result<()> {
+    const EXT: [&str; 8] = ["txt", "sql", "csv", "tsv", "xls", "xlsx", "xlsm", "xlsb"];
+    let t0 = std::time::Instant::now();
+    let mut last = std::time::Instant::now();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let rd = match std::fs::read_dir(&d) {
+            Ok(r) => r,
+            Err(_) => continue, // 权限不足或网络抖动：跳过，不中断整次统计
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let md = match std::fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if md.is_dir() {
+                stack.push(p);
+            } else if md.is_file() {
+                let ext = p
+                    .extension()
+                    .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if EXT.contains(&ext.as_str()) {
+                    out.push((p, md.len()));
+                }
+                if last.elapsed().as_secs() >= 2 {
+                    last = std::time::Instant::now();
+                    eprintln!("  … 已扫 {} 个文件（{}s）", out.len(), t0.elapsed().as_secs());
+                }
+            }
+        }
+    }
+    Ok(())
 }
