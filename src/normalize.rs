@@ -139,6 +139,16 @@ fn numeric_artifact(t: &str) -> bool {
     false
 }
 
+/// id[start..start+11] 是不是一个合法手机号（1[3-9] 开头 11 位数字）
+fn mobile_at(s: &str, start: usize) -> bool {
+    let b = s.as_bytes();
+    if start + 11 > b.len() {
+        return false;
+    }
+    let w = &b[start..start + 11];
+    w.iter().all(|c| c.is_ascii_digit()) && w[0] == b'1' && (b'3'..=b'9').contains(&w[1])
+}
+
 pub fn norm_id(s: &str) -> Option<(String, bool)> {
     let t = norm_text(s);
     if numeric_artifact(&t) {
@@ -168,6 +178,11 @@ pub fn norm_id(s: &str) -> Option<(String, bool)> {
     // 以前会「取后 18 位」，这会把两个不同的人截成同一个号 —— 那是灾难。
     // 现在原样保留，长度在 14–22 且至少一位数字就收。
     if (14..=22).contains(&id.len()) && id.chars().any(|c| c.is_ascii_digit()) {
+        // 两个号码拼在一格（13900001655/028-86660000 → 22 位数字）会走到这里，
+        // 变成一个根本不存在的人。开头就是手机号、又长到 20 位以上的，一律不认。
+        if id.len() >= 20 && mobile_at(&id, 0) {
+            return None;
+        }
         return Some((id, false));
     }
     None
@@ -335,5 +350,14 @@ mod postal_guard {
         // 纯文本原样保留，前导 0 不能被吃掉
         assert_eq!(norm_postal("010000").as_deref(), Some("010000"));
         assert_eq!(norm_phone("010-12345678").map(|(p, _)| p).as_deref(), Some("01012345678"));
+    }
+
+    #[test]
+    fn concatenated_phones_are_not_id_cards() {
+        // 两个号码拼在一格，曾变成 22 位"身份证"，把毫无关系的人连成一片
+        assert!(norm_id("1390000165502886660000").is_none());
+        assert!(norm_id("13900001655/028-86660000").is_none());
+        // 正常的 18 位号码照旧
+        assert!(norm_id("510104199001011230").is_some());
     }
 }

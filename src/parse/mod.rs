@@ -241,9 +241,15 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
             }
         }
         Field::Phone => {
-            for part in split_multi(raw) {
-                if let Some((p, _mobile)) = norm_phone(part) {
-                    out.push(Entity::new(Kind::Phone, p.clone(), part.to_string(), 0));
+            // 整格先试一次：空格/横线/括号/+86 都是排版，不是分隔符。
+            // 否则「139 8001 6559」会被 split_multi 切成 139 / 8001 / 6559 三段全丢。
+            if let Some((p, _m)) = norm_phone(raw) {
+                out.push(Entity::new(Kind::Phone, p.clone(), raw.to_string(), 0));
+            } else {
+                for part in split_multi(raw) {
+                    if let Some((p, _mobile)) = norm_phone(part) {
+                        out.push(Entity::new(Kind::Phone, p.clone(), part.to_string(), 0));
+                    }
                 }
             }
         }

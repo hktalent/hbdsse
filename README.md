@@ -165,6 +165,10 @@ in a real corpus the split convention changes from file to file (`a.txt` pipe, `
    id cards are accepted at 14–22 alphanumerics (real exports carry prefixes, or hold 19/20-digit
    junk), and names accept `张0` / `赵六2` style sequence suffixes. Headerless files whose IDs are
    20 digits used to import with `name` and `idcard` silently empty — that is fixed.
+   Phones are matched on the digit stream, so `139 8001 6559`, `139-8001-6559`, `(139)8001-6559`
+   and `+86 13900001655` all land on the same `13900001655` node, and a cell holding two numbers
+   (`13900001655/028-86660000`) is split into two phone entities instead of being glued into a
+   fake 22-digit "ID card" — that glue is what used to break phone lookups.
 4. **Header rows.** A row is treated as a header only if it has ≥3 recognisable column names *and*
    no id/phone-shaped cell, and it is then **skipped**. Earlier builds could turn the literal text
    `姓名` into a person node.

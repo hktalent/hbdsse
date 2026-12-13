@@ -140,11 +140,25 @@ pub fn detect(raw: &str) -> Verdict {
         return Verdict::junk();
     }
 
-    // ---- 手机号：11 位、1[3-9] 开头
-    if c.len() == 11 && all_digits(&c) {
-        let b = c.as_bytes();
-        if b[0] == b'1' && (b'3'..=b'9').contains(&b[1]) {
-            return Verdict::of(Kind::Phone, 95);
+    // ---- 手机号：11 位、1[3-9] 开头。
+    // 先交给 norm_phone：它是按"数字流"判的，空格、横线、括号、+86 前缀都只是排版，
+    // 「139 8001 6559」「+86 139-8001-6559」「（139）8001 6559」都要认成同一个号。
+    if let Some((_, true)) = crate::normalize::norm_phone(&t) {
+        return Verdict::of(Kind::Phone, 95);
+    }
+
+    // ---- 一格塞了多个电话（13900001655/028-86660000、139…,028-…）：
+    // 只要拆开后每段都是电话，这格就是电话列，别让它掉进身份证的"14–22 位宽松"分支。
+    {
+        let parts: Vec<&str> = t
+            .split(|c: char| matches!(c, ',' | '，' | '、' | ';' | '；' | '/' | '|'))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() > 1
+            && parts.iter().all(|p| crate::normalize::norm_phone(p).is_some())
+        {
+            return Verdict::of(Kind::Phone, 92);
         }
     }
 
@@ -181,6 +195,19 @@ pub fn detect(raw: &str) -> Verdict {
     // 只在列本身说"这是邮编"或列判不出来时才采用
     if c.len() == 6 && all_digits(&c) && cjk_n == 0 && !c.starts_with('0') && t.chars().count() <= 8 {
         return Verdict::of(Kind::Postal, 45);
+    }
+
+    // ---- 单个行政区划（成都市 / 青羊区 / 双流县 / 龙泉驿区）：带后缀又没有数字，
+    // 以前会掉进姓名分支，把「成都市」记成一个人
+    if cjk_n >= 2 && cjk_n <= 8 && !has_digit {
+        const SUF: [&str; 10] = ["省", "市", "区", "县", "州", "镇", "乡", "街", "路", "道"];
+        if let Some(last) = t.chars().last() {
+            if SUF.contains(&last.to_string().as_str()) {
+                // 82 分是为了越过 field_to_entities 的"强形态覆盖列"门槛（>=80）：
+                // 姓名列里放的「成都市」必须被纠成地址，而不是记成一个人
+                return Verdict::of(Kind::Address, 82);
+            }
+        }
     }
 
     // ---- 姓名：2~4 个汉字，无地址关键词、无数字
@@ -416,5 +443,34 @@ mod tests {
             let _ = got.len(); // 只要不 panic 就算过
             let _ = split_labeled(t);
         }
+    }
+
+    #[test]
+    fn phone_survives_formatting() {
+        // 空格、横线、括号、+86 都是排版：必须是同一个号，且必须认成电话
+        for t in [
+            "13900001655",
+            "139 8001 6559",
+            "139-8001-6559",
+            "+8613900001655",
+            "0086 13900001655",
+            "（139）8001 6559",
+            "电话:13900001655",
+        ] {
+            let v = detect(t);
+            assert_eq!(v.kind, Some(Kind::Phone), "{t} -> {:?}", v.kind);
+        }
+        // 一格两个号码：整格算电话，后面按分隔符拆成两条
+        let v = detect("13900001655/028-86660000");
+        assert_eq!(v.kind, Some(Kind::Phone), "{:?}", v.kind);
+    }
+
+    #[test]
+    fn city_alone_is_address_not_person() {
+        assert_eq!(detect("成都市").kind, Some(Kind::Address));
+        assert_eq!(detect("青羊区").kind, Some(Kind::Address));
+        // 真名不能被行政区划后缀规则误伤
+        assert_eq!(detect("张三").kind, Some(Kind::Name));
+        assert_eq!(detect("欧阳娜娜").kind, Some(Kind::Name));
     }
 }
