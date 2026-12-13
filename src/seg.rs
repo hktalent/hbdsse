@@ -17,7 +17,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::fs::{self, File};
@@ -1042,6 +1042,8 @@ fn rows_of(
     format: crate::parse::Format,
     pattern: &Option<String>,
     out: &mut Vec<Ent>,
+    // on_bytes：每读进来一块就报一次字节数（SQL dump 是流式读的，进度不能等整个文件结束）
+    on_bytes: Option<&dyn Fn(u64)>,
 ) -> Result<usize> {
     use crate::parse::{decode_bytes, Format};
 
@@ -1104,6 +1106,9 @@ fn rows_of(
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
+            }
+            if let Some(f) = on_bytes {
+                f(n as u64);
             }
             for stmt in splitter.push(&buf[..n]) {
                 stmt_no += 1;
@@ -1226,6 +1231,39 @@ fn rows_of(
     Ok(rows)
 }
 
+
+/// 1234567 -> "1,234,567"
+fn fmt_num(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::with_capacity(d.len() + d.len() / 3);
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 速度：B/s / KB/s / MB/s / GB/s
+fn fmt_speed(bps: f64) -> String {
+    if bps <= 0.0 {
+        return "0 B/s".into();
+    }
+    crate::stage::human_bytes(bps as u64) + "/s"
+}
+
+/// 时长：9s / 3m12s / 2h05m
+fn fmt_dur(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
 
 /// 取出 panic 里的文字（&str / String / 其他），用于「跳过但不中断」时的日志。
 fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
@@ -1437,6 +1475,13 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
 
 
     eprintln!(
+        "  开始：{} 个文件 · {} · {} 线程{}",
+        files.len(),
+        crate::stage::human_bytes(files.iter().map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum()),
+        threads,
+        if to_stage.iter().any(|b| *b) { " · 网络卷先拷到本地盘" } else { "" }
+    );
+    eprintln!(
         "  解析线程 {threads}，任务 {} 段{}",
         jobs.len(),
         if done_n > 0 {
@@ -1517,6 +1562,124 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         }
     }
 
+    // ---- 实时进度：一个后台线程每秒打一行「在干什么 / 多快 / 到哪了 / 还剩多久」
+    struct Prog {
+        jobs_done: AtomicUsize,
+        bytes_done: AtomicU64,
+        recs: AtomicU64,
+        copy_files: AtomicUsize,
+        copy_bytes: AtomicU64,
+        files_done: AtomicUsize,
+        /// 0 = 拷贝+解析，1 = 合并写段
+        phase: AtomicUsize,
+        stop: AtomicBool,
+    }
+    let total_bytes: u64 = jobs.iter().map(|j| j.end - j.start).sum();
+    let total_jobs = jobs.len();
+    // 上次已经解析完、这次直接回放的段，一开始就算作已完成
+    let mut pre_bytes = 0u64;
+    for (i, j) in jobs.iter().enumerate() {
+        if done_jobs[i] {
+            pre_bytes += j.end - j.start;
+        }
+    }
+    let prog = std::sync::Arc::new(Prog {
+        jobs_done: AtomicUsize::new(done_n),
+        bytes_done: AtomicU64::new(pre_bytes),
+        recs: AtomicU64::new(0),
+        copy_files: AtomicUsize::new(0),
+        copy_bytes: AtomicU64::new(0),
+        files_done: AtomicUsize::new(0),
+        phase: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+    });
+
+    // 进度线程：即使 build 中途报错也能退出（Drop 里置 stop 再 join）
+    struct ProgGuard(std::sync::Arc<Prog>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for ProgGuard {
+        fn drop(&mut self) {
+            self.0.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let file_total = files.len();
+    let copy_files_total = to_stage.iter().filter(|b| **b).count();
+    let copy_bytes_total: u64 = files
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| to_stage[*i])
+        .map(|(_, p)| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    let prog_for_thread = prog.clone();
+    let mon_handle = std::thread::spawn(move || {
+        let p = prog_for_thread;
+        let t0 = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            if p.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let b = p.bytes_done.load(Ordering::Relaxed);
+            let j = p.jobs_done.load(Ordering::Relaxed);
+            let r = p.recs.load(Ordering::Relaxed);
+            let cb = p.copy_bytes.load(Ordering::Relaxed);
+            let cf = p.copy_files.load(Ordering::Relaxed);
+            let fd = p.files_done.load(Ordering::Relaxed);
+            let secs = t0.elapsed().as_secs_f64().max(1e-3);
+            // 用累计平均速度：网络盘一秒内可能只完成一个 16 MB 读，瞬时速度会在 0 和峰值之间跳
+            let speed = b as f64 / secs;
+            let cspeed = cb as f64 / secs;
+
+            // 解析已经结束、在归并写段：换个说法，别再重复 100% 的解析行
+            if p.phase.load(Ordering::Relaxed) == 1 {
+                eprintln!(
+                    "  ⏱ {} · 合并写段 · {} 段已解析 · {} 条记录 · 正在写字典/postings…",
+                    fmt_dur(secs),
+                    j,
+                    fmt_num(r)
+                );
+                continue;
+            }
+
+            let mut parts: Vec<String> = vec![format!("⏱ {}", fmt_dur(secs))];
+            if copy_files_total > 0 && cf < copy_files_total {
+                parts.push(format!(
+                    "拷贝 完成 {}/{} · {} / {} · 平均 {}",
+                    cf,
+                    copy_files_total,
+                    crate::stage::human_bytes(cb),
+                    crate::stage::human_bytes(copy_bytes_total),
+                    fmt_speed(cspeed)
+                ));
+            }
+            let pct = if total_bytes > 0 { b as f64 * 100.0 / total_bytes as f64 } else { 100.0 };
+            let mut parse_part = format!(
+                "解析 {}/{} 段 ({:.1}%) · {} / {} · 平均 {} · {} 条",
+                j,
+                total_jobs,
+                pct,
+                crate::stage::human_bytes(b),
+                crate::stage::human_bytes(total_bytes),
+                fmt_speed(speed),
+                fmt_num(r)
+            );
+            if fd > 0 {
+                parse_part.push_str(&format!(" · 完成 {}/{} 文件", fd, file_total));
+            }
+            if speed > 1.0 && b < total_bytes && secs > 5.0 {
+                let eta = (total_bytes - b) as f64 / speed;
+                if eta >= 1.0 {
+                    parse_part.push_str(&format!(" · 剩余约 {}", fmt_dur(eta)));
+                }
+            }
+            parts.push(parse_part);
+            eprintln!("  {}", parts.join(" · "));
+        }
+    });
+    let _prog_guard = ProgGuard(prog.clone(), Some(mon_handle));
+
     let slots: Vec<Slot> = (0..files.len()).map(|_| Slot::new()).collect();
     let remain: Vec<AtomicUsize> = (0..files.len())
         .map(|fi| AtomicUsize::new(jobs.iter().filter(|j| j.file == fi).count()))
@@ -1544,6 +1707,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         let files_ref = &files;
         let err_ref = &stage_err;
         let mb_ref = &stage_mb;
+        let prog_opt = Some(prog.clone());
         scope.spawn(move || {
             for fi in 0..files_ref.len() {
                 if !todo_ref[fi] {
@@ -1559,15 +1723,39 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     }
                 };
                 let dst = dir.path_for(fi, &files_ref[fi]);
-                match crate::stage::stage_one(&files_ref[fi], &dst) {
+                let fname = files_ref[fi]
+                    .file_name()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let want = fs::metadata(&files_ref[fi]).map(|m| m.len()).unwrap_or(0);
+                eprintln!(
+                    "  ↓ 拷贝 [{}/{}] {} · {}",
+                    fi + 1,
+                    files_ref.len(),
+                    fname,
+                    crate::stage::human_bytes(want)
+                );
+                let t_copy = std::time::Instant::now();
+                let on_copy = |n: u64| {
+                    if let Some(pr) = prog_opt.as_ref() {
+                        pr.copy_bytes.fetch_add(n, Ordering::Relaxed);
+                    }
+                };
+                match crate::stage::stage_one(&files_ref[fi], &dst, Some(&on_copy)) {
                     Ok(n) => {
                         mb_ref.fetch_add(n, Ordering::Relaxed);
+                        if let Some(pr) = prog_opt.as_ref() {
+                            pr.copy_files.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let secs = t_copy.elapsed().as_secs_f64().max(1e-3);
                         eprintln!(
-                            "  暂存 [{}/{}] {}  {}",
+                            "  ✓ 拷贝 [{}/{}] {} · {} · 用时 {} · {}",
                             fi + 1,
                             files_ref.len(),
-                            files_ref[fi].file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
-                            crate::stage::human_bytes(n)
+                            fname,
+                            crate::stage::human_bytes(n),
+                            fmt_dur(secs),
+                            fmt_speed(n as f64 / secs)
                         );
                         gate_ref.inc();
                         slots_ref[fi].set(Some(Arc::new(dst)));
@@ -1580,12 +1768,14 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             }
         });
 
+        let files_ref_len = files.len();
         for _ in 0..threads.max(1) {
             let tx = tx.clone();
             let next = &next;
             let slots_ref = &slots;
             let remain_ref = &remain;
             let gate_ref = &gate;
+            let prog_ref = prog.clone();
             scope.spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i >= jobs_ref.len() {
@@ -1614,13 +1804,18 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         Err(e) => eprintln!("  断点文件损坏，重新解析 {}: {e}", jf.display()),
                     }
                 }
+                let read_bytes = AtomicU64::new(0);
                 if !replayed {
                     // 解析器在几十 TB 的脏数据上难免碰到没覆盖的边界（切片越界、编码异常）。
                     // 一个字节的错误不能带走整轮 build：接住 panic，清掉这条分段里半成品，
                     // 记一笔跳过，剩下的文件继续跑。
+                    let on_bytes = |n: u64| {
+                        read_bytes.fetch_add(n, Ordering::Relaxed);
+                        prog_ref.bytes_done.fetch_add(n, Ordering::Relaxed);
+                    };
                     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if job.whole {
-                            rows_of(path, opts.format, &opts.pattern, &mut ents)
+                            rows_of(path, opts.format, &opts.pattern, &mut ents, Some(&on_bytes))
                         } else {
                             let plan = job.plan.as_ref().unwrap();
                             rows_of_range(path, plan, job.start, job.end, &mut ents)
@@ -1651,12 +1846,31 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         }
                     }
                 }
+                // 进度：这个分段已经读+解析完。流式读的字节数在读取时已经报过，这里只补差额
+                let job_len = job.end - job.start;
+                let reported = read_bytes.load(Ordering::Relaxed).min(job_len);
+                prog_ref.bytes_done.fetch_add(job_len - reported, Ordering::Relaxed);
+                prog_ref.jobs_done.fetch_add(1, Ordering::Relaxed);
+
                 // 这个文件的最后一个分段处理完 → 立刻删掉本地副本，给后面的文件腾地方
                 if remain_ref[job.file].fetch_sub(1, Ordering::SeqCst) == 1 {
                     if let Some(p) = slots_ref[job.file].take() {
                         let _ = fs::remove_file(&*p);
                         gate_ref.dec();
                     }
+                    let fd = prog_ref.files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let sz = jobs_ref
+                        .iter()
+                        .filter(|j| j.file == job.file)
+                        .map(|j| j.end - j.start)
+                        .sum::<u64>();
+                    eprintln!(
+                        "  ✓ 文件 {}/{} {} · {}",
+                        fd,
+                        files_ref_len,
+                        job.path.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
+                        crate::stage::human_bytes(sz)
+                    );
                 }
                 if tx.send((job.ord, ents, rows, err)).is_err() {
                     break;
@@ -1668,7 +1882,6 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         // 按段号顺序合并：段内记录号是局部的，这里统一加偏移，全局顺序与单线程完全一致
         let mut pending: BTreeMap<usize, (Vec<Ent>, usize)> = BTreeMap::new();
         let mut want = 0usize;
-        let mut report_at: u32 = 200_000;
         while want < jobs_ref.len() {
             let (ord, ents, rows, err) = match rx.recv() {
                 Ok(v) => v,
@@ -1710,16 +1923,23 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 if chunk.len() >= opts.chunk {
                     flush_chunk(&mut chunk, &mut runs)?;
                 }
-                if recno >= report_at {
-                    eprintln!("  解析中：{recno} 条记录");
-                    report_at = recno + 200_000;
-                }
+                prog.recs.store(recno as u64, Ordering::Relaxed);
                 want += 1;
             }
         }
         Ok(())
     })?;
+    prog.phase.store(1, Ordering::Relaxed);
+    let read_s = t_begin.elapsed().as_secs_f64().max(1e-3);
+    eprintln!(
+        "  ✓ 解析完成：{} 条记录 · {} · 用时 {} · 平均 {}",
+        fmt_num(recno as u64),
+        crate::stage::human_bytes(bytes_in),
+        fmt_dur(read_s),
+        fmt_speed(bytes_in as f64 / read_s)
+    );
     flush_chunk(&mut chunk, &mut runs)?;
+    eprintln!("  合并写段：{} 个 run · 请稍候…", runs.len());
     if runs.is_empty() {
         anyhow::bail!("没有解析出任何数据（检查 --format / --pattern）");
     }
@@ -2925,7 +3145,7 @@ mod tests {
         }
         fs::write(&p, s).unwrap();
         let mut ents: Vec<Ent> = Vec::new();
-        let rows = rows_of(&p, crate::parse::Format::Auto, &None, &mut ents).unwrap();
+        let rows = rows_of(&p, crate::parse::Format::Auto, &None, &mut ents, None).unwrap();
         assert_eq!(rows, 5, "小文件的行被吞了");
         assert!(ents.iter().all(|e| e.meta > 0), "每行都要带来源行号");
     }
@@ -2943,7 +3163,7 @@ mod tests {
         }
         fs::write(&p, s).unwrap();
         let mut ents: Vec<Ent> = Vec::new();
-        rows_of(&p, crate::parse::Format::Auto, &None, &mut ents).unwrap();
+        rows_of(&p, crate::parse::Format::Auto, &None, &mut ents, None).unwrap();
         let addrs: Vec<String> = ents
             .iter()
             .filter(|e| e.kind == Kind::Address as u8)

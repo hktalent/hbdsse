@@ -182,7 +182,7 @@ pub fn plan(files: &[PathBuf], mode: StageMode) -> Vec<bool> {
 }
 
 /// 拷一个文件（顺序大块读 + 8 MB 写缓冲）
-pub fn stage_one(src: &Path, dst: &Path) -> Result<u64> {
+pub fn stage_one(src: &Path, dst: &Path, on_bytes: Option<&dyn Fn(u64)>) -> Result<u64> {
     let mut r = File::open(src).with_context(|| format!("读不了 {}", src.display()))?;
     let f = File::create(dst).with_context(|| {
         format!(
@@ -200,6 +200,9 @@ pub fn stage_one(src: &Path, dst: &Path) -> Result<u64> {
         }
         w.write_all(&buf[..n])?;
         tot += n as u64;
+        if let Some(f) = on_bytes {
+            f(n as u64);
+        }
     }
     w.flush()?;
     Ok(tot)
@@ -237,7 +240,7 @@ mod tests {
         fs::write(&src, b"hello").unwrap();
         let stage = StageDir::new(Some(&d.join("st"))).unwrap();
         let dst = stage.path_for(3, &src);
-        assert_eq!(stage_one(&src, &dst).unwrap(), 5);
+        assert_eq!(stage_one(&src, &dst, None).unwrap(), 5);
         assert_eq!(fs::read(&dst).unwrap(), b"hello");
     }
 }

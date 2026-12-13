@@ -322,7 +322,7 @@ Requires a recent stable Rust toolchain (edition 2021, `cargo` 1.75+).
 ```bash
 git clone <this repo> pii-graph && cd pii-graph
 cargo build --release          # binary at ./target/release/pii-graph
-cargo test --release           # 14 unit tests
+cargo test --release           # 44 unit tests
 ```
 
 No C dependencies, no external services, one static binary.
@@ -351,6 +351,30 @@ No C dependencies, no external services, one static binary.
 ./target/release/pii-graph serve --db ./data/big-db --web ./web --port 8811
 open "http://127.0.0.1:8811/?q=赵六"
 ```
+
+### Live progress while building
+
+`build` prints one status line **every second**, so a multi-hour import on a network volume is never a black box:
+
+```
+  开始：791 个文件 · 935.4 GB · 16 线程
+  解析线程 16，任务 26662 段
+  ↓ 拷贝 [1/4] SI_10003.AC01.txt · 4.1 GB（网络卷 → 本地临时目录）
+  ⏱ 6s · 拷贝 完成 1/4 · 4.1 GB / 8.1 GB · 平均 355 MB/s · 解析 40/522 段 (7.7%) · 1.2 GB / 8.1 GB · 平均 96 MB/s · 1,240,000 条 · 完成 3/791 文件 · 剩余约 12m
+  ✓ 拷贝 [1/4] SI_10003.AC01.txt · 4.1 GB · 用时 12s
+  ✓ 文件 3/791 ETPS.GJJ_ONE_PERSON.txt · 1.7 GB
+  ✓ 解析完成：1,500,000 条记录 · 143.1 MB · 用时 9s · 平均 15.1 MB/s
+  合并写段：9 个 run · 请稍候…
+  ⏱ 10s · 合并写段 · 9 段已解析 · 1,500,000 条记录 · 正在写字典/postings…
+```
+
+What each part means:
+
+- **拷贝** — network-volume staging (`AHEAD = 4` files in flight). Shows how many files are done, bytes copied, and cumulative copy speed. Local input skips this part entirely.
+- **解析** — parse workers. Shows finished segments, percent of input bytes consumed, cumulative parse speed, records emitted, finished files, and ETA (shown only after 5 s and never as "0s").
+- **合并写段** — after parsing, runs are merged into the segment; the ticker switches wording and stops repeating "100%".
+- Sizes auto-scale (`KB / MB / GB / TB`), numbers use thousands separators, speeds are **cumulative averages** — a network read often completes a whole 16 MB block at once, so the instantaneous rate would swing between 0 and peak and look broken.
+- One line per second also means the log is greppable: `build ... | tee build.log` and later `grep '⏱' build.log | tail -1` shows where it stopped.
 
 ### v2 segment (recommended above a few GB)
 
