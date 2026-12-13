@@ -41,3 +41,13 @@ jobs:
           "$BIN" ingest --db ./ci-db --reset --input ./ci-sample --format auto
           "$BIN" stats --db ./ci-db
           "$BIN" query --db ./ci-db --q 赵六 | head -20
+
+  privacy:
+    name: privacy / no real PII
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 仓库里不能有真实手机号 / 身份证 / 个人路径
+        run: bash scripts/privacy-check.sh
