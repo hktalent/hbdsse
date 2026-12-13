@@ -2,6 +2,7 @@
 
 mod api;
 mod audit;
+mod auth;
 mod demo;
 mod graph;
 mod ingest;
@@ -171,6 +172,11 @@ enum Cmd {
         #[arg(long, default_value = "db")]
         db: PathBuf,
     },
+    /// 帐号管理：建帐号、改密码、授权可查询的数据类型
+    User {
+        #[command(subcommand)]
+        cmd: UserCmd,
+    },
     /// 看统计
     Stats {
         #[arg(long, default_value = "db")]
@@ -244,6 +250,56 @@ enum Cmd {
         flat: bool,
         #[arg(long, default_value = "PART.A01")]
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserCmd {
+    /// 新建普通帐号（必须指定允许查询的身份证 / 手机号）
+    Add {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        /// 帐号名
+        #[arg(long)]
+        user: String,
+        /// 密码；不填则交互式输入（不回显）
+        #[arg(long)]
+        password: Option<String>,
+        /// 允许查询的号码，逗号分隔，可带 idcard:/phone: 前缀，例如 "13900000001,110101199001011234"
+        #[arg(long)]
+        allow: String,
+    },
+    /// 修改密码
+    Passwd {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        #[arg(long)]
+        user: String,
+        /// 密码；不填则交互式输入（不回显）
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// 修改帐号允许查询的号码（整份覆盖）
+    Allow {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        #[arg(long)]
+        user: String,
+        /// 逗号分隔：身份证号 / 手机号，可带 idcard:/phone: 前缀
+        #[arg(long)]
+        allow: String,
+    },
+    /// 列出所有帐号
+    List {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+    },
+    /// 删除帐号
+    Del {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        #[arg(long)]
+        user: String,
     },
 }
 
@@ -382,6 +438,21 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Serve { db, web, port, seg, no_reload } => {
+            // 帐号文件放在库旁边，与导入进程互不影响
+            let (auth_store, init_pwd) = auth::AuthStore::load_or_init(&db)?;
+            if let Some(p) = &init_pwd {
+                println!();
+                println!("已创建管理员帐号：{}", auth::DEFAULT_ADMIN);
+                println!("初始密码：{p}");
+                println!(
+                    "请尽快修改：pii-graph user passwd --db {} --user {}",
+                    db.display(),
+                    auth::DEFAULT_ADMIN
+                );
+                println!("帐号文件：{}", auth_store.path().display());
+                println!();
+            }
+            let auth = std::sync::Arc::new(auth_store);
             // --seg 可以忘，但打开哪个库不能猜错：目录里有 CURRENT 就是段库
             let use_seg = seg || is_seg_dir(&db);
             let inner: std::sync::Arc<dyn store::GraphStore> = if use_seg {
@@ -429,7 +500,7 @@ fn main() -> Result<()> {
                 });
             }
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            rt.block_on(api::serve(st, db.clone(), web, port))?;
+            rt.block_on(api::serve(st, db.clone(), web, port, auth))?;
         }
         Cmd::Build {
             db,
@@ -561,6 +632,9 @@ fn main() -> Result<()> {
             }
             let _ = std::fs::remove_file(&pid_file);
         }
+        Cmd::User { cmd } => {
+            user_cmd(cmd)?;
+        }
         Cmd::Stats { db, seg } => {
             let v: serde_json::Value = if seg || is_seg_dir(&db) {
                 let s = seg_db::SegDb::open(&db)?;
@@ -654,6 +728,116 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 帐号管理命令行：改密码 / 建号 / 授权 / 列表 / 删除
+fn user_cmd(cmd: UserCmd) -> Result<()> {
+    match cmd {
+        UserCmd::Add { db, user, password, allow } => {
+            let (st, init) = auth::AuthStore::load_or_init(&db)?;
+            if let Some(p) = init {
+                println!("已创建管理员帐号 {}，初始密码：{p}", auth::DEFAULT_ADMIN);
+            }
+            let pwd = match password {
+                Some(p) => p,
+                None => prompt_new_password()?,
+            };
+            let allow = auth::parse_allow(&allow)?;
+            let u = st.create(user.trim(), &pwd, &allow)?;
+            println!("已创建帐号 {}（允许查询 {} 个号码）", u.name, u.allow.len());
+            for a in &u.allow {
+                println!("  {a}");
+            }
+            println!("帐号文件：{}", st.path().display());
+        }
+        UserCmd::Passwd { db, user, password } => {
+            let (st, init) = auth::AuthStore::load_or_init(&db)?;
+            if let Some(p) = init {
+                println!("已创建管理员帐号 {}，初始密码：{p}", auth::DEFAULT_ADMIN);
+            }
+            if !st.list().iter().any(|u| u.name == user) {
+                anyhow::bail!("帐号不存在：{user}");
+            }
+            let pwd = match password {
+                Some(p) => p,
+                None => prompt_new_password()?,
+            };
+            st.set_password(&user, &pwd)?;
+            println!("已修改 {user} 的密码（该帐号此前的登录会话已失效）");
+        }
+        UserCmd::Allow { db, user, allow } => {
+            let (st, init) = auth::AuthStore::load_or_init(&db)?;
+            if let Some(p) = init {
+                println!("已创建管理员帐号 {}，初始密码：{p}", auth::DEFAULT_ADMIN);
+            }
+            let allow = auth::parse_allow(&allow)?;
+            st.set_allow(&user, &allow)?;
+            println!("已更新 {user} 允许查询的号码（{} 个）：", allow.len());
+            for a in &allow {
+                println!("  {a}");
+            }
+        }
+        UserCmd::List { db } => {
+            let (st, init) = auth::AuthStore::load_or_init(&db)?;
+            if let Some(p) = init {
+                println!("已创建管理员帐号 {}，初始密码：{p}", auth::DEFAULT_ADMIN);
+            }
+            println!("帐号文件：{}", st.path().display());
+            println!("{:<16} {:<6} {:<12} {}", "帐号", "角色", "创建时间(UTC)", "允许查询的号码");
+            for u in st.list() {
+                let allow = if u.role == auth::ROLE_ADMIN {
+                    "全部".to_string()
+                } else {
+                    u.allow.join(",")
+                };
+                println!(
+                    "{:<16} {:<6} {:<12} {}",
+                    u.name,
+                    if u.role == auth::ROLE_ADMIN { "管理员" } else { "普通" },
+                    u.created,
+                    allow
+                );
+            }
+        }
+        UserCmd::Del { db, user } => {
+            let (st, _) = auth::AuthStore::load_or_init(&db)?;
+            st.remove(&user)?;
+            println!("已删除帐号：{user}");
+        }
+    }
+    Ok(())
+}
+
+fn prompt_new_password() -> Result<String> {
+    let a = read_password("新密码（至少 6 位）：")?;
+    let b = read_password("再输一次确认：")?;
+    if a != b {
+        anyhow::bail!("两次输入的密码不一致");
+    }
+    if a.chars().count() < 6 {
+        anyhow::bail!("密码至少 6 位");
+    }
+    Ok(a)
+}
+
+/// 交互式读密码：关闭终端回显，读完恢复
+fn read_password(prompt: &str) -> Result<String> {
+    use std::io::Write;
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let _ = std::process::Command::new("stty")
+        .arg("-echo")
+        .stderr(std::process::Stdio::null())
+        .status();
+    let mut line = String::new();
+    let r = std::io::stdin().read_line(&mut line);
+    let _ = std::process::Command::new("stty")
+        .arg("echo")
+        .stderr(std::process::Stdio::null())
+        .status();
+    println!();
+    r?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 const BKV: redb::TableDefinition<[u8; 8], &[u8]> = redb::TableDefinition::new("kv");

@@ -8,11 +8,14 @@
   :root{
     --bg:#0b0f14; --panel:#111722cc; --line:#1f2937; --fg:#e5edf5; --dim:#8b9bb0;
     --name:#4f9dff; --phone:#33c48d; --idcard:#f0a23b; --addr:#b07cff; --postal:#8892a6; --agent:#ff6b8b;
+    /* 顶栏 / 页脚是 fixed 浮层，高度由 footer.js 实测后写回这两个变量 */
+    --header-h:52px; --footer-h:42px;
   }
   *{box-sizing:border-box}
   html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);
     font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;overflow:hidden}
-  #app{display:grid;grid-template-columns:240px minmax(0,1fr) 300px;grid-template-rows:52px minmax(0,1fr);height:100%;
+  #app{display:grid;grid-template-columns:240px minmax(0,1fr) 300px;grid-template-rows:minmax(0,1fr);height:100%;
+    padding-top:var(--header-h);padding-bottom:var(--footer-h);
     transition:grid-template-columns .18s ease}
   /* 左右两栏默认收起：画布吃满屏幕，需要时点顶栏按钮或按 [ / ] 展开 */
   #app.hide-left{grid-template-columns:0 minmax(0,1fr) 300px}
@@ -20,9 +23,10 @@
   #app.hide-right{grid-template-columns:240px minmax(0,1fr) 0}
   #app.hide-right #right{display:none}
   #app.hide-left.hide-right{grid-template-columns:0 minmax(0,1fr) 0}
-  @media (max-width:820px){.stats{display:none}}
-  header{grid-column:1/4;grid-row:1;display:flex;align-items:center;gap:14px;padding:0 16px;
-    border-bottom:1px solid var(--line);background:#0e1420}
+  @media (max-width:820px){.stats{display:none}footer.site-footer{padding:6px 10px;font-size:11px}}
+  header{position:fixed;inset:0 0 auto 0;z-index:30;min-height:52px;display:flex;align-items:center;gap:14px;padding:0 16px;
+    border-bottom:1px solid var(--line);background:#0e1420f2;
+    backdrop-filter:saturate(150%) blur(10px);-webkit-backdrop-filter:saturate(150%) blur(10px)}
   .brand{font-weight:700;letter-spacing:.5px;color:#cfe3ff}
   .brand span{color:var(--name)}
   #q{flex:1;max-width:460px;height:32px;border-radius:8px;border:1px solid var(--line);
@@ -37,9 +41,9 @@
   button.tgl.on{background:#1b2f4d;border-color:#2f6fbf;color:#dbeaff}
   button.tgl.on::after{background:#4f9dff}
   .stats{margin-left:auto;color:var(--dim);font-variant-numeric:tabular-nums}
-  #left{grid-column:1;grid-row:2}
-  #stage{grid-column:2;grid-row:2}
-  #right{grid-column:3;grid-row:2}
+  #left{grid-column:1;grid-row:1}
+  #stage{grid-column:2;grid-row:1}
+  #right{grid-column:3;grid-row:1}
   aside{overflow:auto;padding:12px;background:#0d131c;border-right:1px solid var(--line);min-width:0}
   #right{border-right:none;border-left:1px solid var(--line)}
   .sec{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:1px;margin:14px 0 8px}
@@ -70,6 +74,49 @@
   .grp{color:var(--dim);font-size:11px;margin:10px 0 4px}
   .bar{height:4px;background:#182234;border-radius:2px;overflow:hidden;margin-top:6px}
   .bar i{display:block;height:100%;background:linear-gradient(90deg,#2f6fbf,#4f9dff)}
+  /* 固定页脚：公共站点链接由 footer.js 填充，右侧是本站自有链接 */
+  footer.site-footer{position:fixed;inset:auto 0 0 0;z-index:30;min-height:42px;display:flex;align-items:center;gap:12px;
+    flex-wrap:wrap;padding:7px 16px;border-top:1px solid var(--line);background:#0e1420f2;
+    backdrop-filter:saturate(150%) blur(10px);-webkit-backdrop-filter:saturate(150%) blur(10px);font-size:12px}
+  .foot-links{display:flex;align-items:center;flex-wrap:wrap;margin-right:auto}
+  .foot-links a{color:var(--dim);padding:2px 9px;border-radius:999px;text-decoration:none;transition:color .15s,background .15s}
+  .foot-links a:hover{color:#dbeaff;background:#1b2f4d}
+  .foot-extras{display:flex;align-items:center;gap:10px}
+  .foot-extras a{color:var(--dim);text-decoration:none}
+  .foot-extras a:hover{color:#dbeaff}
+  /* 登录遮罩 / 帐号管理弹窗 */
+  .mask{position:fixed;inset:0;z-index:100;display:flex;align-items:center;justify-content:center;
+    background:#05080ced;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}
+  .mask[hidden]{display:none}
+  .login-card{width:min(92vw,360px);background:#0f1622;border:1px solid var(--line);border-radius:14px;
+    padding:22px;box-shadow:0 24px 70px #000c}
+  .login-card h2{margin:0 0 4px;font-size:16px;color:#cfe3ff}
+  .login-card p{margin:0 0 16px;color:var(--dim);font-size:12px}
+  .field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+  .field label{color:var(--dim);font-size:12px}
+  .field input,.adduser input{height:34px;border-radius:8px;border:1px solid var(--line);background:#0a1018;
+    color:var(--fg);padding:0 10px;outline:none}
+  .field input:focus,.adduser input:focus{border-color:#2f6fbf;box-shadow:0 0 0 3px #2f6fbf22}
+  .btn-primary{width:100%;height:36px;background:#1b3f6b;border-color:#2f6fbf;color:#eaf3ff}
+  .err{color:#ff8fa3;font-size:12px;min-height:16px;margin-bottom:8px}
+  .userbox{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:12px;white-space:nowrap}
+  .userbox .who{color:#cfe3ff;font-weight:600}
+  .userbox button{padding:4px 8px;font-size:12px}
+  .panel-card{width:min(94vw,760px);max-height:88vh;display:flex;flex-direction:column;background:#0f1622;
+    border:1px solid var(--line);border-radius:14px;box-shadow:0 24px 70px #000c;overflow:hidden}
+  .panel-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid var(--line)}
+  .panel-head b{color:#cfe3ff}
+  .panel-head button{padding:2px 10px}
+  .panel-body{padding:14px 16px;overflow:auto}
+  .adduser{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px}
+  .adduser input{width:150px}
+  table.users{width:100%;border-collapse:collapse;font-size:12px}
+  table.users th{color:var(--dim);font-weight:400;text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}
+  table.users td{padding:8px 6px;border-bottom:1px dashed #1a2331;vertical-align:middle}
+  table.users td.ops{white-space:nowrap;text-align:right}
+  table.users td.ops button{padding:3px 8px;font-size:11px;margin-left:6px}
+  table.users .role{color:#ffd166}
+  table.users .k{color:#8fd0ff}
 </style>
 </head>
 <body>
@@ -82,6 +129,7 @@
     <button id="tglLeft" class="tgl" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
     <button id="tglRight" class="tgl" title="显示/隐藏右栏：节点详情（快捷键 ]）">详情 ◨</button>
     <div class="stats" id="stats">加载中…</div>
+    <div class="userbox" id="userbox"></div>
   </header>
 
   <aside id="left">
@@ -113,6 +161,42 @@
   </aside>
 </div>
 
+<!-- 固定页脚：公共链接由 footer.js 统一生成，内容来自 site-links/links.json -->
+<footer class="site-footer">
+  <div id="foot-links" class="foot-links"></div>
+</footer>
+
+<!-- 登录遮罩：未登录时只显示这里，查询接口在服务端也会返回 401 -->
+<div id="loginMask" class="mask" hidden>
+  <form class="login-card" id="loginForm">
+    <h2>HBDSSE · 登录</h2>
+    <p>仅可查询管理员授权的身份证 / 手机号</p>
+    <div class="field"><label for="lgUser">帐号</label>
+      <input id="lgUser" autocomplete="username" required /></div>
+    <div class="field"><label for="lgPass">密码</label>
+      <input id="lgPass" type="password" autocomplete="current-password" required /></div>
+    <div class="err" id="lgErr"></div>
+    <button class="btn-primary" type="submit">登录</button>
+  </form>
+</div>
+
+<!-- 管理员：帐号管理 -->
+<div id="usersMask" class="mask" hidden>
+  <div class="panel-card">
+    <div class="panel-head"><b>帐号管理</b><button id="usersClose" title="关闭">×</button></div>
+    <div class="panel-body">
+      <form class="adduser" id="addUserForm">
+        <input id="nuName" placeholder="新帐号名" autocomplete="off" required />
+        <input id="nuPass" type="password" placeholder="密码（至少 6 位）" autocomplete="new-password" required />
+        <input id="nuAllow" style="flex:1;min-width:300px" placeholder="允许查询的号码：身份证 / 手机号，逗号分隔" autocomplete="off" required />
+        <button type="submit">添加帐号</button>
+      </form>
+      <div class="err" id="usersErr"></div>
+      <div id="usersList"></div>
+    </div>
+  </div>
+</div>
+
 <script>
 const KIND = {
   name:    {color:'#4f9dff', label:'姓名',   icon:'💙'},
@@ -123,6 +207,8 @@ const KIND = {
   agent:   {color:'#ff6b8b', label:'经办人', icon:'⛄'},
 };
 const MAX_LEVEL = 3;
+/* 当前登录帐号：{name, role, allow}；未登录时为 null */
+let ME = null;
 
 /* ---------- 左右栏：默认隐藏，可切换，记住选择 ---------- */
 const PANEL_KEY = 'pii.panels';
@@ -445,15 +531,55 @@ function mergeGraph(g){
 /* ---------- API ---------- */
 async function api(path){
   const r = await fetch(path);
+  if (r.status === 401){ showLogin(); throw new Error('未登录或登录已过期'); }
   if (!r.ok) throw new Error(await r.text());
   return r.json();
 }
 
+/* POST / DELETE：统一处理 JSON 与错误信息 */
+async function jpost(path, body, method){
+  const r = await fetch(path, {
+    method: method || 'POST',
+    headers: body ? {'content-type': 'application/json'} : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (r.status === 401){ showLogin(); throw new Error('未登录或登录已过期'); }
+  const d = await r.json().catch(()=>({}));
+  if (!r.ok) throw new Error(d.error || ('请求失败 ' + r.status));
+  return d;
+}
+
+/* 清空画布与两侧面板：查询为空、查询无命中、切换库时都走这里，
+   否则上一次的节点还留在 canvas 上，看起来像"查到了" */
+function clearGraph(){
+  state.nodes.clear();
+  state.edges = [];
+  state.edgeSet.clear();
+  state.selected = null;
+  state.drag = null;
+  state.panning = null;
+  state.hover = null;
+  simLeft = 0;              // 停掉残留的力导向帧，避免继续画旧数据
+  autoFit = false;
+  state.fitted = false;
+  document.getElementById('hits').innerHTML =
+    '<div style="color:var(--dim)">输入关键词开始</div>';
+  document.getElementById('detail').innerHTML =
+    '<div style="color:var(--dim)">点一个节点看它的统计与邻居</div>';
+  document.getElementById('tip').style.display = 'none';
+  document.getElementById('hint').style.display = 'block';
+  document.getElementById('hint').innerHTML =
+    '<b>输入姓名 / 身份证 / 电话 / 地址</b>同名多少人、关联哪些电话/地址/身份证，再逐层点开';
+  document.getElementById('zoomhud').textContent =
+    `节点 0 · 边 0 · ${Math.round(state.view.k*100)}%`;
+  draw();
+}
+
 async function doSearch(kw){
   if (!kw.trim()) return;
-  state.nodes.clear(); state.edges = []; state.edgeSet.clear(); state.selected = null;
+  clearGraph();
   const g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40`);
-  if (!g.nodes.length){ toastEmpty(kw); return; }
+  if (!g.nodes.length){ clearGraph(); toastEmpty(kw); return; }
   mergeGraph(g);
   const seed = g.nodes.find(n => n.level === 0) || g.nodes[0];
   state.selected = seed.id;
@@ -690,7 +816,7 @@ function fitNode(n){
 function renderLegend(){
   const el = document.getElementById('legend');
   el.innerHTML = Object.entries(KIND).map(([k,v])=>
-    `<div class="li" data-k="${k}">${shapeSVG(k, v.color, 14)}${v.label}</div>`).join('');
+    `<div class="li${state.hiddenKinds.has(k)?' off':''}" data-k="${k}">${shapeSVG(k, v.color, 14)}${v.label}</div>`).join('');
   el.querySelectorAll('.li').forEach(li=>{
     li.onclick = ()=>{
       const k = li.dataset.k;
@@ -703,27 +829,175 @@ function renderLegend(){
 
 window.__pii = { state, doSearch, expand, selectNode, fitView, draw, copyText, togglePanel, panels };
 
-document.getElementById('go').onclick = ()=> doSearch(document.getElementById('q').value);
-document.getElementById('q').addEventListener('keydown', e=>{ if (e.key==='Enter') doSearch(e.target.value); });
-document.getElementById('fit').onclick = fitView;
-document.getElementById('tglLeft').onclick = ()=> togglePanel('left');
-document.getElementById('tglRight').onclick = ()=> togglePanel('right');
-addEventListener('keydown', ev=>{
-  const typing = /^(INPUT|TEXTAREA)$/.test((ev.target.tagName||''));
-  if (typing) return;
-  if (ev.key === '['){ togglePanel('left'); }
-  if (ev.key === ']'){ togglePanel('right'); }
+/* ---------- 登录 / 退出 ---------- */
+function showLogin(){
+  const m = document.getElementById('loginMask');
+  m.hidden = false;
+  document.getElementById('lgPass').value = '';
+  document.getElementById('lgErr').textContent = '';
+  setTimeout(()=>document.getElementById('lgUser').focus(), 30);
+}
+function hideLogin(){ document.getElementById('loginMask').hidden = true; }
+
+document.getElementById('loginForm').addEventListener('submit', async ev=>{
+  ev.preventDefault();
+  const err = document.getElementById('lgErr');
+  const btn = ev.target.querySelector('button[type=submit]');
+  err.textContent = '';
+  btn.disabled = true;
+  try{
+    await jpost('/api/login', {
+      name: document.getElementById('lgUser').value.trim(),
+      password: document.getElementById('lgPass').value,
+    });
+    hideLogin();
+    // 登录后整页重载：权限、统计、图例一次性按新帐号初始化，避免残留上一位用户的状态
+    location.reload();
+  }catch(e){
+    err.textContent = e.message;
+    btn.disabled = false;
+  }
 });
 
-(async () => {
-  applyPanels();
-  renderLegend();
-  resize();
+function renderUserbox(){
+  const box = document.getElementById('userbox');
+  if (!ME) return;
+  const admin = ME.role === 'admin';
+  const n = (ME.allow || []).length;
+  box.innerHTML = `<span class="who">${esc(ME.name)}</span><span>${admin?'管理员':`授权 ${n} 个号码`}</span>` +
+    (admin ? '<button id="btnUsers" title="帐号管理">帐号</button>' : '') +
+    '<button id="btnLogout" title="退出登录">退出</button>';
+  const bu = document.getElementById('btnUsers');
+  if (bu) bu.onclick = openUsers;
+  document.getElementById('btnLogout').onclick = async ()=>{
+    try{ await jpost('/api/logout'); }catch(e){}
+    location.reload();
+  };
+}
+
+/* ---------- 管理员：帐号管理 ---------- */
+let USER_CACHE = {};
+
+function openUsers(){
+  document.getElementById('usersMask').hidden = false;
+  document.getElementById('usersErr').textContent = '';
+  loadUsers();
+}
+
+document.getElementById('usersClose').onclick = ()=>{ document.getElementById('usersMask').hidden = true; };
+document.getElementById('usersMask').addEventListener('click', ev=>{
+  if (ev.target.id === 'usersMask') ev.currentTarget.hidden = true;
+});
+
+async function loadUsers(){
+  const el = document.getElementById('usersList');
+  el.textContent = '加载中…';
+  try{
+    const d = await api('/api/users');
+    const users = d.users || [];
+    USER_CACHE = {};
+    for (const u of users) USER_CACHE[u.name] = (u.allow||[]).join(',');
+    el.innerHTML = `<table class="users"><thead><tr><th>帐号</th><th>角色</th><th>允许查询的号码</th><th>创建时间(UTC)</th><th></th></tr></thead><tbody>` +
+      users.map(u=>`<tr>
+        <td>${esc(u.name)}</td>
+        <td class="${u.role==='admin'?'role':''}">${u.role==='admin'?'管理员':'普通'}</td>
+        <td class="k">${u.role==='admin'?'全部':esc((u.allow||[]).join(' , '))}</td>
+        <td>${esc(u.created||'')}</td>
+        <td class="ops">
+          <button data-act="pwd" data-name="${esc(u.name)}">改密码</button>
+          ${u.role==='admin'?'':`<button data-act="allow" data-name="${esc(u.name)}">改授权</button>`}
+          ${u.role==='admin'?'':`<button data-act="del" data-name="${esc(u.name)}">删除</button>`}
+        </td></tr>`).join('') + '</tbody></table>';
+    el.querySelectorAll('button[data-act]').forEach(b=>{
+      b.onclick = ()=> userAction(b.dataset.act, b.dataset.name);
+    });
+  }catch(e){ el.textContent = '加载失败：' + e.message; }
+}
+
+async function userAction(act, name){
+  const err = document.getElementById('usersErr');
+  err.textContent = '';
+  try{
+    if (act === 'pwd'){
+      const p = prompt(`为 ${name} 设置新密码（至少 6 位）`);
+      if (!p) return;
+      await jpost(`/api/users/${encodeURIComponent(name)}/password`, {password: p});
+      flash(`已修改 ${name} 的密码`);
+    } else if (act === 'del'){
+      if (!confirm(`删除帐号 ${name}？`)) return;
+      await jpost(`/api/users/${encodeURIComponent(name)}`, null, 'DELETE');
+      flash(`已删除 ${name}`);
+    } else if (act === 'allow'){
+      const p = prompt(`允许 ${name} 查询的号码（身份证 / 手机号，逗号分隔）`, USER_CACHE[name] || '');
+      if (!p) return;
+      const allow = p.split(/[,，\s]+/).filter(Boolean);
+      await jpost(`/api/users/${encodeURIComponent(name)}/allow`, {allow});
+      flash(`已更新 ${name} 的授权`);
+    }
+    loadUsers();
+  }catch(e){ err.textContent = e.message; }
+}
+
+document.getElementById('addUserForm').addEventListener('submit', async ev=>{
+  ev.preventDefault();
+  const err = document.getElementById('usersErr');
+  err.textContent = '';
+  const name = document.getElementById('nuName').value.trim();
+  const password = document.getElementById('nuPass').value;
+  const allow = document.getElementById('nuAllow').value.split(/[,，\s]+/).filter(Boolean);
+  if (!allow.length){ err.textContent = '请填写至少一个允许查询的身份证号或手机号'; return; }
+  try{
+    await jpost('/api/users', {name, password, allow});
+    document.getElementById('nuName').value = '';
+    document.getElementById('nuPass').value = '';
+    document.getElementById('nuAllow').value = '';
+    flash(`已添加帐号 ${name}`);
+    loadUsers();
+  }catch(e){ err.textContent = e.message; }
+});
+
+/* ---------- 启动 ---------- */
+async function loadStats(){
+  const el = document.getElementById('stats');
   try{
     const s = await api('/api/stats');
     const per = Object.entries(s.per_kind||{}).map(([k,v])=>`${KIND[k]?.label||k} ${fmt(v)}`).join(' · ');
-    document.getElementById('stats').innerHTML = `记录 ${fmt(s.records)} · 节点 ${fmt(s.nodes)} · 边 ${fmt(s.edges)}<br><span style="font-size:11px">${per}</span>`;
-  }catch(e){ document.getElementById('stats').textContent = '统计加载失败'; }
+    if (s.restricted){
+      const n = (s.allow||[]).length;
+      el.innerHTML = `仅可查询授权号码<br><span style="font-size:11px">共 ${n} 个（身份证 / 手机号）</span>`;
+    } else {
+      el.innerHTML = `记录 ${fmt(s.records)} · 节点 ${fmt(s.nodes)} · 边 ${fmt(s.edges)}<br><span style="font-size:11px">${per}</span>`;
+    }
+  }catch(e){ el.textContent = '统计加载失败'; }
+}
+
+let APP_STARTED = false;
+async function startApp(){
+  if (APP_STARTED) return;
+  APP_STARTED = true;
+
+  applyPanels();
+  renderLegend();
+  renderUserbox();
+  resize();
+  loadStats();
+  if (ME.role !== 'admin'){
+    document.getElementById('hint').innerHTML =
+      '<b>输入被授权的号码</b>只能查询管理员指定的身份证 / 手机号（需完整号码）';
+  }
+
+  document.getElementById('go').onclick = ()=> doSearch(document.getElementById('q').value);
+  document.getElementById('q').addEventListener('keydown', e=>{ if (e.key==='Enter') doSearch(e.target.value); });
+  document.getElementById('fit').onclick = fitView;
+  document.getElementById('tglLeft').onclick = ()=> togglePanel('left');
+  document.getElementById('tglRight').onclick = ()=> togglePanel('right');
+  addEventListener('keydown', ev=>{
+    const typing = /^(INPUT|TEXTAREA)$/.test((ev.target.tagName||''));
+    if (typing) return;
+    if (ev.key === '['){ togglePanel('left'); }
+    if (ev.key === ']'){ togglePanel('right'); }
+  });
+
   const p = new URLSearchParams(location.search);
   // ?panels=left,right / ?panels=1 直接带着面板打开（方便分享带上下文的链接）
   const pv = (p.get('panels') || '').trim();
@@ -746,7 +1020,20 @@ addEventListener('keydown', ev=>{
       if (kid) { await expand(kid.id); await new Promise(r => setTimeout(r, 350)); }
     }
   }
+}
+
+(async () => {
+  try{
+    const r = await fetch('/api/me');
+    if (!r.ok) throw new Error('未登录');
+    ME = await r.json();
+  }catch(e){
+    showLogin();
+    return;
+  }
+  startApp();
 })();
 </script>
+<script src="./footer.js?v=20261127b" charset="utf-8"></script>
 </body>
 </html>

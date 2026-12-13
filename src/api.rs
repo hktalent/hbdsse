@@ -1,4 +1,4 @@
-//! HTTP API + 静态前端
+//! HTTP API + 静态前端 + 登录鉴权（按指定号码授权）
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6,14 +6,17 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::http::header::{COOKIE, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::json;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::auth::{self, AuthStore, Session};
 use crate::graph::{self, hex, unhex};
 use crate::model::Kind;
 use crate::store::GraphStore;
@@ -21,6 +24,7 @@ use crate::store::GraphStore;
 pub struct AppState {
     /// 可热切换：build 换代后，后台线程直接换掉这里面的 Arc，旧文件句柄自然退役
     pub store: Arc<std::sync::RwLock<Arc<dyn GraphStore>>>,
+    pub auth: Arc<AuthStore>,
 }
 
 pub async fn serve(
@@ -28,14 +32,22 @@ pub async fn serve(
     db_path: PathBuf,
     web_dir: PathBuf,
     port: u16,
+    auth: Arc<AuthStore>,
 ) -> Result<()> {
-    let state = Arc::new(AppState { store });
+    let state = Arc::new(AppState { store, auth });
 
     let index = web_dir.join("index.html");
     let static_srv = ServeDir::new(&web_dir).not_found_service(ServeFile::new(index));
 
     let app = Router::new()
         .route("/api/health", get(health))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/me", get(me))
+        .route("/api/users", get(users_list).post(user_create))
+        .route("/api/users/{name}", delete(user_delete))
+        .route("/api/users/{name}/password", post(user_password))
+        .route("/api/users/{name}/allow", post(user_allow))
         .route("/api/stats", get(stats))
         .route("/api/search", get(search))
         .route("/api/graph", get(graph_handler))
@@ -103,7 +115,215 @@ async fn health() -> impl IntoResponse {
     Json(json!({"ok": true, "service": "pii-graph"}))
 }
 
-async fn stats(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+/* ---------------- 会话与权限 ---------------- */
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(COOKIE)?.to_str().ok()?;
+    let prefix = format!("{}=", auth::COOKIE_NAME);
+    for part in raw.split(';') {
+        let p = part.trim();
+        if let Some(v) = p.strip_prefix(prefix.as_str()) {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn session_of(st: &AppState, headers: &HeaderMap) -> Option<(String, Session)> {
+    let token = cookie_token(headers)?;
+    let sess = st.auth.session(&token)?;
+    Some((token, sess))
+}
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({"error": "未登录或登录已过期"}))).into_response()
+}
+
+fn forbidden(msg: &str) -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({"error": msg}))).into_response()
+}
+
+fn bad_request(msg: impl Into<String>) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": msg.into()}))).into_response()
+}
+
+fn session_cookie(token: &str) -> HeaderValue {
+    let v = format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200",
+        auth::COOKIE_NAME,
+        token
+    );
+    HeaderValue::from_str(&v).expect("cookie 头合法")
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    #[serde(alias = "username")]
+    name: String,
+    password: String,
+}
+
+async fn login(State(st): State<Arc<AppState>>, Json(req): Json<LoginReq>) -> Response {
+    let name = req.name.trim();
+    match st.auth.login(name, &req.password) {
+        Ok(Some((token, sess))) => {
+            let mut resp = Json(json!({
+                "name": sess.name,
+                "role": sess.role,
+                "allow": sess.allow,
+            }))
+            .into_response();
+            resp.headers_mut().insert(SET_COOKIE, session_cookie(&token));
+            resp
+        }
+        Ok(None) => {
+            // 失败也等一下，避免用高速枚举猜密码
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            (StatusCode::UNAUTHORIZED, Json(json!({"error": "帐号或密码错误"}))).into_response()
+        }
+        Err(e) => bad_request(e.to_string()),
+    }
+}
+
+async fn logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(token) = cookie_token(&headers) {
+        st.auth.logout(&token);
+    }
+    let mut resp = Json(json!({"ok": true})).into_response();
+    let clear = format!("{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0", auth::COOKIE_NAME);
+    if let Ok(v) = HeaderValue::from_str(&clear) {
+        resp.headers_mut().insert(SET_COOKIE, v);
+    }
+    resp
+}
+
+async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match session_of(&st, &headers) {
+        Some((_, sess)) => Json(json!({
+            "name": sess.name,
+            "role": sess.role,
+            "allow": sess.allow,
+        }))
+        .into_response(),
+        None => unauthorized(),
+    }
+}
+
+/* ---------------- 帐号管理（仅管理员） ---------------- */
+
+fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<Session, Response> {
+    match session_of(st, headers) {
+        None => Err(unauthorized()),
+        Some((_, s)) if !s.is_admin() => Err(forbidden("只有管理员可以管理帐号")),
+        Some((_, s)) => Ok(s),
+    }
+}
+
+async fn users_list(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&st, &headers) {
+        return r;
+    }
+    Json(json!({"users": st.auth.list()})).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateReq {
+    name: String,
+    password: String,
+    /// 允许查询的号码，可带 idcard:/phone: 前缀
+    #[serde(default)]
+    allow: Vec<String>,
+}
+
+async fn user_create(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<CreateReq>) -> Response {
+    if let Err(r) = require_admin(&st, &headers) {
+        return r;
+    }
+    let allow = match auth::parse_allow(&req.allow.join(",")) {
+        Ok(a) => a,
+        Err(e) => return bad_request(e.to_string()),
+    };
+    match st.auth.create(req.name.trim(), &req.password, &allow) {
+        Ok(u) => Json(json!({"ok": true, "user": u})).into_response(),
+        Err(e) => bad_request(e.to_string()),
+    }
+}
+
+async fn user_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers) {
+        return r;
+    }
+    match st.auth.remove(&name) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => bad_request(e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PasswordReq {
+    password: String,
+}
+
+async fn user_password(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<PasswordReq>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers) {
+        return r;
+    }
+    match st.auth.set_password(&name, &req.password) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => bad_request(e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AllowReq {
+    allow: Vec<String>,
+}
+
+async fn user_allow(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<AllowReq>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers) {
+        return r;
+    }
+    let allow = match auth::parse_allow(&req.allow.join(",")) {
+        Ok(a) => a,
+        Err(e) => return bad_request(e.to_string()),
+    };
+    match st.auth.set_allow(&name, &allow) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => bad_request(e.to_string()),
+    }
+}
+
+/* ---------------- 查询接口（需登录；普通帐号仅限授权号码） ---------------- */
+
+fn err(e: anyhow::Error) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+}
+
+async fn stats(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (_, sess) = match session_of(&st, &headers) {
+        Some(v) => v,
+        None => return unauthorized(),
+    };
+    if !sess.is_admin() {
+        // 普通帐号看不到全库规模，只回自己的授权号码
+        return Json(json!({"restricted": true, "allow": sess.allow})).into_response();
+    }
     let s = st.store.read().unwrap().clone();
     match tokio::task::spawn_blocking(move || s.stats()).await {
         Ok(Ok(v)) => Json(v).into_response(),
@@ -112,35 +332,81 @@ async fn stats(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
-fn err(e: anyhow::Error) -> axum::response::Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
-}
-
 async fn search(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
+    let (token, sess) = match session_of(&st, &headers) {
+        Some(v) => v,
+        None => return unauthorized(),
+    };
     let kw = q.get("q").cloned().unwrap_or_default();
     if kw.trim().is_empty() {
         return Json(json!({"nodes": []})).into_response();
     }
-    let kind = q.get("kind").and_then(|k| Kind::from_str_opt(k));
     let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
+
+    let allow = sess.allow.clone();
+    let admin = sess.is_admin();
     let s = st.store.read().unwrap().clone();
-    match tokio::task::spawn_blocking(move || graph::search(&*s, &kw, kind, limit)).await {
-        Ok(Ok(nodes)) => Json(json!({"nodes": nodes})).into_response(),
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<graph::NodeView>> {
+        if admin {
+            let kind = q.get("kind").and_then(|k| Kind::from_str_opt(k));
+            return graph::search(&*s, &kw, kind, limit);
+        }
+        Ok(search_allowed(&*s, &allow, &kw, limit)?)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(nodes)) => {
+            if !admin {
+                grant_nodes(&st, &token, &nodes);
+            }
+            Json(json!({"nodes": nodes})).into_response()
+        }
         Ok(Err(e)) => err(e),
         Err(e) => err(anyhow::anyhow!(e)),
+    }
+}
+
+/// 普通帐号：只有查询词精确等于授权号码时才返回该号码对应的节点
+fn search_allowed(
+    s: &dyn GraphStore,
+    allow: &[String],
+    kw: &str,
+    limit: usize,
+) -> Result<Vec<graph::NodeView>> {
+    let mut out: Vec<graph::NodeView> = Vec::new();
+    for (kind, value) in auth::matching_allow(allow, kw) {
+        for n in graph::search(s, &value, Some(kind), limit)? {
+            if !out.iter().any(|x| x.id == n.id) {
+                out.push(n);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn grant_nodes(st: &AppState, token: &str, nodes: &[graph::NodeView]) {
+    let ids: Vec<u64> = nodes.iter().filter_map(|n| unhex(&n.id)).collect();
+    if !ids.is_empty() {
+        st.auth.grant_nodes(token, &ids);
     }
 }
 
 /// /api/graph?q=赵六&depth=3&fanout=30  或  /api/graph?seed=<hex>&depth=1
 async fn graph_handler(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
+    let (token, sess) = match session_of(&st, &headers) {
+        Some(v) => v,
+        None => return unauthorized(),
+    };
     // 首屏只给两层（中心 + 一层邻居）：搜索一律 depth=1，展开靠用户逐次点击。
-    // 服务端强制，避免旧版前端传 depth=2/3 一上来就画三层。
     let is_search = q.get("seed").is_none();
     let depth: u32 = if is_search {
         1
@@ -149,36 +415,77 @@ async fn graph_handler(
     };
     let fanout: usize = q.get("fanout").and_then(|v| v.parse().ok()).unwrap_or(30).clamp(1, 500);
 
-    let s = st.store.read().unwrap().clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
-        let mut seeds: Vec<u64> = Vec::new();
-        if let Some(seed) = q.get("seed") {
-            if let Some(id) = unhex(seed) {
+    let mut seeds: Vec<u64> = Vec::new();
+    if let Some(seed) = q.get("seed") {
+        match unhex(seed) {
+            None => return bad_request("bad id"),
+            Some(id) => {
+                // 普通帐号只能展开自己已经看到过的节点
+                if !sess.is_admin() && !st.auth.can_access(&token, id) {
+                    return forbidden("无权访问该节点");
+                }
                 seeds.push(id);
             }
         }
-        if seeds.is_empty() {
-            let kw = q.get("q").cloned().unwrap_or_default();
-            if kw.trim().is_empty() {
-                return Ok(json!({"nodes": [], "edges": [], "truncated": false}));
+    }
+
+    if seeds.is_empty() {
+        let kw = q.get("q").cloned().unwrap_or_default();
+        if kw.trim().is_empty() {
+            return Json(json!({"nodes": [], "edges": [], "truncated": false})).into_response();
+        }
+        let allow = sess.allow.clone();
+        let admin = sess.is_admin();
+        let s = st.store.read().unwrap().clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<Vec<graph::NodeView>> {
+            if admin {
+                graph::search(&*s, &kw, None, 8)
+            } else {
+                search_allowed(&*s, &allow, &kw, 8)
             }
-            let hits = graph::search(&*s, &kw, None, 8)?;
-            for h in hits {
-                if let Some(id) = unhex(&h.id) {
-                    seeds.push(id);
+        })
+        .await;
+        match res {
+            Ok(Ok(hits)) => {
+                if !admin {
+                    grant_nodes(&st, &token, &hits);
+                }
+                for h in hits {
+                    if let Some(id) = unhex(&h.id) {
+                        seeds.push(id);
+                    }
                 }
             }
+            Ok(Err(e)) => return err(e),
+            Err(e) => return err(anyhow::anyhow!(e)),
         }
-        if seeds.is_empty() {
-            return Ok(json!({"nodes": [], "edges": [], "truncated": false}));
-        }
+    }
+    if seeds.is_empty() {
+        return Json(json!({"nodes": [], "edges": [], "truncated": false})).into_response();
+    }
+
+    let s = st.store.read().unwrap().clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
         let g = graph::subgraph(&*s, &seeds, depth, fanout)?;
         Ok(serde_json::to_value(g)?)
     })
     .await;
 
     match res {
-        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Ok(v)) => {
+            if !sess.is_admin() {
+                if let Some(nodes) = v.get("nodes").and_then(|n| n.as_array()) {
+                    let ids: Vec<u64> = nodes
+                        .iter()
+                        .filter_map(|n| n.get("id").and_then(|x| x.as_str()).and_then(unhex))
+                        .collect();
+                    if !ids.is_empty() {
+                        st.auth.grant_nodes(&token, &ids);
+                    }
+                }
+            }
+            Json(v).into_response()
+        }
         Ok(Err(e)) => err(e),
         Err(e) => err(anyhow::anyhow!(e)),
     }
@@ -186,21 +493,29 @@ async fn graph_handler(
 
 async fn node_detail(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
+    let (token, sess) = match session_of(&st, &headers) {
+        Some(v) => v,
+        None => return unauthorized(),
+    };
+    let nid = match unhex(&id) {
+        Some(v) => v,
+        None => return bad_request("bad id"),
+    };
+    if !sess.is_admin() && !st.auth.can_access(&token, nid) {
+        return forbidden("无权访问该节点");
+    }
     let s = st.store.read().unwrap().clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
-        let nid = match unhex(&id) {
-            Some(v) => v,
-            None => return Ok(json!({"error": "bad id"})),
-        };
         let rec = match s.get_node(nid)? {
             Some(r) => r,
             None => return Ok(json!({"error": "not found"})),
         };
         let (nbrs, _total) = s.neighbors(nid, None, 2000, 0)?;
         let mut groups: HashMap<&'static str, Vec<serde_json::Value>> = HashMap::new();
-        for n in nbrs {
+        for n in &nbrs {
             groups
                 .entry(Kind::from_u8(n.kind).as_str())
                 .or_default()
@@ -225,12 +540,28 @@ async fn node_detail(
             "deg": rec.deg_total(),
             "counts": counts,
             "neighbors": groups,
+            "_nbr_ids": nbrs.iter().map(|n| hex(n.id)).collect::<Vec<_>>(),
         }))
     })
     .await;
 
     match res {
-        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Ok(mut v)) => {
+            if !sess.is_admin() {
+                if let Some(ids) = v.get("_nbr_ids").and_then(|x| x.as_array()) {
+                    let ids: Vec<u64> = ids.iter().filter_map(|x| x.as_str()).filter_map(unhex).collect();
+                    if !ids.is_empty() {
+                        st.auth.grant_nodes(&token, &ids);
+                    }
+                }
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("_nbr_ids");
+                }
+            } else if let Some(o) = v.as_object_mut() {
+                o.remove("_nbr_ids");
+            }
+            Json(v).into_response()
+        }
         Ok(Err(e)) => err(e),
         Err(e) => err(anyhow::anyhow!(e)),
     }
@@ -238,15 +569,26 @@ async fn node_detail(
 
 async fn neighbors(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
+    let (token, sess) = match session_of(&st, &headers) {
+        Some(v) => v,
+        None => return unauthorized(),
+    };
+    let nid = match unhex(&id) {
+        Some(v) => v,
+        None => return bad_request("bad id"),
+    };
+    if !sess.is_admin() && !st.auth.can_access(&token, nid) {
+        return forbidden("无权访问该节点");
+    }
     let kind = q.get("kind").and_then(|k| Kind::from_str_opt(k)).map(|k| k as u8);
     let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100).min(2000);
     let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
     let s = st.store.read().unwrap().clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
-        let nid = unhex(&id).ok_or_else(|| anyhow::anyhow!("bad id"))?;
         let (nbrs, total) = s.neighbors(nid, kind, limit, offset)?;
         Ok(json!({
             "total": total,
@@ -264,7 +606,20 @@ async fn neighbors(
     .await;
 
     match res {
-        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Ok(v)) => {
+            if !sess.is_admin() {
+                if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                    let ids: Vec<u64> = items
+                        .iter()
+                        .filter_map(|n| n.get("id").and_then(|x| x.as_str()).and_then(unhex))
+                        .collect();
+                    if !ids.is_empty() {
+                        st.auth.grant_nodes(&token, &ids);
+                    }
+                }
+            }
+            Json(v).into_response()
+        }
         Ok(Err(e)) => err(e),
         Err(e) => err(anyhow::anyhow!(e)),
     }

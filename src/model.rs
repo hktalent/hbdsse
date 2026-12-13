@@ -50,8 +50,8 @@ impl Kind {
     pub fn from_str_opt(s: &str) -> Option<Kind> {
         match s {
             "name" | "姓名" => Some(Kind::Name),
-            "phone" | "电话" => Some(Kind::Phone),
-            "idcard" | "id" | "身份证" => Some(Kind::IdCard),
+            "phone" | "电话" | "手机" | "手机号" | "电话号" => Some(Kind::Phone),
+            "idcard" | "id" | "身份证" | "身份证号" => Some(Kind::IdCard),
             "address" | "addr" | "地址" => Some(Kind::Address),
             "postal" | "邮编" => Some(Kind::Postal),
             "agent" | "经办人" => Some(Kind::Agent),
