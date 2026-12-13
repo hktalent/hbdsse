@@ -416,7 +416,7 @@ mod guard_tests {
         use crate::parse::delimited::sniff_columns;
         let f = sniff_columns(&["示例路12号".to_string()]);
         assert_eq!(f[0], Field::AddrHome, "短地址不能判成姓名");
-        let f = sniff_columns(&["青羊区光华村".to_string()]);
+        let f = sniff_columns(&["青羊区示例路".to_string()]);
         assert_eq!(f[0], Field::AddrHome);
         // 正常姓名不受影响
         let f = sniff_columns(&["赵六".to_string()]);
