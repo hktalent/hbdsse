@@ -273,15 +273,16 @@ fn split_labeled(t: &str) -> Vec<(String, String)> {
             let mut lab: Vec<char> = Vec::new();
             while j > 0 && lab.len() < 6 {
                 let c = chars[j - 1];
-                if c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '|' | '、') {
+                // 冒号也算边界：`a:b:c` 这种连续冒号不能让标签往回越过上一个值
+                if c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | ';' | '；' | '|' | '、') {
                     break;
                 }
                 lab.push(c);
                 j -= 1;
             }
             if !lab.is_empty() {
-                // 收上一段的"值"
-                if !cur_label.is_empty() {
+                // 收上一段的"值"；j 可能落在上一段值之前（连续冒号、标签重叠），此时没有值可收
+                if !cur_label.is_empty() && cur_val_start <= j {
                     let val: String = chars[cur_val_start..j].iter().collect::<String>();
                     let val = val.trim_matches(|c: char| {
                         c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '|')
@@ -395,5 +396,25 @@ mod tests {
         assert!(kinds.contains(&Kind::Name), "{:?}", got);
         assert!(kinds.contains(&Kind::IdCard), "{:?}", got);
         assert!(kinds.contains(&Kind::Phone), "{:?}", got);
+    }
+
+    #[test]
+    fn labeled_with_back_to_back_colons() {
+        // 真实导出里出现过 "姓名::张三"、"a:b:c" 这类脏数据，曾触发切片越界 panic
+        for t in [
+            "姓名::张三",
+            "姓名：：张三",
+            "a:b:c",
+            "电话::",
+            "::::",
+            "姓名:张三::电话:13800000001",
+            "户号:12:34:56 姓名:李四",
+            "姓名:",
+            ":张三",
+        ] {
+            let got = scan_text(t);
+            let _ = got.len(); // 只要不 panic 就算过
+            let _ = split_labeled(t);
+        }
     }
 }

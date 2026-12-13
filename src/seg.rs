@@ -1227,6 +1227,17 @@ fn rows_of(
 }
 
 
+/// 取出 panic 里的文字（&str / String / 其他），用于「跳过但不中断」时的日志。
+fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic".to_string()
+    }
+}
+
 pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let t_all = std::time::Instant::now();
     fs::create_dir_all(&opts.dir)?;
@@ -1250,10 +1261,18 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         let mut kept: Vec<PathBuf> = Vec::with_capacity(total);
         for p in files.drain(..) {
             let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            match precheck(&p, opts.format, &opts.pattern) {
-                Ok(v) if v.usable => kept.push(p),
-                Ok(v) => skipped.push((p, size, v.why)),
-                Err(e) => skipped.push((p, size, format!("预检失败：{e}"))),
+            let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                precheck(&p, opts.format, &opts.pattern)
+            }));
+            match verdict {
+                Ok(Ok(v)) if v.usable => kept.push(p),
+                Ok(Ok(v)) => skipped.push((p, size, v.why)),
+                Ok(Err(e)) => skipped.push((p, size, format!("预检失败：{e}"))),
+                Err(pt) => skipped.push((
+                    p,
+                    size,
+                    format!("预检 panic，已跳过（请反馈该文件）：{}", panic_text(&pt)),
+                )),
             }
         }
         files = kept;
@@ -1596,16 +1615,27 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     }
                 }
                 if !replayed {
-                    if job.whole {
-                        match rows_of(path, opts.format, &opts.pattern, &mut ents) {
-                            Ok(n) => rows = n,
-                            Err(e) => err = Some(e.to_string()),
+                    // 解析器在几十 TB 的脏数据上难免碰到没覆盖的边界（切片越界、编码异常）。
+                    // 一个字节的错误不能带走整轮 build：接住 panic，清掉这条分段里半成品，
+                    // 记一笔跳过，剩下的文件继续跑。
+                    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if job.whole {
+                            rows_of(path, opts.format, &opts.pattern, &mut ents)
+                        } else {
+                            let plan = job.plan.as_ref().unwrap();
+                            rows_of_range(path, plan, job.start, job.end, &mut ents)
                         }
-                    } else {
-                        let plan = job.plan.as_ref().unwrap();
-                        match rows_of_range(path, plan, job.start, job.end, &mut ents) {
-                            Ok(n) => rows = n,
-                            Err(e) => err = Some(e.to_string()),
+                    }));
+                    match parsed {
+                        Ok(Ok(n)) => rows = n,
+                        Ok(Err(e)) => err = Some(e.to_string()),
+                        Err(p) => {
+                            ents.clear();
+                            rows = 0;
+                            err = Some(format!(
+                                "解析器 panic，已跳过（请把这一行反馈给作者）：{}",
+                                panic_text(&p)
+                            ));
                         }
                     }
                     // 写完这个分段的结果，下次从这里接着跑。缓存超过上限就不再写，
