@@ -86,8 +86,12 @@ pub fn norm_phone(s: &str) -> Option<(String, bool)> {
     if (10..=12).contains(&digits.len()) && digits.starts_with('0') {
         return Some((digits, false)); // 带区号座机
     }
-    // 400/800 客服号等
-    if (9..=12).contains(&digits.len()) {
+    // 400/800 客服号：只有这两个前缀的 9–12 位才可能是企业客服号。
+    // 其它 9–12 位纯数字不是电话（如单位/地区编码 1000002961），
+    // 以前一律当电话，会在图上形成几百万条边的垃圾节点，把无关的人连在一起。
+    if (9..=12).contains(&digits.len())
+        && (digits.starts_with("400") || digits.starts_with("800"))
+    {
         return Some((digits, false));
     }
     None
@@ -154,6 +158,11 @@ pub fn norm_id(s: &str) -> Option<(String, bool)> {
     if numeric_artifact(&t) {
         return None; // "510104199001011231.0" / "5.101E+17" 都是丢过精度的值
     }
+    // 带时间分隔符的是日期时间（"1974-02-2400:00:00.0"），去掉符号后正好 15 位数字，
+    // 曾被当成 15 位老身份证，把同一个人拆成多条记录。身份证里不会出现 ':'。
+    if t.contains(':') {
+        return None;
+    }
     let mut id: String = t
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -181,6 +190,13 @@ pub fn norm_id(s: &str) -> Option<(String, bool)> {
         // 两个号码拼在一格（13900001655/028-86660000 → 22 位数字）会走到这里，
         // 变成一个根本不存在的人。开头就是手机号、又长到 20 位以上的，一律不认。
         if id.len() >= 20 && mobile_at(&id, 0) {
+            return None;
+        }
+        // 地区/行政区划编码（如 51010000000000）也是 14 位纯数字，末位一长串 0。
+        // 把它当身份证会让几百万人连到同一个"人"上，进而把地址/电话拆错。
+        // 真实证件号（含脏号）几乎不会以 6 个以上的 0 结尾。
+        let tail_zeros = id.chars().rev().take_while(|c| *c == '0').count();
+        if tail_zeros >= 6 {
             return None;
         }
         return Some((id, false));
@@ -314,6 +330,22 @@ mod tests {
     fn t_fullwidth() {
         assert_eq!(norm_text("张　三（成都）"), "张 三(成都)");
         assert_eq!(norm_name("张 三").unwrap(), "张三");
+    }
+
+    #[test]
+    fn region_and_unit_codes_are_not_person_fields() {
+        // 行政区划码：14 位、尾巴一串 0，不能当身份证
+        assert!(norm_id("51010000000000").is_none());
+        // 单位/地区编码：10 位纯数字，既不是手机也不是座机
+        assert!(norm_phone("1000002961").is_none());
+        // 400/800 客服号仍然认
+        assert_eq!(norm_phone("4001234567").map(|(p, _)| p).as_deref(), Some("4001234567"));
+        // 正常号码不受影响
+        assert!(norm_id("510104199001011231").is_some());
+        assert_eq!(norm_phone("13980016559").map(|(p, _)| p).as_deref(), Some("13980016559"));
+        // 日期时间不是身份证（去符号后是 15 位数字，曾触发拆行）
+        assert!(norm_id("1974-02-2400:00:00.0").is_none());
+        assert!(norm_id("2018-12-0510:03:32.0").is_none());
     }
 }
 

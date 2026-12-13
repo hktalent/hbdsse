@@ -598,7 +598,9 @@ Search first decides **what the input is**, then picks the spaces to look in: al
 phone / ID card (by length); two or more address keywords (省/市/区/街/号/栋/单元/室…) → address only;
 any other CJK text → name + agent + address prefix. A full address can therefore never be reduced to
 `111401` and answered as a postal code.
-| drag / wheel / double-click | pan / zoom / focus |
+| hover a node | it lights up together with its **1-hop neighbours**: each neighbour gets a coloured halo, the edges to it thicken, everything else fades — the fastest way to see "what else is bound to this phone" without clicking |
+| drag a node | the node **and its 1-hop neighbours move together** as a rigid group (relative positions are preserved), so you can pull a dense cluster aside and keep reading it |
+| drag empty space / wheel / double-click | pan / zoom / focus |
 | `Ctrl/⌘ + click` a node (or a neighbour row in the detail panel) | copy that node's full text to the clipboard — handy for pasting an ID into another tool |
 | node icon | 💙 name · 🆔 ID card · ☎️ phone · 🏠 address · ✉️ postcode · ⛄ case handler; icon size and the `+N` badge carry the hit count |
 | `[` / `]` | toggle the left (hits + legend) / right (detail) panel; both start hidden so the canvas gets the whole window, the choice is remembered in `localStorage` |

@@ -343,9 +343,27 @@ fn split_labeled(t: &str) -> Vec<(String, String)> {
 /// 切法：按出现顺序对齐（第 k 个姓名 ↔ 第 k 个身份证 ↔ 第 k 个电话/地址…），
 /// 每种类型用各自的游标，**绝不把一个电话复制给两个人**，宁缺勿错。
 /// 家庭成员标记的名字只跟第一组，不参与主对齐。
+/// 只有标准长度（15/18 位）的身份证才算「多了一个人」的证据。
+/// 14–22 位的脏值（地区码 51010000000000、被拼接出来的号码）不是人；
+/// 拿它们当证据会把同一条记录拆成两个人，地址/电话被分到假身份证名下，
+/// 造成「按身份证查不到地址、按地址却关联到一堆无关的人」。
+fn is_person_id(e: &crate::model::Entity) -> bool {
+    if e.kind != Kind::IdCard {
+        return false;
+    }
+    let k = e.key.as_bytes();
+    match k.len() {
+        // 18 位：前 17 位必须是数字，末位是数字或 X
+        18 => k[..17].iter().all(|b| b.is_ascii_digit()) && (k[17].is_ascii_digit() || k[17] == b'X'),
+        // 15 位：必须全数字
+        15 => k.iter().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 pub fn split_persons(ents: Vec<crate::model::Entity>) -> Vec<Vec<crate::model::Entity>> {
     use crate::model::Entity;
-    let n_ids = ents.iter().filter(|e| e.kind == Kind::IdCard).count();
+    let n_ids = ents.iter().filter(|e| is_person_id(e)).count();
     if n_ids < 2 {
         return vec![ents];
     }
@@ -355,9 +373,12 @@ pub fn split_persons(ents: Vec<crate::model::Entity>) -> Vec<Vec<crate::model::E
     for e in ents {
         let ki = e.kind as usize;
         let family = e.flags & crate::model::FLAG_FAMILY != 0;
-        let slot = if family { 0 } else { cursor[ki] };
+        // 非标准长度的「身份证」固定跟第一组，且不推进游标：
+        // 它既不可能是第二个人，也不该把后面真正的姓名/电话/地址挤到别的组。
+        let weak_id = e.kind == Kind::IdCard && !is_person_id(&e);
+        let slot = if family || weak_id { 0 } else { cursor[ki] };
         let slot = slot.min(n - 1);
-        if !family {
+        if !family && !weak_id {
             cursor[ki] = cursor[ki].saturating_add(1);
         }
         groups[slot].push(e);
@@ -472,5 +493,36 @@ mod tests {
         // 真名不能被行政区划后缀规则误伤
         assert_eq!(detect("张三").kind, Some(Kind::Name));
         assert_eq!(detect("欧阳娜娜").kind, Some(Kind::Name));
+    }
+
+    #[test]
+    fn weak_id_does_not_split_one_person() {
+        use crate::model::Entity;
+        let mk = |k: Kind, v: &str| Entity::new(k, v.to_string(), v.to_string(), 0);
+        // 同一个人：一个 18 位身份证 + 一个 14 位地区码，外加两个地址
+        let ents = vec![
+            mk(Kind::IdCard, "11010519491231002X"),
+            mk(Kind::IdCard, "11000000000000"),
+            mk(Kind::Address, "示例路1号"),
+            mk(Kind::Address, "示例大道2号"),
+            mk(Kind::Phone, "13800000009"),
+        ];
+        let groups = split_persons(ents);
+        assert_eq!(groups.len(), 1, "地区码把同一个人拆成了两条记录");
+        assert_eq!(groups[0].len(), 5, "拆开后实体被分到了不同组");
+    }
+
+    #[test]
+    fn two_real_ids_still_split() {
+        use crate::model::Entity;
+        let mk = |k: Kind, v: &str| Entity::new(k, v.to_string(), v.to_string(), 0);
+        let ents = vec![
+            mk(Kind::IdCard, "11010519491231002X"),
+            mk(Kind::IdCard, "110105194912310021"),
+            mk(Kind::Name, "张三"),
+            mk(Kind::Name, "李四"),
+        ];
+        let groups = split_persons(ents);
+        assert_eq!(groups.len(), 2, "两个真实身份证仍然要拆成两行");
     }
 }
