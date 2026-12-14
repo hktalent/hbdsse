@@ -729,19 +729,56 @@ function tint(c, a){
 }
 
 /* ---------- 根 → 唯一标识 的箭头 + 流动线 ---------- */
+const DETERMINISTIC = new Set(['phone', 'idcard']);   // 能当「确定性钻探」起点的节点
 const FLOW_KINDS = new Set(['idcard', 'phone', 'address']);
 const FLOW_COLOR = { idcard: '#d07bff', phone: '#ff8a8a', address: '#6fd3ff' };
 
 // 只有"查的是手机号 / 身份证"这种唯一标识时才有钻探方向可讲
+/* 从根往外数「第几层」，只在画出来的节点上走。
+   流动箭头靠它判方向：谁离根近谁当起点，所以第 2、3 层的连线也能带箭头。 */
+let _depKey = '', _depMap = null;
+function flowDepths(){
+  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0);
+  if (key === _depKey) return _depMap;
+  const d = new Map();
+  if (state.seedId && state.nodes.has(state.seedId)){
+    d.set(state.seedId, 0);
+    const q = [state.seedId];
+    for (let i = 0; i < q.length; i++){
+      const id = q[i], dep = d.get(id) + 1;
+      for (const e of state.edges){
+        const o = e.source === id ? e.target : (e.target === id ? e.source : null);
+        if (o === null || d.has(o)) continue;
+        const m = state.nodes.get(o);
+        if (!m || !shown(m)) continue;
+        d.set(o, dep);
+        q.push(o);
+      }
+    }
+  }
+  _depKey = key; _depMap = d;
+  return d;
+}
+
+/* 一条边画不画成「确定性钻探」：起点（离根近的那头）必须是手机号或身份证，
+   终点必须是唯一性节点（身份证 / 手机 / 门牌地址）。
+   于是手机号 → 身份证 → 别处的手机号 → …… 每一段都带箭头，第 1 层带，第 N 层也带。 */
+function flowEdgeEnds(e){
+  const fd = flowDepths();
+  if (!fd || fd.size < 2) return null;
+  const da = fd.get(e.source), db = fd.get(e.target);
+  if (da === undefined || db === undefined || da === db) return null;
+  const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
+  if (!a || !b) return null;
+  const from = da < db ? a : b, to = da < db ? b : a;
+  if (!DETERMINISTIC.has(from.kind) || !FLOW_KINDS.has(to.kind)) return null;
+  return {from, to};
+}
+
 function flowEdgeOn(){
   if (state.seedKind !== 'phone' && state.seedKind !== 'idcard') return false;
   if (!state.seedId || !state.nodes.has(state.seedId)) return false;
-  for (const e of state.edges){
-    const other = e.source === state.seedId ? e.target : (e.target === state.seedId ? e.source : null);
-    if (!other) continue;
-    const m = state.nodes.get(other);
-    if (m && FLOW_KINDS.has(m.kind) && shown(m)) return true;
-  }
+  for (const e of state.edges) if (flowEdgeEnds(e)) return true;
   return false;
 }
 
@@ -810,7 +847,8 @@ function draw(){
     const hot = hl && hl.has(e.source) && hl.has(e.target);
     const w = Math.min(3, 0.6 + Math.log2(1+(e.weight||1))*0.45);
     // 这条边待会儿要盖一层流动虚线，底下的实线就画淡些，免得看成两条线
-    const willFlow = flowOn && (a.id === state.seedId || b.id === state.seedId);
+    const fe = flowOn ? flowEdgeEnds(e) : null;
+    const willFlow = !!fe;
     let stroke, lw;
     if (hot){ stroke = tint(hlColor, 0.85); lw = w * 1.7; }
     else if (willFlow){ stroke = e.family ? 'rgba(255,209,102,.10)' : 'rgba(120,150,190,.08)'; lw = w * 0.8; }
@@ -822,13 +860,7 @@ function draw(){
     // 从根节点指向"唯一标识"（身份证 / 手机 / 门牌地址）的线：箭头说明钻探方向，
     // 虚线流动说明"这里还牵着更多东西"。只有查的是手机号或身份证时才开，避免满屏乱动。
     // 边的 source/target 是按 id 存的，不一定从根出发，这里按"谁是根"再定方向。
-    if (flowOn){
-      const from = a.id === state.seedId ? a : (b.id === state.seedId ? b : null);
-      if (from){
-        const to = from === a ? b : a;
-        if (FLOW_KINDS.has(to.kind)) drawFlowEdge(from, to, w, hot);
-      }
-    }
+    if (fe) drawFlowEdge(fe.from, fe.to, w, hot);
   }
 
   // 节点：先画完所有形状，再统一画标签和角标，避免后面的节点盖住前面的文字
@@ -1032,6 +1064,7 @@ function clearGraph(){
   state.selected = null;
   state.seedId = null;
   state.seedKind = null;
+  _depKey = '';
   state.drag = null;
   state.panning = null;
   state.hover = null;
