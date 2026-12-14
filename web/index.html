@@ -23,7 +23,7 @@
   #app.hide-right{grid-template-columns:240px minmax(0,1fr) 0}
   #app.hide-right #right{display:none}
   #app.hide-left.hide-right{grid-template-columns:0 minmax(0,1fr) 0}
-  @media (max-width:820px){.stats{display:none}footer.site-footer{padding:6px 10px;font-size:11px}}
+  @media (max-width:820px){footer.site-footer{padding:6px 10px;font-size:11px}}
   header{position:fixed;inset:0 0 auto 0;z-index:30;min-height:52px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:6px 16px;
     border-bottom:1px solid var(--line);background:#0e1420f2;
     backdrop-filter:saturate(150%) blur(10px);-webkit-backdrop-filter:saturate(150%) blur(10px)}
@@ -42,7 +42,16 @@
   button.tgl.on::after{background:#4f9dff}
   header button{flex:0 0 auto;white-space:nowrap}
   .brand{flex:0 0 auto;white-space:nowrap}
-  .stats{margin-left:auto;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+  /* 库概况：默认只留一个 ⓘ，悬停或点击才展开那段"记录/节点/边 + 各类型" */
+  .iwrap{position:relative;margin-left:auto;flex:0 0 auto}
+  .ibtn{width:24px;height:24px;padding:0;border-radius:50%;cursor:pointer;
+    font:italic 600 13px/1 ui-monospace,SFMono-Regular,monospace;
+    color:#8fa6c4;background:#141b28;border:1px solid var(--line)}
+  .iwrap:hover .ibtn,.ibtn.on{color:#dbeaff;border-color:#2f6fbf;background:#1b2f4d}
+  .ipop{position:absolute;right:0;top:calc(100% + 8px);z-index:60;width:336px;padding:10px 12px 8px;
+    background:#0e1420f7;border:1px solid var(--line);border-radius:10px;box-shadow:0 12px 32px #0008;
+    backdrop-filter:saturate(150%) blur(10px)}
+  .stats{color:var(--dim);font-variant-numeric:tabular-nums;line-height:1.65;text-align:left}
   /* 顶部类型开关：默认只开 姓名/身份证/电话/地址 */
   .kwrap{position:relative;flex:0 0 auto}
   .pop{position:absolute;top:calc(100% + 8px);left:0;z-index:60;width:300px;padding:10px 12px 8px;
@@ -66,7 +75,6 @@
   .k.strict{color:#ffd166}
   .k.strict.on{background:#22190a;border-color:#5a4213;color:#ffd166}
   @media (max-width:1599px){.k .t{display:none}}
-  @media (max-width:1300px){.stats{display:none}}
   #left{grid-column:1;grid-row:1}
   #stage{grid-column:2;grid-row:1}
   #right{grid-column:3;grid-row:1}
@@ -162,7 +170,13 @@
         <div class="pop-f">查到的节点永远显示。<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。</div>
       </div>
     </div>
-    <div class="stats" id="stats">加载中…</div>
+    <div class="iwrap" id="iwrap">
+      <button class="ibtn" id="iBtn" title="库的规模与各类型数量" aria-label="库概况">i</button>
+      <div class="ipop" id="iPop" hidden>
+        <div class="pop-h">库概况<button id="iX" title="关闭">×</button></div>
+        <div class="stats" id="stats">加载中…</div>
+      </div>
+    </div>
     <div class="userbox" id="userbox"></div>
   </header>
 
@@ -276,6 +290,7 @@ const state = {
   edgeSet: new Set(),
   // 默认只看 姓名 / 身份证 / 电话 / 地址；邮编、经办人在设置里按需打开
   kinds: new Set(['name','idcard','phone','address']),
+  infoPinned: false,      // ⓘ 库概况被点住没（点住后不随鼠标移开而收起）
   // 严格位数：身份证只认 18 位、电话只认 11 位（挡掉 9 位序号、14 位占位号这类噪声）
   strict: true,
   gen: 0,               // 图结构版本：每次查询/展开/清空 +1，邻接缓存据此失效
@@ -1304,8 +1319,9 @@ document.addEventListener('click', ev=>{
 document.addEventListener('keydown', ev=>{
   const tag = (ev.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea') return;
-  if (ev.key === 'Escape') { openKinds(false); return; }
+  if (ev.key === 'Escape') { openKinds(false); openInfo(false, false); return; }
   if (ev.key === 't' || ev.key === 'T') { ev.preventDefault(); openKinds(); }
+  if (ev.key === 'i' || ev.key === 'I') { ev.preventDefault(); openInfo(!state.infoPinned, !state.infoPinned); }
 });
 
 function renderLegend(){
@@ -1460,6 +1476,31 @@ async function loadStats(){
     }
   }catch(e){ el.textContent = '统计加载失败'; }
 }
+
+/* ⓘ 库概况：悬停展开，点击钉住（方便复制数字），Esc 或点空白关闭 */
+function openInfo(open, pin){
+  const pop = document.getElementById('iPop');
+  const btn = document.getElementById('iBtn');
+  if (!pop || !btn) return;
+  if (pin === false) state.infoPinned = false;
+  if (pin === true) state.infoPinned = true;
+  const show = open || state.infoPinned;
+  pop.hidden = !show;
+  btn.classList.toggle('on', !!state.infoPinned);
+}
+document.getElementById('iwrap').addEventListener('mouseenter', () => openInfo(true));
+document.getElementById('iwrap').addEventListener('mouseleave', () => openInfo(false));
+document.getElementById('iBtn').addEventListener('click', ev => {
+  ev.stopPropagation();
+  openInfo(!state.infoPinned, !state.infoPinned);
+});
+document.getElementById('iX').addEventListener('click', ev => {
+  ev.stopPropagation();
+  openInfo(false, false);
+});
+document.addEventListener('click', ev => {
+  if (!document.getElementById('iwrap').contains(ev.target)) openInfo(false, false);
+});
 
 let APP_STARTED = false;
 async function startApp(){

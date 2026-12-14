@@ -602,6 +602,7 @@ physical device, not globally.
 | node icon | 💙 name · 🆔 ID card · ☎️ phone · 🏠 address · ✉️ postcode · ⛄ case handler; icon size and the `+N` badge carry the hit count |
 | top chips 💙🆔☎️🏠✉️⛄ | switch kinds on/off; only the first four are on by default |
 | `± 位数` | keep only 18-character ID numbers and 11-digit phones (drops row serials and placeholders) |
+| `ⓘ` (top right, or press `i`) | the database scale — records / nodes / edges and the per-kind counts — is hidden by default and only shows on hover or click, so the header stays clean |
 | `[` / `]` | toggle the left (hits + legend) / right (detail) panel; both start hidden so the canvas gets the whole window, the choice is remembered in `localStorage` |
 | `?q=赵六&expand=phone,address` | shareable link that auto-expands the first child of each kind |
 | `?q=赵六&panels=left,right` (or `panels=1`) | open the link with the side panels already visible |
