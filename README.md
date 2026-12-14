@@ -26,7 +26,7 @@ pick per database with `--seg`.
 ## Contents
 
 - [Why not a vector database](#why-not-a-vector-database)
-- [Screenshots](#screenshots)
+- [Demo](#demo)
 - [Features](#features)
 - [Architecture](#architecture)
 - [How each file's format is decided](#how-each-files-format-is-decided)
@@ -67,12 +67,17 @@ here is a pure-Rust embedded B-tree KV (`redb`) with:
 If you later want fuzzy search (typos, pinyin, homophones), add an *auxiliary* index
 (minhash / simhash / embedding) beside the graph. It should never be the source of truth.
 
-## Screenshots
+## Demo
 
-No screenshots are committed to this repository on purpose: every pixel of this UI is a real entity
-value — a name, a phone number, an ID card, a street address. Even synthetic demo data makes the
-repository look like it ships personal information, so run it locally instead (`serve` + open
-`http://127.0.0.1:8811/?q=<any name>`).
+![Animated demo: type a phone number, hover an ID card for its region and age, expand two layers, right-click for auto layout](docs/demo.gif)
+
+The clip is recorded against a throwaway database built from **invented records only**: names are
+`示例甲` / `示例乙`, IDs are fabricated `5101…` numbers that happen to pass the checksum, addresses are
+`示例市示例区…`. No real dump is involved, and `scripts/privacy-check.sh` scans the tree for personal
+data before every commit — which is why the only screenshot in the repository is this synthetic one.
+
+What the clip shows: type a phone number → first ring appears → hover an ID card for province /
+birthday / age → click to pull the second and third layer → right-click → auto layout → fit.
 
 What you get on screen, in words:
 

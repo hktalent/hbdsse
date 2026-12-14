@@ -1080,7 +1080,8 @@ function labelLines(n, fontPx){
 
 function shortLabel(n){
   const t = n.label || '';
-  const lim = n.kind === 'address' ? 12 : 12;
+  // 身份证是定长 18 位，截断后只剩前 12 位、认不出是谁，所以整串显示；其余按 12 字收口
+  const lim = n.kind === 'idcard' ? 18 : 12;
   const shown = t.length > lim ? t.slice(0,lim)+'…' : t;
   return `${shown}·${fmt(n.hits)}`;
 }
