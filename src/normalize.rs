@@ -28,31 +28,126 @@ pub fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2FA1F)
 }
 
-/// 姓名归一化：保留汉字/字母/数字/间隔号「·」，去掉空格与标点。
+/// 姓名归一化：保留汉字 + 间隔号「·」+ 尾部重名序号。
 ///
-/// 必须保留数字：导出系统会给重名加序号（张0 / 张1 / 赵六2），
-/// 以前把数字当噪声扔掉，几十万个不同的人会被合并成同一个「张」。
+/// 两件事必须同时成立，以前只做到了后者：
+/// 1. 导出系统会给重名加序号（张0 / 张1 / 赵六2），数字不能一律扔掉——
+///    否则几十万个不同的人会被合并成同一个「张」。
+/// 2. 但「C1010251006363」「110101」这类编码不是名字。以前只要是"字母数字混合"
+///    就收，结果图上冒出大量名为 C1010… 的假人，把真实关系搅乱。
+/// 现在的规则：数字只允许出现在末尾（重名序号），且前面必须是汉字；拉丁字母只在
+/// 纯外文名里出现，汉字与拉丁字母混排一律不收（那是编码/拼接残留）。
 pub fn norm_name(s: &str) -> Option<String> {
+    let t = norm_text(s);
+    if t.is_empty() {
+        return None;
+    }
     let mut out = String::new();
-    for ch in norm_text(s).chars() {
-        if is_cjk(ch) || ch == '·' || ch == '•' || ch.is_ascii_alphanumeric() {
-            out.push(if ch == '•' { '·' } else { ch });
+    let (mut cjk, mut lat, mut digit) = (0usize, 0usize, 0usize);
+    for ch in t.chars() {
+        if is_cjk(ch) {
+            out.push(ch);
+            cjk += 1;
+        } else if ch == '·' || ch == '•' {
+            out.push('·');
+        } else if ch.is_ascii_alphabetic() {
+            out.push(ch);
+            lat += 1;
+        } else if ch.is_ascii_digit() {
+            out.push(ch);
+            digit += 1;
         }
     }
-    let len = out.chars().count();
-    if !(1..=20).contains(&len) {
+    if out.is_empty() {
         return None;
     }
-    // 纯数字 / 纯字母撇开：那是电话或编码，不是名字（"李" 这种单字要保留）
-    let all_digit = out.chars().all(|c| c.is_ascii_digit());
-    if all_digit {
+    // 纯外文名：两个字母以上才收
+    if lat > 0 {
+        if cjk > 0 || digit > 0 {
+            return None;
+        }
+        return if (2..=40).contains(&lat) { Some(out) } else { None };
+    }
+    if cjk == 0 {
+        return None; // 纯数字：电话 / 编码，不是名字
+    }
+    if cjk > 12 {
         return None;
     }
-    if out.chars().all(|c| c.is_ascii_alphabetic()) && len > 1 {
-        // 全拼名字也收，但 "abc" 这种太短的噪声不要
-        return Some(out);
+    if digit > 0 {
+        // 重名序号只能贴在末尾：「张0」「张2599」可以，「1张3」「C1010251006363」不行
+        let trailing = out.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+        if trailing != digit {
+            return None;
+        }
+    }
+    // 组织/机构名不是人：这类值留在图上会让"同名多少人"完全失真
+    const ORG_KW: [&str; 26] = [
+        "公司", "工厂", "学校", "学院", "医院", "银行", "酒店", "宾馆", "超市", "商店", "门市",
+        "药房", "药店", "事务所", "中心", "委员会", "办事处", "派出所", "大队", "支队", "集团",
+        "有限", "大厦", "公寓", "小区", "工地",
+    ];
+    if ORG_KW.iter().any(|k| out.contains(k)) {
+        return None;
     }
     Some(out)
+}
+
+/// 当前年份（只用于「身份证年龄是否过百」这类粗校验，不需要精确到日）
+pub fn now_year() -> u32 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    1970 + (secs / 31_556_952) as u32
+}
+
+fn is_leap(y: u32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in(y: u32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap(y) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+/// 出生日期是否真实，且年龄在 0~100 岁之间。
+/// 「不足百岁」是数据里的强约定：超出范围的年月日几乎都是占位值或导出错误。
+pub fn birth_ok(y: u32, m: u32, d: u32) -> bool {
+    if !(1900..=now_year()).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in(y, m) {
+        return false;
+    }
+    now_year() - y <= 100
+}
+
+/// 座机号（去掉符号后的纯数字）是否像真号码：
+/// 区号必须是 010 / 02x / 0[3-9]xx，号码 7~8 位、不以 0 开头、不是全同位。
+/// 以前任何「0 开头的 10~12 位」都收，于是 0100002961 这种单位编码也变成了电话。
+pub fn landline_ok(d: &str) -> bool {
+    let b = d.as_bytes();
+    if b.is_empty() || b[0] != b'0' || !b.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let area = if d.starts_with("010") || d.starts_with("02") {
+        3
+    } else if b.len() >= 4 && (b'3'..=b'9').contains(&b[1]) {
+        4
+    } else {
+        return false;
+    };
+    if d.len() <= area {
+        return false;
+    }
+    let num = &d[area..];
+    if !(7..=8).contains(&num.len()) || num.starts_with('0') {
+        return false;
+    }
+    let first = num.as_bytes()[0];
+    !num.bytes().all(|c| c == first)
 }
 
 /// 电话归一化：统一成「纯数字」形态
@@ -81,9 +176,14 @@ pub fn norm_phone(s: &str) -> Option<(String, bool)> {
         }
     }
     if (7..=8).contains(&digits.len()) {
-        return Some((digits, false)); // 未带区号的座机
+        // 未带区号的座机：不能是 0000000 / 8888888 这种同位数
+        let first = digits.as_bytes()[0];
+        if !digits.bytes().all(|c| c == first) {
+            return Some((digits, false));
+        }
+        return None;
     }
-    if (10..=12).contains(&digits.len()) && digits.starts_with('0') {
+    if (10..=12).contains(&digits.len()) && landline_ok(&digits) {
         return Some((digits, false)); // 带区号座机
     }
     // 400/800 客服号：只有这两个前缀的 9–12 位才可能是企业客服号。
@@ -153,6 +253,28 @@ fn mobile_at(s: &str, start: usize) -> bool {
     w.iter().all(|c| c.is_ascii_digit()) && w[0] == b'1' && (b'3'..=b'9').contains(&w[1])
 }
 
+/// 身份证前两位是不是真实存在的省级行政区划代码。
+/// 占位号（00…、99…）和"把两个号拼起来"的产物大多过不了这一关。
+pub fn province_ok(code2: &str) -> bool {
+    const P: [&str; 35] = [
+        "11", "12", "13", "14", "15", "21", "22", "23", "31", "32", "33", "34", "35", "36", "37",
+        "41", "42", "43", "44", "45", "46", "50", "51", "52", "53", "54", "61", "62", "63", "64",
+        "65", "71", "81", "82", "91",
+    ];
+    P.contains(&code2)
+}
+
+/// 18/15 位身份证的「地区 + 生日」是否说得通：省码存在、日期真实、年龄不超过 100 岁。
+pub fn id_geo_birth_ok(id: &str) -> bool {
+    if id.len() < 14 || !province_ok(&id[0..2]) {
+        return false;
+    }
+    let y: u32 = id[6..10].parse().unwrap_or(0);
+    let m: u32 = id[10..12].parse().unwrap_or(0);
+    let d: u32 = id[12..14].parse().unwrap_or(0);
+    birth_ok(y, m, d)
+}
+
 pub fn norm_id(s: &str) -> Option<(String, bool)> {
     let t = norm_text(s);
     if numeric_artifact(&t) {
@@ -178,15 +300,28 @@ pub fn norm_id(s: &str) -> Option<(String, bool)> {
         if !ok && id.ends_with("0000") {
             return None;
         }
+        // 地区码/生日/年龄说不通的号不是人：51010000000000、510104209901011234 这类
+        // 占位值一旦入图，会把成百上千条无关记录连到同一个"人"上
+        if !id_geo_birth_ok(&id) {
+            return None;
+        }
         return Some((id, ok));
     }
     if id.len() == 15 && id.chars().all(|c| c.is_ascii_digit()) {
+        // 15 位老号：生日 19YYMMDD，同样要求真实且不足百岁
+        let mut full = String::with_capacity(18);
+        full.push_str(&id[0..6]);
+        full.push_str("19");
+        full.push_str(&id[6..15]);
+        if !id_geo_birth_ok(&full) {
+            return None;
+        }
         return Some((id, true));
     }
     // 真实语料里有 14–22 位的脏号码（拼接了前缀、或导出系统自己加位）。
     // 以前会「取后 18 位」，这会把两个不同的人截成同一个号 —— 那是灾难。
     // 现在原样保留，长度在 14–22 且至少一位数字就收。
-    if (14..=22).contains(&id.len()) && id.chars().any(|c| c.is_ascii_digit()) {
+    if (14..=22).contains(&id.len()) && id.chars().all(|c| c.is_ascii_digit()) {
         // 两个号码拼在一格（13900001655/028-86660000 → 22 位数字）会走到这里，
         // 变成一个根本不存在的人。开头就是手机号、又长到 20 位以上的，一律不认。
         if id.len() >= 20 && mobile_at(&id, 0) {
@@ -324,6 +459,50 @@ mod tests {
         assert!(id_checksum_ok("11010519491231002X"));
         assert!(norm_id("110105194912310021").is_some());
         assert!(norm_id("110105194912310021").unwrap().1 == false);
+    }
+
+    #[test]
+    fn codes_are_not_names() {
+        // 导出系统里的编码混进姓名列：以前只要是"字母数字混合"就收，图上全是假人
+        assert!(norm_name("C1010251006363").is_none());
+        assert!(norm_name("110101").is_none());
+        assert!(norm_name("A123").is_none());
+        // 但重名序号必须保留，否则几十万个不同的人会被合并成同一个「张」
+        assert_eq!(norm_name("张0").as_deref(), Some("张0"));
+        assert_eq!(norm_name("张2599").as_deref(), Some("张2599"));
+        // 汉字 + 字母混排是拼接残留
+        assert!(norm_name("李A").is_none());
+        // 单位/机构名不是人
+        assert!(norm_name("示例科技有限公司").is_none());
+        assert!(norm_name("示例大厦").is_none());
+        // 外文名照收
+        assert_eq!(norm_name("John Smith").as_deref(), Some("JohnSmith"));
+    }
+
+    #[test]
+    fn id_must_have_plausible_birth_and_region() {
+        // 2099 年出生 / 120 岁 / 省码不存在：都不是身份证
+        assert!(norm_id("510104209901011234").is_none());
+        assert!(norm_id("510104189901011234").is_none());
+        assert!(norm_id("990104199001011234").is_none());
+        // 正常号照收
+        assert!(norm_id("510104199001011231").is_some());
+        // 15 位老号：生日同样要真实（生日 91 年 01 月 01 日 → 1991 年，收）
+        assert!(norm_id("510104910101123").is_some());
+    }
+
+    #[test]
+    fn landline_needs_real_area_code() {
+        assert!(landline_ok("02885551234"));
+        assert!(landline_ok("01012345678"));
+        assert!(landline_ok("05711234567"));
+        // 单位编码 / 假区号
+        assert!(!landline_ok("0100002961"));
+        assert!(!landline_ok("01112345678"));
+        assert!(!landline_ok("0280000000"));
+        assert!(norm_phone("0100002961").is_none());
+        assert!(norm_phone("12345678901").is_none());
+        assert_eq!(norm_phone("028-85551234").map(|(p, _)| p).as_deref(), Some("02885551234"));
     }
 
     #[test]

@@ -44,7 +44,17 @@
   .brand{flex:0 0 auto;white-space:nowrap}
   .stats{margin-left:auto;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
   /* 顶部类型开关：默认只开 姓名/身份证/电话/地址 */
-  .kinds{display:flex;align-items:center;gap:4px;flex:0 0 auto;flex-wrap:wrap;scrollbar-width:none}
+  .kwrap{position:relative;flex:0 0 auto}
+  .pop{position:absolute;top:calc(100% + 8px);left:0;z-index:60;width:300px;padding:10px 12px 8px;
+    background:#0e1420f7;border:1px solid var(--line);border-radius:10px;box-shadow:0 12px 32px #0008;
+    backdrop-filter:saturate(150%) blur(10px)}
+  .pop-h{display:flex;align-items:center;gap:8px;font-size:12px;color:#cfe3ff;margin-bottom:8px}
+  .pop-h button{margin-left:auto;padding:0 6px;line-height:18px;font-size:14px;background:transparent;border:none;color:var(--dim)}
+  .pop-f{margin-top:8px;font-size:11px;color:var(--dim);line-height:1.5}
+  .pop .k{padding:5px 10px;font-size:12px}
+  .pop .k .t{display:inline}          /* 面板里保留文字，图标alone 认不出来 */
+  .pop .k.off{opacity:.55}
+  .kinds{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
   .kinds::-webkit-scrollbar{display:none}
   .k{display:inline-flex;align-items:center;gap:4px;padding:4px 8px;border-radius:999px;cursor:pointer;
     border:1px solid #1d2a3a;background:#0a1018;color:#8fa3ba;font-size:11px;line-height:1;white-space:nowrap;
@@ -78,7 +88,7 @@
   #hint{position:absolute;left:50%;top:46%;transform:translate(-50%,-50%);text-align:center;color:var(--dim)}
   #hint b{color:#cfe3ff;font-size:16px;display:block;margin-bottom:6px}
   #tip{position:absolute;pointer-events:none;background:#0a1018ee;border:1px solid var(--line);
-    border-radius:8px;padding:8px 10px;font-size:12px;max-width:280px;display:none;z-index:5}
+    border-radius:8px;padding:8px 10px;font-size:12px;max-width:340px;line-height:1.55;display:none;z-index:5}
   #zoomhud{position:absolute;right:12px;bottom:12px;color:var(--dim);font-size:12px}
   .kv{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px dashed #1a2331}
   .kv b{font-weight:600}
@@ -144,7 +154,14 @@
     <button id="fit">适配</button>
     <button id="tglLeft" class="tgl" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
     <button id="tglRight" class="tgl" title="显示/隐藏右栏：节点详情（快捷键 ]）">详情 ◨</button>
-    <div class="kinds" id="kinds"></div>
+    <div class="kwrap">
+      <button id="kindsBtn" class="tgl" title="选择显示哪些类型（快捷键 t）">🏷 类型 <span id="kindsN">4</span></button>
+      <div class="pop" id="kindsPop" hidden>
+        <div class="pop-h">显示哪些类型<button id="kindsX" title="关闭">×</button></div>
+        <div class="kinds" id="kinds"></div>
+        <div class="pop-f">查到的节点永远显示。<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。</div>
+      </div>
+    </div>
     <div class="stats" id="stats">加载中…</div>
     <div class="userbox" id="userbox"></div>
   </header>
@@ -389,14 +406,98 @@ function kindParam(){
   return [...state.kinds].join(',');
 }
 
+/* ---------- 形态校验：节点得"像那么回事"才画 ---------- */
+/* 行政区划表由 region.js 提供（省 P / 市 C / 区县 D，代码即键）。
+   region.js 在本脚本之后才加载，所以这里必须延迟取，不能提前存一份。 */
+function regionTable(){
+  return (typeof window !== 'undefined' && window.REGION) || {P:{},C:{},D:{}};
+}
+
+/* 身份证前 6 位 → 归属地 */
+function regionOf(code6){
+  const R = regionTable(), P = R.P || {}, C = R.C || {}, D = R.D || {};
+  const p = P[code6.slice(0,2)] || '';
+  let c = C[code6.slice(0,4)] || '';
+  if (c === '市辖区' || c === '县' || c === '省直辖县级行政区划' || c === p) c = '';
+  return [p, c, D[code6] || ''].filter(Boolean).join(' ');
+}
+
+function idChecksumOk(s){
+  const w = [7,9,10,5,8,4,2,1,6,3,7,9,10,5,8,4,2], code = '10X98765432';
+  let sum = 0;
+  for (let i = 0; i < 17; i++) sum += (+s[i]) * w[i];
+  return code[sum % 11] === s[17].toUpperCase();
+}
+
+/* 18 位身份证：地区码存在、生日真实、年龄 0~100 岁才算数。
+   老库里混进的 51010000000000 这类占位值全被这里挡掉。 */
+function idInfo(label){
+  const s = String(label || '');
+  if (!/^[0-9]{17}[0-9Xx]$/.test(s)) return null;
+  const y = +s.slice(6,10), m = +s.slice(10,12), d = +s.slice(12,14);
+  const dt = new Date(y, m-1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m-1 || dt.getDate() !== d) return null;
+  const now = new Date();
+  let age = now.getFullYear() - y;
+  if (now.getMonth()+1 < m || (now.getMonth()+1 === m && now.getDate() < d)) age--;
+  if (age < 0 || age > 100) return null;
+  return {y, m, d, age, region: regionOf(s.slice(0,6)), ok: idChecksumOk(s)};
+}
+
+/* 电话：11 位必须是 1[3-9] 开头的手机号；座机必须区号 + 7/8 位号码 */
+function phoneKind(label){
+  const s = String(label || '');
+  if (/^1[3-9][0-9]{9}$/.test(s)) return 'mobile';
+  if (/^[48]00[0-9]{6,9}$/.test(s)) return 'service';
+  // 座机：区号只能是 010 / 02x / 0[3-9]xx，号码 7~8 位、不以 0 开头、不是全同位
+  const m = s.match(/^0(10|2[0-9]|[3-9][0-9]{2})([0-9]{7,8})$/);
+  if (!m) return null;
+  const num = m[2];
+  if (num[0] === '0' || /^(\d)\1+$/.test(num)) return null;
+  return 'landline';
+}
+
+/* 姓名：汉字（可带间隔号），或「汉字 + 末尾 1~2 位重名序号」，或纯外文名。
+   C1010251006363 这种编码不是人。 */
+function namePlausible(label){
+  const s = String(label || '');
+  if (/^[\u3400-\u9FFF·]{1,12}$/.test(s)) return true;
+  if (/^[\u3400-\u9FFF]+[0-9]+$/.test(s)) return true;
+  if (/^[A-Za-z][A-Za-z .'-]{1,39}$/.test(s)) return true;
+  return false;
+}
+
+function pad2(x){ return String(x).padStart(2,'0'); }
+
+/* 悬停/详情里的一行"这个人是谁"：身份证给归属地 + 生日 + 年龄 */
+function shapeNote(n){
+  const l = n.label || '';
+  if (n.kind === 'idcard'){
+    const i = idInfo(l);
+    if (!i) return '<br><span style="color:#ff8b8b">形态不符：不算身份证</span>';
+    return `<br><span style="color:#9fb3c8">📍 ${esc(i.region || '归属地未知')}</span>`
+      + `<br><span style="color:#9fb3c8">${i.y}-${pad2(i.m)}-${pad2(i.d)} · ${i.age} 岁${i.ok ? '' : ' · 校验位不符'}</span>`;
+  }
+  if (n.kind === 'phone') return phoneKind(l) ? '' : '<br><span style="color:#ff8b8b">号码形态不符</span>';
+  if ((n.kind === 'name' || n.kind === 'agent') && !namePlausible(l))
+    return '<br><span style="color:#ff8b8b">不像姓名：多半是编码或单位名</span>';
+  return '';
+}
+
 function visible(n){
   if (n.level === 0) return true;   // 查询命中的种子节点永远显示，否则一查就被自己藏掉
   if (!state.kinds.has(n.kind)) return false;
   if (!state.strict) return true;
-  // 位数不对的多半是序号 / 占位号码，默认不画，避免一眼全是错关联
-  if (n.kind === 'idcard') return /^[0-9]{17}[0-9Xx]$/.test(n.label || '');
-  if (n.kind === 'phone') return /^[0-9]{11}$/.test(n.label || '');
-  return true;
+  const l = n.label || '';
+  switch (n.kind){
+    case 'idcard':  return !!idInfo(l);
+    case 'phone':   return !!phoneKind(l);
+    case 'name':
+    case 'agent':   return namePlausible(l);
+    case 'postal':  return /^[1-8][0-9]{5}$/.test(l) && !/^(\d)\1{5}$/.test(l);
+    case 'address': return l.length >= 4;
+    default:        return true;
+  }
 }
 
 /* ---------- 用 emoji 当节点图标：💙姓名 🆔身份证 ☎️电话 🏠地址 ✉️邮编 ⛄经办人 ---------- */
@@ -711,6 +812,9 @@ async function doSearch(kw){
   if (!g.nodes.length){ clearGraph(); toastEmpty(kw); return; }
   mergeGraph(g);
   const seed = g.nodes.find(n => n.level === 0) || g.nodes[0];
+  // 搜索已经把中心节点的一层邻居画出来了，等于"已经拉过数据"：
+  // 第一次点它就应该是收起，而不是再发一遍同样的请求
+  for (const n of state.nodes.values()) if (n.level === 0) n.expanded = true;
   state.selected = seed.id;
   renderHits(seed);
   autoFit = true;
@@ -737,6 +841,39 @@ async function expand(id){
   if (self) { self.hasMore = false; }
   autoFit = true;
   runSim(160);
+}
+
+/* 已经拉过数据的节点：再点一次把"只连着它"的子节点收起来（别的邻居还连着别人，不动） */
+function leafChildren(id){
+  const deg = new Map();
+  for (const e of state.edges){
+    deg.set(e.source, (deg.get(e.source)||0)+1);
+    deg.set(e.target, (deg.get(e.target)||0)+1);
+  }
+  return [...neighborsOf(id)]
+    .filter(x => x !== id)
+    .map(x => state.nodes.get(x))
+    .filter(m => m && (deg.get(m.id)||0) <= 1);
+}
+
+function collapseLeaves(id){
+  const kids = leafChildren(id);
+  if (!kids.length) return 0;
+  const drop = new Set(kids.map(k => k.id));
+  for (const kid of drop){
+    state.nodes.delete(kid);
+    if (state.selected === kid) state.selected = id;
+  }
+  state.edges = state.edges.filter(e => !drop.has(e.source) && !drop.has(e.target));
+  state.edgeSet = new Set(state.edges.map(e => e.source < e.target ? e.source+'|'+e.target : e.target+'|'+e.source));
+  const n = state.nodes.get(id);
+  if (n){
+    n.expanded = false;
+    n.hasMore = true;        // 收起后重新出现 +N 角标，提示"还能再展开"
+    n.childrenShown = 0;
+  }
+  state.gen++;               // 邻居缓存（hover 高亮）跟着失效
+  return drop.size;
 }
 
 /* 复制节点文本：Ctrl / ⌘ + 单击 */
@@ -786,6 +923,18 @@ async function loadDetail(id){
     <div style="font-size:16px;font-weight:700;word-break:break-all">${esc(d.label)}</div>
     <div class="kv"><span>命中记录</span><b>${fmt(d.hits)} 条</b></div>
     <div class="kv"><span>关联节点</span><b>${fmt(d.deg)} 个</b></div>`;
+
+  // 身份证：前 6 位是地区码，7~14 位是生日——这两条能直接判断"这号是不是真的"
+  if (d.kind === 'idcard'){
+    const i = idInfo(d.label);
+    if (i){
+      html += `<div class="kv"><span>归属地</span><b>${esc(i.region || '未知（代码不在表内）')}</b></div>
+        <div class="kv"><span>出生</span><b>${i.y}-${pad2(i.m)}-${pad2(i.d)}（${i.age} 岁）</b></div>
+        <div class="kv"><span>校验位</span><b style="color:${i.ok?'#33c48d':'#ffd166'}">${i.ok?'通过':'不符'}</b></div>`;
+    } else {
+      html += `<div class="kv"><span>形态</span><b style="color:#ff8b8b">不是有效身份证号</b></div>`;
+    }
+  }
 
   for (const k of order){
     const cnt = d.counts[k] || 0;
@@ -895,7 +1044,7 @@ cv.addEventListener('mousemove', ev=>{
     tip.style.top = (my+14)+'px';
     const dk = Object.entries(KIND).find(([k])=>k===n.kind);
     tip.innerHTML = `<b style="color:${dk?dk[1].color:'#fff'}">${esc(n.label)}</b><br>
-      命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}${n.hasMore?' · <span style="color:#ffd166">可展开</span>':''}`;
+      命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}${n.hasMore?' · <span style="color:#ffd166">可展开</span>':''}${shapeNote(n)}`;
   } else tip.style.display='none';
 });
 
@@ -925,7 +1074,16 @@ function selectNode(id){
   document.getElementById('tip').style.display = 'none';
   state.selected = id;
   const n = state.nodes.get(id);
-  if (n){ renderHits(n); loadDetail(id); draw(); expand(id); }
+  if (!n) return;
+  if (n.expanded){
+    const k = collapseLeaves(id);
+    if (k){
+      renderHits(n); loadDetail(id); draw();
+      flash(`已收起 ${k} 个只连着它的子节点（再点一次重新展开）`);
+      return;
+    }
+  }
+  renderHits(n); loadDetail(id); draw(); expand(id);
 }
 
 // macOS 的 Ctrl+单击等于右键，会被系统菜单吃掉：这里拦掉
@@ -987,7 +1145,7 @@ function renderKinds(){
   const el = document.getElementById('kinds');
   el.innerHTML = Object.entries(KIND).map(([k,v])=>
     `<button class="k ${state.kinds.has(k)?'on':'off'}" data-k="${k}" title="${v.label}">${v.icon}<span class="t">${v.label}</span></button>`).join('')
-    + `<button class="k strict ${state.strict?'on':'off'}" id="strictBtn" title="只显示 18 位身份证、11 位电话">± 位数</button>`;
+    + `<button class="k strict ${state.strict?'on':'off'}" id="strictBtn" title="只显示形态合理的身份证（18 位、不足百岁）与电话">± 位数</button>`;
   el.querySelectorAll('.k[data-k]').forEach(b=>{
     b.onclick = ()=> toggleKind(b.dataset.k);
   });
@@ -997,7 +1155,30 @@ function renderKinds(){
     renderKinds();
     draw();
   };
+  // 顶栏按钮只显示数量，省地方
+  const n = document.getElementById('kindsN');
+  if (n) n.textContent = state.kinds.size;
 }
+
+/* 类型面板：默认收起，点 🏷 才展开 */
+function openKinds(open){
+  const pop = document.getElementById('kindsPop');
+  if (!pop) return;
+  pop.hidden = open === undefined ? !pop.hidden : !open;
+  document.getElementById('kindsBtn').classList.toggle('on', !pop.hidden);
+}
+document.addEventListener('click', ev=>{
+  const pop = document.getElementById('kindsPop');
+  if (!pop || pop.hidden) return;
+  if (ev.target.closest('#kindsPop') || ev.target.closest('#kindsBtn')) return;
+  openKinds(false);
+});
+document.addEventListener('keydown', ev=>{
+  const tag = (ev.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea') return;
+  if (ev.key === 'Escape') { openKinds(false); return; }
+  if (ev.key === 't' || ev.key === 'T') { ev.preventDefault(); openKinds(); }
+});
 
 function renderLegend(){
   const el = document.getElementById('legend');
@@ -1160,6 +1341,8 @@ async function startApp(){
   loadViewPrefs();
   applyPanels();
   renderKinds();
+  document.getElementById('kindsBtn').onclick = (ev)=>{ ev.stopPropagation(); openKinds(); };
+  document.getElementById('kindsX').onclick = ()=> openKinds(false);
   renderLegend();
   renderUserbox();
   resize();
@@ -1217,6 +1400,7 @@ async function startApp(){
   startApp();
 })();
 </script>
+<script src="./region.js?v=1" charset="utf-8"></script>
 <script src="./footer.js?v=20261127b" charset="utf-8"></script>
 </body>
 </html>

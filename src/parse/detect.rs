@@ -32,25 +32,6 @@ impl Verdict {
     }
 }
 
-fn is_leap(y: u32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-fn days_in(y: u32, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(y) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
 /// 8 位日期是否真实（19900230 这种不算）
 pub fn date8_ok(s: &str) -> bool {
     if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -59,7 +40,8 @@ pub fn date8_ok(s: &str) -> bool {
     let y: u32 = s[0..4].parse().unwrap_or(0);
     let m: u32 = s[4..6].parse().unwrap_or(0);
     let d: u32 = s[6..8].parse().unwrap_or(0);
-    (1900..=2099).contains(&y) && (1..=12).contains(&m) && d >= 1 && d <= days_in(y, m)
+    // 交给统一的口径：日期真实、年份 1900..今年、年龄不足百岁
+    crate::normalize::birth_ok(y, m, d)
 }
 
 fn time_ok(s: &str) -> bool {
@@ -104,13 +86,14 @@ pub fn detect(raw: &str) -> Verdict {
     if c.len() == 18 && c[..17].bytes().all(|b| b.is_ascii_digit()) {
         let last = c.as_bytes()[17];
         if last.is_ascii_digit() || last == b'X' {
+            // 地区码、生日、年龄任何一项说不通，就不是身份证：
+            // 51010000000000 这类占位值、2099 年出生的号，一旦当人入库，
+            // 会把成百上千条无关记录连到同一个"人"上
+            if !crate::normalize::id_geo_birth_ok(&c) {
+                return Verdict::junk();
+            }
             if id_checksum_ok(&c) {
-                // 出生日期不存在的号（19800230…）是脏号，但仍然是一个具体的人
-                let mut v = Verdict::of(Kind::IdCard, 100);
-                if !date8_ok(&c[6..14]) {
-                    v.flags |= FLAG_ID_BAD as u32;
-                }
-                return v;
+                return Verdict::of(Kind::IdCard, 100);
             }
             // 校验位错 + 尾部 0000：Excel/Navicat 把 18 位号存成 double 丢精度，
             // 成百上千个不同的人会塌缩成同一个串，这种必须丢
@@ -125,14 +108,17 @@ pub fn detect(raw: &str) -> Verdict {
 
     // ---- 15 位老身份证：6 位地区 + 6 位生日 + 3 位顺序码，生日必须真实
     if c.len() == 15 && all_digits(&c) {
-        let y: u32 = format!("19{}", &c[6..8]).parse().unwrap_or(0);
-        let m: u32 = c[8..10].parse().unwrap_or(0);
-        let d: u32 = c[10..12].parse().unwrap_or(0);
-        if (1..=12).contains(&m) && d >= 1 && d <= days_in(y, m) {
+        let mut full = String::with_capacity(18);
+        full.push_str(&c[0..6]);
+        full.push_str("19");
+        full.push_str(&c[6..15]);
+        if crate::normalize::id_geo_birth_ok(&full) {
             let mut v = Verdict::of(Kind::IdCard, 70);
             v.flags |= FLAG_ID_BAD as u32;
             return v;
         }
+        // 15 位数字但生日/地区说不通：不是老身份证。这里不下 junk 结论——
+        // 「0086 13900001655」这类去掉国际区号后正好 15 位，还要继续往下按电话认。
     }
 
     // ---- 14/12 位时间戳：绝不可能是身份证
@@ -162,20 +148,15 @@ pub fn detect(raw: &str) -> Verdict {
         }
     }
 
-    // ---- 座机：区号 0 + 7/8 位号码，可带 - 或分机
-    let land: String = t
+    // ---- 座机：区号 010 / 02x / 0[3-9]xx + 7/8 位号码，可带 - 或空格
+    // 「0 开头的 10~12 位」不再一律算电话：0100002961 这种单位编码会造出假座机节点
+    let sep_only = t
         .chars()
-        .filter(|ch| ch.is_ascii_digit() || *ch == '-')
-        .collect();
-    if land.len() >= 10 && land.len() <= 24 {
-        let parts: Vec<&str> = land.split('-').filter(|p| !p.is_empty()).collect();
-        if let Some(area) = parts.first() {
-            if area.len() >= 3 && area.len() <= 4 && area.starts_with('0') && all_digits(area) {
-                let num = parts.get(1).copied().unwrap_or("");
-                if (7..=8).contains(&num.len()) && all_digits(num) {
-                    return Verdict::of(Kind::Phone, 88);
-                }
-            }
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '(' | ')' | '+'));
+    if sep_only {
+        let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+        if (10..=12).contains(&digits.len()) && crate::normalize::landline_ok(&digits) {
+            return Verdict::of(Kind::Phone, 88);
         }
     }
 
@@ -193,7 +174,12 @@ pub fn detect(raw: &str) -> Verdict {
 
     // ---- 邮编：整格就是 6 位数字（带「邮编」前缀也认）。可信度低，
     // 只在列本身说"这是邮编"或列判不出来时才采用
-    if c.len() == 6 && all_digits(&c) && cjk_n == 0 && !c.starts_with('0') && t.chars().count() <= 8 {
+    // 中国大陆邮编首位是 1~8；000000 / 999999 / 111111 这类是占位，不是邮编
+    let postal_shape = c.len() == 6
+        && all_digits(&c)
+        && (b'1'..=b'8').contains(&c.as_bytes()[0])
+        && !c.bytes().all(|b| b == c.as_bytes()[0]);
+    if postal_shape && cjk_n == 0 && t.chars().count() <= 8 {
         return Verdict::of(Kind::Postal, 45);
     }
 
@@ -393,6 +379,21 @@ pub fn split_persons(ents: Vec<crate::model::Entity>) -> Vec<Vec<crate::model::E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codes_and_placeholders_are_not_person_fields() {
+        // 编码进了姓名列（C1010…）不能变成"人"
+        assert!(detect("C1010251006363").kind.is_none());
+        // 单位编码不是座机
+        assert!(detect("0100002961").kind.is_none());
+        // 占位邮编
+        assert!(detect("999999").kind.is_none());
+        assert!(detect("000000").kind.is_none());
+        // 18 位但生日是 2099 年 → 不是身份证
+        assert!(detect("510104209901011234").junk);
+        // 正常号仍然是身份证
+        assert_eq!(detect("510104199001011230").kind, Some(Kind::IdCard));
+    }
 
     #[test]
     fn idcard_strong() {

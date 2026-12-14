@@ -609,6 +609,29 @@ phone / ID card (by length); two or more address keywords (省/市/区/街/号/�
 any other CJK text → name + agent + address prefix. A full address can therefore never be reduced to
 `111401` and answered as a postal code.
 
+#### Node shape checks, and where an ID card is from
+
+Every node is checked against the shape it claims to have before it is drawn, so one badly parsed column
+cannot fill the canvas with fake people:
+
+| Kind | Must look like | Otherwise |
+|---|---|---|
+| 💙 name | Chinese characters only, or characters plus a trailing duplicate serial (`张2599`); Latin names spelled in letters | codes such as `C1010251006363`, `110101`, and organisation names (`…公司`, `…大厦`) are rejected — **at import time too**, they never become nodes |
+| 🆔 ID card | 18 digits, real province code, real birthday, age 0–100 | `510104209901011234` (born 2099) and placeholder ids are dropped |
+| ☎️ phone | mobile `1[3-9]` + 9 digits; landline = real area code (`010`/`02x`/`0[3-9]xx`) + 7–8 digits not starting with `0` | `0100002961` (a unit code) is not a phone |
+| ✉️ postcode | 6 digits starting 1–8, not all the same | `000000`, `999999` are noise |
+| 🏠 address | 4+ characters | — |
+
+Hovering an 🆔 node shows **where the holder is from** (decoded from the first six digits, province /
+city / district), the birth date, the age and whether the checksum digit matches; the right-hand panel
+shows the same rows. Toggling `± 位数` turns these checks off if you want to see the raw junk as well.
+
+#### Click again to fold a node
+
+The first click on a node fetches its children (one more ring, hard stop at three). Clicking it **again**
+hides the children that hang off nothing but this node — the ones that were only bloating the canvas —
+and leaves the shared ones in place. The node keeps a `+N` badge, so one more click brings them back.
+
 #### What is drawn by default
 
 Out of the box only four kinds appear: **💙 name, 🆔 ID card (18 digits), ☎️ phone (11 digits), 🏠 address**.
