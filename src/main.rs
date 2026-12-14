@@ -677,7 +677,7 @@ fn main() -> Result<()> {
                 );
             }
             let seeds: Vec<u64> = hits.iter().filter_map(|h| graph::unhex(&h.id)).collect();
-            let g = graph::subgraph(s, &seeds, depth, fanout)?;
+            let g = graph::subgraph(s, &seeds, depth, fanout, None)?;
             println!("\n子图：{} 个节点 / {} 条边", g.nodes.len(), g.edges.len());
             for n in g.nodes.iter().take(60) {
                 println!(

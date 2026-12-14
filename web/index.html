@@ -24,12 +24,12 @@
   #app.hide-right #right{display:none}
   #app.hide-left.hide-right{grid-template-columns:0 minmax(0,1fr) 0}
   @media (max-width:820px){.stats{display:none}footer.site-footer{padding:6px 10px;font-size:11px}}
-  header{position:fixed;inset:0 0 auto 0;z-index:30;min-height:52px;display:flex;align-items:center;gap:14px;padding:0 16px;
+  header{position:fixed;inset:0 0 auto 0;z-index:30;min-height:52px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:6px 16px;
     border-bottom:1px solid var(--line);background:#0e1420f2;
     backdrop-filter:saturate(150%) blur(10px);-webkit-backdrop-filter:saturate(150%) blur(10px)}
   .brand{font-weight:700;letter-spacing:.5px;color:#cfe3ff}
   .brand span{color:var(--name)}
-  #q{flex:1;max-width:460px;height:32px;border-radius:8px;border:1px solid var(--line);
+  #q{flex:1 1 220px;min-width:140px;max-width:460px;height:32px;border-radius:8px;border:1px solid var(--line);
     background:#0a1018;color:var(--fg);padding:0 12px;outline:none}
   #q:focus{border-color:#2f6fbf;box-shadow:0 0 0 3px #2f6fbf22}
   button{background:#182234;color:var(--fg);border:1px solid var(--line);border-radius:8px;
@@ -40,7 +40,23 @@
     background:#2f6fbf;box-shadow:0 0 0 2px #0e1420}
   button.tgl.on{background:#1b2f4d;border-color:#2f6fbf;color:#dbeaff}
   button.tgl.on::after{background:#4f9dff}
-  .stats{margin-left:auto;color:var(--dim);font-variant-numeric:tabular-nums}
+  header button{flex:0 0 auto;white-space:nowrap}
+  .brand{flex:0 0 auto;white-space:nowrap}
+  .stats{margin-left:auto;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+  /* 顶部类型开关：默认只开 姓名/身份证/电话/地址 */
+  .kinds{display:flex;align-items:center;gap:4px;flex:0 0 auto;flex-wrap:wrap;scrollbar-width:none}
+  .kinds::-webkit-scrollbar{display:none}
+  .k{display:inline-flex;align-items:center;gap:4px;padding:4px 8px;border-radius:999px;cursor:pointer;
+    border:1px solid #1d2a3a;background:#0a1018;color:#8fa3ba;font-size:11px;line-height:1;white-space:nowrap;
+    font-family:inherit;transition:background .12s,border-color .12s,opacity .12s}
+  .k:hover{border-color:#2b3d55}
+  .k.on{color:#dbe7f3;background:#121b28;border-color:#2b3d55}
+  .k.off{opacity:.42}
+  .k .t{letter-spacing:0}
+  .k.strict{color:#ffd166}
+  .k.strict.on{background:#22190a;border-color:#5a4213;color:#ffd166}
+  @media (max-width:1599px){.k .t{display:none}}
+  @media (max-width:1300px){.stats{display:none}}
   #left{grid-column:1;grid-row:1}
   #stage{grid-column:2;grid-row:1}
   #right{grid-column:3;grid-row:1}
@@ -128,6 +144,7 @@
     <button id="fit">适配</button>
     <button id="tglLeft" class="tgl" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
     <button id="tglRight" class="tgl" title="显示/隐藏右栏：节点详情（快捷键 ]）">详情 ◨</button>
+    <div class="kinds" id="kinds"></div>
     <div class="stats" id="stats">加载中…</div>
     <div class="userbox" id="userbox"></div>
   </header>
@@ -240,8 +257,12 @@ const state = {
   nodes: new Map(),      // id -> node
   edges: [],             // {source,target,weight,family}
   edgeSet: new Set(),
-  hiddenKinds: new Set(),
+  // 默认只看 姓名 / 身份证 / 电话 / 地址；邮编、经办人在设置里按需打开
+  kinds: new Set(['name','idcard','phone','address']),
+  // 严格位数：身份证只认 18 位、电话只认 11 位（挡掉 9 位序号、14 位占位号这类噪声）
+  strict: true,
   gen: 0,               // 图结构版本：每次查询/展开/清空 +1，邻接缓存据此失效
+  lastQuery: '',        // 最近一次搜索词：切换类型开关后按新类型重查
   selected: null,
   view: {x:0, y:0, k:1},
   drag: null,
@@ -349,8 +370,33 @@ function radius(n){
   return 7 + Math.min(13, Math.log2(1 + (n.hits||1)) * 2.2);
 }
 
+const KIND_KEY = 'pii.kinds', STRICT_KEY = 'pii.strict';
+function loadViewPrefs(){
+  try {
+    const v = JSON.parse(localStorage.getItem(KIND_KEY) || 'null');
+    if (Array.isArray(v)) state.kinds = new Set(v.filter(k => KIND[k]));
+    const s = localStorage.getItem(STRICT_KEY);
+    if (s !== null) state.strict = s === '1';
+  } catch (e) { /* 隐私模式下 localStorage 不可用，用默认值 */ }
+}
+function saveViewPrefs(){
+  try {
+    localStorage.setItem(KIND_KEY, JSON.stringify([...state.kinds]));
+    localStorage.setItem(STRICT_KEY, state.strict ? '1' : '0');
+  } catch (e) {}
+}
+function kindParam(){
+  return [...state.kinds].join(',');
+}
+
 function visible(n){
-  return !state.hiddenKinds.has(n.kind);
+  if (n.level === 0) return true;   // 查询命中的种子节点永远显示，否则一查就被自己藏掉
+  if (!state.kinds.has(n.kind)) return false;
+  if (!state.strict) return true;
+  // 位数不对的多半是序号 / 占位号码，默认不画，避免一眼全是错关联
+  if (n.kind === 'idcard') return /^[0-9]{17}[0-9Xx]$/.test(n.label || '');
+  if (n.kind === 'phone') return /^[0-9]{11}$/.test(n.label || '');
+  return true;
 }
 
 /* ---------- 用 emoji 当节点图标：💙姓名 🆔身份证 ☎️电话 🏠地址 ✉️邮编 ⛄经办人 ---------- */
@@ -658,8 +704,10 @@ function clearGraph(){
 
 async function doSearch(kw){
   if (!kw.trim()) return;
+  state.lastQuery = kw.trim();
   clearGraph();
-  const g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40`);
+  const kp = kindParam();
+  const g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
   if (!g.nodes.length){ clearGraph(); toastEmpty(kw); return; }
   mergeGraph(g);
   const seed = g.nodes.find(n => n.level === 0) || g.nodes[0];
@@ -682,7 +730,8 @@ async function expand(id){
   if ((n.level ?? 0) >= MAX_LEVEL) { flash('已到第 3 层，不再展开'); return; }
   if (n.expanded && !n.hasMore) { flash('该节点已展开完毕'); return; }
   n.expanded = true;
-  const g = await api(`/api/graph?seed=${id}&depth=1&fanout=40`);
+  const kp = kindParam();
+  const g = await api(`/api/graph?seed=${id}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
   mergeGraph(g);
   const self = state.nodes.get(id);
   if (self) { self.hasMore = false; }
@@ -924,17 +973,38 @@ function fitNode(n){
 }
 
 /* ---------- 初始化 ---------- */
+function toggleKind(k){
+  if (state.kinds.has(k)) state.kinds.delete(k); else state.kinds.add(k);
+  saveViewPrefs();
+  renderKinds();
+  renderLegend();
+  // 服务端按 kinds 取邻居：换类型后重查一次，隐藏的类型才不会白占 fanout 名额
+  if (state.lastQuery && state.lastQuery.trim()) { doSearch(state.lastQuery); return; }
+  draw();
+}
+
+function renderKinds(){
+  const el = document.getElementById('kinds');
+  el.innerHTML = Object.entries(KIND).map(([k,v])=>
+    `<button class="k ${state.kinds.has(k)?'on':'off'}" data-k="${k}" title="${v.label}">${v.icon}<span class="t">${v.label}</span></button>`).join('')
+    + `<button class="k strict ${state.strict?'on':'off'}" id="strictBtn" title="只显示 18 位身份证、11 位电话">± 位数</button>`;
+  el.querySelectorAll('.k[data-k]').forEach(b=>{
+    b.onclick = ()=> toggleKind(b.dataset.k);
+  });
+  document.getElementById('strictBtn').onclick = ()=>{
+    state.strict = !state.strict;
+    saveViewPrefs();
+    renderKinds();
+    draw();
+  };
+}
+
 function renderLegend(){
   const el = document.getElementById('legend');
   el.innerHTML = Object.entries(KIND).map(([k,v])=>
-    `<div class="li${state.hiddenKinds.has(k)?' off':''}" data-k="${k}">${shapeSVG(k, v.color, 14)}${v.label}</div>`).join('');
+    `<div class="li${state.kinds.has(k)?'':' off'}" data-k="${k}">${shapeSVG(k, v.color, 14)}${v.label}</div>`).join('');
   el.querySelectorAll('.li').forEach(li=>{
-    li.onclick = ()=>{
-      const k = li.dataset.k;
-      if (state.hiddenKinds.has(k)) state.hiddenKinds.delete(k); else state.hiddenKinds.add(k);
-      li.classList.toggle('off');
-      draw();
-    };
+    li.onclick = ()=> toggleKind(li.dataset.k);
   });
 }
 
@@ -1087,7 +1157,9 @@ async function startApp(){
   if (APP_STARTED) return;
   APP_STARTED = true;
 
+  loadViewPrefs();
   applyPanels();
+  renderKinds();
   renderLegend();
   renderUserbox();
   resize();

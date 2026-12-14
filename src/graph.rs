@@ -172,7 +172,15 @@ pub fn search(store: &dyn GraphStore, q: &str, kind: Option<Kind>, limit: usize)
 }
 
 /// 从若干种子出发做 BFS，最多 depth 层、每节点最多 fanout 个子节点
-pub fn subgraph(store: &dyn GraphStore, seeds: &[u64], depth: u32, fanout: usize) -> Result<SubGraph> {
+/// allow: 每个 Kind 是否参与取邻居（None = 全部）。被关掉的类型不占 fanout 名额，
+/// 否则一个邮编/经办人节点就能把 40 个位置吃光，看起来像"展开没东西"。
+pub fn subgraph(
+    store: &dyn GraphStore,
+    seeds: &[u64],
+    depth: u32,
+    fanout: usize,
+    allow: Option<&[bool; 6]>,
+) -> Result<SubGraph> {
     use std::collections::{HashMap, VecDeque};
 
     let mut level: HashMap<u64, u32> = HashMap::new();
@@ -206,6 +214,11 @@ pub fn subgraph(store: &dyn GraphStore, seeds: &[u64], depth: u32, fanout: usize
         'outer: while picked.len() < fanout {
             let mut progressed = false;
             for k in [0u8, 1, 2, 3, 4, 5] {
+                if let Some(a) = allow {
+                    if !a[k as usize] {
+                        continue;
+                    }
+                }
                 if let Some(v) = by_kind.get(&k) {
                     if let Some(item) = v.get(depth_i) {
                         picked.push(item.clone());

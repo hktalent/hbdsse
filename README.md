@@ -593,19 +593,31 @@ physical device, not globally.
 | only remember a few characters in the middle of an address (`示例花园`) | only when exact and prefix both miss does it fall back to a **substring scan** (v2 segment, capped at 250 ms / 4×limit); the hit is the address node itself, never a digit fragment matched into another kind |
 | click a node | expand one more level (hard stop at 3) |
 | `+N` badge | how many children are still collapsed |
-
-Search first decides **what the input is**, then picks the spaces to look in: all digits → postal /
-phone / ID card (by length); two or more address keywords (省/市/区/街/号/栋/单元/室…) → address only;
-any other CJK text → name + agent + address prefix. A full address can therefore never be reduced to
-`111401` and answered as a postal code.
 | hover a node | it lights up together with its **1-hop neighbours**: each neighbour gets a coloured halo, the edges to it thicken, everything else fades — the fastest way to see "what else is bound to this phone" without clicking |
 | drag a node | the node **and its 1-hop neighbours move together** as a rigid group (relative positions are preserved), so you can pull a dense cluster aside and keep reading it |
 | drag empty space / wheel / double-click | pan / zoom / focus |
 | `Ctrl/⌘ + click` a node (or a neighbour row in the detail panel) | copy that node's full text to the clipboard — handy for pasting an ID into another tool |
 | node icon | 💙 name · 🆔 ID card · ☎️ phone · 🏠 address · ✉️ postcode · ⛄ case handler; icon size and the `+N` badge carry the hit count |
+| top chips 💙🆔☎️🏠✉️⛄ | switch kinds on/off; only the first four are on by default |
+| `± 位数` | keep only 18-character ID numbers and 11-digit phones (drops row serials and placeholders) |
 | `[` / `]` | toggle the left (hits + legend) / right (detail) panel; both start hidden so the canvas gets the whole window, the choice is remembered in `localStorage` |
 | `?q=赵六&expand=phone,address` | shareable link that auto-expands the first child of each kind |
 | `?q=赵六&panels=left,right` (or `panels=1`) | open the link with the side panels already visible |
+
+Search first decides **what the input is**, then picks the spaces to look in: all digits → postal /
+phone / ID card (by length); two or more address keywords (省/市/区/街/号/栋/单元/室…) → address only;
+any other CJK text → name + agent + address prefix. A full address can therefore never be reduced to
+`111401` and answered as a postal code.
+
+#### What is drawn by default
+
+Out of the box only four kinds appear: **💙 name, 🆔 ID card (18 digits), ☎️ phone (11 digits), 🏠 address**.
+Postcode (✉️) and case handler (⛄) stay off, and the `± 位数` button additionally drops ID numbers that
+are not 18 characters and phone numbers that are not 11 digits — in real libraries those are mostly row
+serials and placeholder numbers such as `51010000000000`, not identities. Both choices are stored per
+browser (`localStorage: pii.kinds`, `pii.strict`), and toggling a kind re-runs the query with `kinds=…`
+so the server never spends neighbour slots on kinds you cannot see. The node you searched for is always
+drawn, even when its own kind is switched off.
 
 The `+N` badge on a ring node is the number of children still collapsed, so you can tell at a glance
 whether a branch is worth opening. Each click on a node adds exactly one more ring; the hard stop is

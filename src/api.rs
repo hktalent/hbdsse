@@ -464,9 +464,23 @@ async fn graph_handler(
         return Json(json!({"nodes": [], "edges": [], "truncated": false})).into_response();
     }
 
+    // kinds=name,idcard,phone,address：只让这些类型参与取邻居，
+    // 被关掉的邮编/经办人不再占 fanout 名额（前端开关直接映射到这里）
+    let allow: Option<[bool; 6]> = q.get("kinds").and_then(|v| {
+        let mut a = [false; 6];
+        let mut any = false;
+        for name in v.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+            if let Some(k) = crate::model::Kind::from_str_opt(name) {
+                a[k as usize] = true;
+                any = true;
+            }
+        }
+        if any { Some(a) } else { None }
+    });
+
     let s = st.store.read().unwrap().clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
-        let g = graph::subgraph(&*s, &seeds, depth, fanout)?;
+        let g = graph::subgraph(&*s, &seeds, depth, fanout, allow.as_ref())?;
         Ok(serde_json::to_value(g)?)
     })
     .await;
