@@ -164,6 +164,20 @@
   table.users td.ops button{padding:3px 8px;font-size:11px;margin-left:6px}
   table.users .role{color:#ffd166}
   table.users .k{color:#8fd0ff}
+  /* 安全中心：封禁列表 */
+  .sec-hint{color:var(--dim);font-size:12px;line-height:1.7;margin-bottom:10px}
+  .sec-hint b{color:#cfe3ff}
+  .sec-policy{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+  .sec-policy span{padding:3px 9px;border-radius:999px;border:1px solid var(--line);
+    background:#0a1018;color:var(--dim);font-size:11px}
+  .sec-policy b{color:#8fd0ff}
+  table.users td.kind{white-space:nowrap}
+  .kind-brute{color:#ffd166}
+  .kind-attack{color:#ff8fa3}
+  .kind-manual{color:#8fd0ff}
+  table.users td.why{max-width:320px;color:#b9c8da}
+  table.users td.mono{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,monospace;color:#d7e5f5}
+  table.users tr.empty td{color:var(--dim);text-align:center;padding:18px 0;border-bottom:none}
 </style>
 </head>
 <body>
@@ -256,6 +270,30 @@
       </form>
       <div class="err" id="usersErr"></div>
       <div id="usersList"></div>
+    </div>
+  </div>
+</div>
+
+<!-- 管理员：安全中心（IP 黑名单 / 解封） -->
+<div id="secMask" class="mask" hidden>
+  <div class="panel-card">
+    <div class="panel-head"><b>🛡 安全中心 · IP 黑名单</b><button id="secClose" title="关闭">×</button></div>
+    <div class="panel-body">
+      <div class="sec-hint" id="secYou">当前访问 IP：读取中…</div>
+      <div class="sec-policy" id="secPolicy"></div>
+      <form class="adduser" id="secBlockForm">
+        <input id="sbIp" placeholder="要封禁的 IP（v4 / v6）" autocomplete="off" required />
+        <input id="sbDays" type="number" min="0" max="3650" value="30" title="天数，0 = 永久" style="width:110px" />
+        <input id="sbReason" style="flex:1;min-width:220px" placeholder="原因（可留空）" autocomplete="off" />
+        <button type="submit">拉黑</button>
+      </form>
+      <div class="err" id="secErr"></div>
+      <div id="secList">加载中…</div>
+      <div class="sec-hint" style="margin-top:12px">
+        规则：同一 IP 连续输错密码 <b id="secMaxFail">3</b> 次封 <b id="secFailDays">7</b> 天；
+        命中注入 / 扫描器 / 目录探测等攻击特征立即拉黑（<b id="secAttackDays">30</b>）；
+        回环地址永不封禁。解封后失败计数一起清零，管理员可通过此处「解封」放行。
+      </div>
     </div>
   </div>
 </div>
@@ -1939,9 +1977,12 @@ function renderUserbox(){
   const n = (ME.allow || []).length;
   box.innerHTML = `<span class="who">${esc(ME.name)}</span><span>${admin?'管理员':`授权 ${n} 个号码`}</span>` +
     (admin ? '<button id="btnUsers" title="帐号管理">帐号</button>' : '') +
+    (admin ? '<button id="btnSecurity" title="安全中心：查看与解封被拉黑的 IP">🛡 安全</button>' : '') +
     '<button id="btnLogout" title="退出登录">退出</button>';
   const bu = document.getElementById('btnUsers');
   if (bu) bu.onclick = openUsers;
+  const bs = document.getElementById('btnSecurity');
+  if (bs) bs.onclick = openSecurity;
   document.getElementById('btnLogout').onclick = async ()=>{
     try{ await jpost('/api/logout'); }catch(e){}
     location.reload();
@@ -2026,6 +2067,98 @@ document.getElementById('addUserForm').addEventListener('submit', async ev=>{
     document.getElementById('nuAllow').value = '';
     flash(`已添加帐号 ${name}`);
     loadUsers();
+  }catch(e){ err.textContent = e.message; }
+});
+
+/* ---------- 管理员：安全中心（IP 黑名单） ---------- */
+const KIND_LABEL = { brute: '密码爆破', attack: '攻击行为', manual: '手动封禁' };
+
+function fmtTime(sec){
+  if (!sec) return '—';
+  const d = new Date(sec * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function fmtUntil(sec){
+  if (!sec) return '永久';
+  const left = sec - Math.floor(Date.now() / 1000);
+  if (left <= 0) return '已过期';
+  const days = Math.floor(left / 86400);
+  const hours = Math.floor((left % 86400) / 3600);
+  return (days ? `${days} 天` : `${hours} 小时`) + `（${fmtTime(sec)}）`;
+}
+
+function openSecurity(){
+  document.getElementById('secMask').hidden = false;
+  document.getElementById('secErr').textContent = '';
+  loadSecurity();
+}
+document.getElementById('secClose').onclick = ()=>{ document.getElementById('secMask').hidden = true; };
+document.getElementById('secMask').addEventListener('click', ev=>{
+  if (ev.target.id === 'secMask') ev.currentTarget.hidden = true;
+});
+
+async function loadSecurity(){
+  const list = document.getElementById('secList');
+  try{
+    const d = await api('/api/security/blocks');
+    document.getElementById('secYou').innerHTML =
+      `当前访问 IP：<b>${esc(d.you || '未知')}</b>` +
+      `<span style="color:var(--dim)">（走 Cloudflare 隧道时取自 CF-Connecting-IP，直连时取 TCP 对端）</span>`;
+    const pol = document.getElementById('secPolicy');
+    pol.innerHTML =
+      `<span>错误 <b>${d.max_fail}</b> 次 → 封 <b>${d.fail_days}</b> 天</span>` +
+      `<span>攻击特征 → 封 <b>${d.attack_days ? d.attack_days + ' 天' : '永久'}</b></span>` +
+      `<span>当前封禁 <b>${(d.blocks||[]).length}</b> 个</span>` +
+      `<span title="${esc(d.path||'')}">封禁表落盘在库旁边</span>`;
+    const blocks = d.blocks || [];
+    if (!blocks.length){
+      list.innerHTML = '<table class="users"><tbody><tr class="empty"><td>暂无封禁记录</td></tr></tbody></table>';
+      return;
+    }
+    list.innerHTML = `<table class="users"><thead><tr>
+        <th>IP</th><th>类型</th><th>原因</th><th>命中</th><th>封禁时间</th><th>剩 余</th><th></th>
+      </tr></thead><tbody>` + blocks.map(b=>`<tr>
+        <td class="mono">${esc(b.ip)}</td>
+        <td class="kind ${'kind-'+(b.kind||'')}">${esc(KIND_LABEL[b.kind] || b.kind || '')}</td>
+        <td class="why">${esc(b.reason||'')}</td>
+        <td class="mono">${b.hits||1}</td>
+        <td class="mono">${fmtTime(b.created)}</td>
+        <td class="mono">${fmtUntil(b.until)}</td>
+        <td class="ops"><button data-unblock="${esc(b.ip)}">解封</button></td>
+      </tr>`).join('') + '</tbody></table>';
+    list.querySelectorAll('button[data-unblock]').forEach(btn=>{
+      btn.onclick = ()=> unblockIp(btn.dataset.unblock);
+    });
+  }catch(e){
+    list.textContent = '加载失败：' + e.message;
+  }
+}
+
+async function unblockIp(ip){
+  const err = document.getElementById('secErr');
+  err.textContent = '';
+  try{
+    await jpost('/api/security/unblock', { ip });
+    flash(`已解封 ${ip}`);
+    loadSecurity();
+  }catch(e){ err.textContent = e.message; }
+}
+
+document.getElementById('secBlockForm').addEventListener('submit', async ev=>{
+  ev.preventDefault();
+  const err = document.getElementById('secErr');
+  err.textContent = '';
+  const ip = document.getElementById('sbIp').value.trim();
+  const days = Number(document.getElementById('sbDays').value || 0);
+  const reason = document.getElementById('sbReason').value.trim();
+  if (!ip) return;
+  try{
+    await jpost('/api/security/block', { ip, days, reason });
+    document.getElementById('sbIp').value = '';
+    document.getElementById('sbReason').value = '';
+    flash(`已拉黑 ${ip}`);
+    loadSecurity();
   }catch(e){ err.textContent = e.message; }
 });
 

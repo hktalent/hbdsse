@@ -1,14 +1,16 @@
 //! HTTP API + 静态前端 + 登录鉴权（按指定号码授权）
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::middleware as axum_mw;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -17,6 +19,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{self, AuthStore, Session};
+use crate::guard::{self, Guard};
 use crate::graph::{self, hex, unhex};
 use crate::model::Kind;
 use crate::store::GraphStore;
@@ -25,6 +28,8 @@ pub struct AppState {
     /// 可热切换：build 换代后，后台线程直接换掉这里面的 Arc，旧文件句柄自然退役
     pub store: Arc<std::sync::RwLock<Arc<dyn GraphStore>>>,
     pub auth: Arc<AuthStore>,
+    /// 反爆破 / 黑名单（<db>.guard.json）
+    pub guard: Arc<Guard>,
 }
 
 pub async fn serve(
@@ -33,8 +38,9 @@ pub async fn serve(
     web_dir: PathBuf,
     port: u16,
     auth: Arc<AuthStore>,
+    guard: Arc<Guard>,
 ) -> Result<()> {
-    let state = Arc::new(AppState { store, auth });
+    let state = Arc::new(AppState { store, auth, guard });
 
     let index = web_dir.join("index.html");
     let static_srv = ServeDir::new(&web_dir).not_found_service(ServeFile::new(index));
@@ -48,6 +54,9 @@ pub async fn serve(
         .route("/api/users/{name}", delete(user_delete))
         .route("/api/users/{name}/password", post(user_password))
         .route("/api/users/{name}/allow", post(user_allow))
+        .route("/api/security/blocks", get(guard::list))
+        .route("/api/security/block", post(guard::block))
+        .route("/api/security/unblock", post(guard::unblock))
         .route("/api/stats", get(stats))
         .route("/api/search", get(search))
         .route("/api/graph", get(graph_handler))
@@ -55,6 +64,7 @@ pub async fn serve(
         .route("/api/neighbors/{id}", get(neighbors))
         .fallback_service(static_srv)
         .layer(CorsLayer::permissive())
+        .layer(axum_mw::from_fn_with_state(state.clone(), guard::middleware))
         .with_state(state);
 
     let addr = format!("0.0.0.0:{port}");
@@ -68,7 +78,11 @@ pub async fn serve(
 
     println!("PII Graph 已启动: http://127.0.0.1:{port}");
     println!("（优雅退出：Ctrl-C 或 kill -TERM <pid>）");
-    axum::serve(listener, app)
+    // 带上 TCP 对端地址：判断真实 IP、区分代理与直连都要用它
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     let _ = std::fs::remove_file(&pid_file);
@@ -177,10 +191,17 @@ struct LoginReq {
     password: String,
 }
 
-async fn login(State(st): State<Arc<AppState>>, Json(req): Json<LoginReq>) -> Response {
+async fn login(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<LoginReq>,
+) -> Response {
     let name = req.name.trim();
+    let ip: IpAddr = st.guard.client_ip(&headers, peer.ip());
     match st.auth.login(name, &req.password) {
         Ok(Some((token, sess))) => {
+            st.guard.login_ok(ip);
             let mut resp = Json(json!({
                 "name": sess.name,
                 "role": sess.role,
@@ -193,10 +214,64 @@ async fn login(State(st): State<Arc<AppState>>, Json(req): Json<LoginReq>) -> Re
         Ok(None) => {
             // 失败也等一下，避免用高速枚举猜密码
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            (StatusCode::UNAUTHORIZED, Json(json!({"error": "帐号或密码错误"}))).into_response()
+            // 同一 IP 连续错够次数就封：默认 3 次封 7 天
+            let (n, block) = st.guard.login_fail(ip, name);
+            if let Some(b) = block {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": format!(
+                            "密码连续错误 {} 次，该 IP 已封禁 {} 天（解封时间 {}），请联系管理员解封",
+                            n, st.guard.fail_days(), fmt_block_until(b.until)
+                        ),
+                        "blocked": true,
+                        "until": b.until,
+                    })),
+                )
+                    .into_response();
+            }
+            let left = st.guard.max_fail().saturating_sub(n);
+            let msg = if left <= 1 {
+                format!("帐号或密码错误，再错 {} 次将封禁该 IP {} 天", left, st.guard.fail_days())
+            } else {
+                "帐号或密码错误".to_string()
+            };
+            (StatusCode::UNAUTHORIZED, Json(json!({"error": msg, "fails": n}))).into_response()
         }
         Err(e) => bad_request(e.to_string()),
     }
+}
+
+/// 封禁截止时间（Unix 秒）转本地可读时间，给登录报错文案用
+fn fmt_block_until(until: u64) -> String {
+    if until == 0 {
+        return "永久".into();
+    }
+    // 不引入 chrono 只为一行提示：自己按 UTC 秒算年月日
+    let mut days = until / 86_400;
+    let secs = until % 86_400;
+    let (h, mi) = (secs / 3600, (secs % 3600) / 60);
+    let mut year = 1970i64;
+    loop {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let yd = if leap { 366 } else { 365 };
+        if days < yd {
+            break;
+        }
+        days -= yd;
+        year += 1;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let mdays = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 1;
+    for d in mdays {
+        if days < d {
+            break;
+        }
+        days -= d;
+        month += 1;
+    }
+    format!("{year:04}-{month:02}-{:02} {h:02}:{mi:02} UTC", days + 1)
 }
 
 async fn logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -224,6 +299,11 @@ async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
 }
 
 /* ---------------- 帐号管理（仅管理员） ---------------- */
+
+/// 给 guard 模块复用：管理员校验
+pub fn require_admin_pub(st: &AppState, headers: &HeaderMap) -> Result<Session, Response> {
+    require_admin(st, headers)
+}
 
 fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<Session, Response> {
     match session_of(st, headers) {

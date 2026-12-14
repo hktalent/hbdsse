@@ -5,6 +5,7 @@ mod audit;
 mod auth;
 mod demo;
 mod graph;
+mod guard;
 mod ingest;
 mod model;
 mod normalize;
@@ -131,6 +132,22 @@ enum Cmd {
         /// 关掉「代切换热加载」（默认开：导入完成后 2 秒内自动用上新数据）
         #[arg(long)]
         no_reload: bool,
+        /// 同一 IP 连续输错几次密码就封（默认 3）
+        #[arg(long, default_value_t = guard::DEFAULT_MAX_FAIL)]
+        max_fail: u32,
+        /// 密码爆破封禁天数（默认 7）
+        #[arg(long, default_value_t = guard::DEFAULT_FAIL_DAYS)]
+        fail_days: u64,
+        /// 攻击特征封禁天数，0 = 永久（默认 30）
+        #[arg(long, default_value_t = guard::DEFAULT_ATTACK_DAYS)]
+        attack_days: u64,
+        /// 黑名单文件路径（默认库旁边 `<db>.guard.json`）
+        #[arg(long)]
+        guard_file: Option<PathBuf>,
+        /// 受信代理网段（逗号分隔，只有这些来源的转发头才采信）；
+        /// 默认回环 + 私网 + docker 网关，因为 cloudflared 在容器里回源
+        #[arg(long)]
+        trust_proxies: Option<String>,
     },
     /// 构建 v2 段：解析 → 外部排序 → 顺序写出（无随机写，无悬崖）
     Build {
@@ -448,7 +465,18 @@ fn main() -> Result<()> {
                 eprintln!("   如果这不是预期，加 --reset 从空库重建。");
             }
         }
-        Cmd::Serve { db, web, port, seg, no_reload } => {
+        Cmd::Serve {
+            db,
+            web,
+            port,
+            seg,
+            no_reload,
+            max_fail,
+            fail_days,
+            attack_days,
+            guard_file,
+            trust_proxies,
+        } => {
             // 帐号文件放在库旁边，与导入进程互不影响
             let (auth_store, init_pwd) = auth::AuthStore::load_or_init(&db)?;
             if let Some(p) = &init_pwd {
@@ -510,8 +538,35 @@ fn main() -> Result<()> {
                     }
                 });
             }
+            // 访问防护：真实 IP 解析 + 反爆破 + 攻击特征拉黑
+            let trusted = match trust_proxies.as_deref() {
+                Some(v) => v
+                    .split(',')
+                    .filter_map(|x| guard::IpNet::parse(x.trim()))
+                    .collect::<Vec<_>>(),
+                None => guard::default_trusted(),
+            };
+            let guard_store = std::sync::Arc::new(guard::Guard::load_at(
+                guard_file.clone().unwrap_or_else(|| guard::path_for(&db)),
+                max_fail,
+                fail_days,
+                attack_days,
+                trusted.clone(),
+            ));
+            eprintln!(
+                "访问防护：{} 次密码错误封 {} 天 ·攻击特征封 {} · 受信代理 {} 段 · 黑名单 {}",
+                guard_store.max_fail(),
+                guard_store.fail_days(),
+                if guard_store.attack_days() == 0 {
+                    "永久".to_string()
+                } else {
+                    format!("{} 天", guard_store.attack_days())
+                },
+                trusted.len(),
+                guard_store.path().display()
+            );
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            rt.block_on(api::serve(st, db.clone(), web, port, auth))?;
+            rt.block_on(api::serve(st, db.clone(), web, port, auth, guard_store))?;
         }
         Cmd::Build {
             db,
