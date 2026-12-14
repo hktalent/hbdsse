@@ -79,8 +79,11 @@ What you get on screen, in words:
 1. **Root query** (`/?q=赵六`) — the name node in the centre, one ring of neighbours around it
    (phones, IDs, addresses, postcodes). The header carries segment-wide totals (records, nodes,
    edges, counts per kind); each node is labelled `value · record count` with a `+N` badge for the
-   children still collapsed. Each kind gets its own icon on a tinted disc, so a wall of nodes is
-   still readable at a glance: 💙 name, 🆔 ID card, ☎️ phone, 🏠 address, ✉️ postcode, ⛄ case handler.
+   children still collapsed. Each kind gets its own hand-drawn vector icon on a tinted disc — a
+   person for a name, a card for an ID number, a mobile for a phone, a house for an address, an
+   envelope for a postcode, a briefcase for a case handler — so a wall of nodes stays readable at a
+   glance. The icons are drawn from path data (canvas `Path2D` and inline `<svg>` share one source),
+   so they look identical on every OS and stay sharp at any zoom, unlike emoji.
 2. **Second layer** (`/?q=赵六&expand=phone,address`) — expanding a phone and an address pulls in the
    *other* people who share them, and the right-hand panel lists those peers with their record
    counts. One click = one more ring, hard stop at three.
@@ -603,9 +606,9 @@ physical device, not globally.
 | drag empty space / wheel / double-click | pan / zoom / focus |
 | expand a level | new children are seeded into the largest free angular gap around their parent, then laid out with the force simulation plus a crossing-reduction pass, so the fan of edges stays readable instead of tangling |
 | `Ctrl/⌘ + click` a node (or a neighbour row in the detail panel) | copy that node's full text to the clipboard — handy for pasting an ID into another tool |
-| node icon | 💙 name · 🆔 ID card · ☎️ phone · 🏠 address · ✉️ postcode · ⛄ case handler; icon size and the `+N` badge carry the hit count |
-| 🆔 badge `♂` / `♀` | gender decoded from the ID number (17th digit odd = male, even = female; 15-digit numbers use the last digit), shown as a blue/pink badge on the top-left of the icon and repeated in the hover tip and detail panel |
-| top chips 💙🆔☎️🏠✉️⛄ | switch kinds on/off; only the first four are on by default |
+| node icon | one shape per kind: person = name, card = ID number, mobile = phone, house = address, envelope = postcode, briefcase = case handler; the glyph is near-white with the kind colour on its key detail, so the tinted disc does the colour coding. Icon size and the `+N` badge carry the hit count |
+| ID badge `♂` / `♀` | gender decoded from the ID number (17th digit odd = male, even = female; 15-digit numbers use the last digit), shown as a blue/pink badge on the top-left of the icon and repeated in the hover tip and detail panel |
+| top `🏷 类型` popover | six chips (same icons) switch kinds on/off; only the first four are on by default |
 | `± 位数` | keep only 18-character ID numbers and 11-digit phones (drops row serials and placeholders) |
 | `ⓘ` (top right, or press `i`) | the database scale — records / nodes / edges and the per-kind counts — is hidden by default and only shows on hover or click, so the header stays clean |
 | `[` / `]` | toggle the left (hits + legend) / right (detail) panel; both start hidden so the canvas gets the whole window, the choice is remembered in `localStorage` |
@@ -624,13 +627,13 @@ cannot fill the canvas with fake people:
 
 | Kind | Must look like | Otherwise |
 |---|---|---|
-| 💙 name | Chinese characters only, no digits; Latin names spelled in letters | codes such as `C1010251006363`, `110101`, and organisation names (`…公司`, `…大厦`) are rejected at import time; a name with a trailing duplicate serial (`张2599`) is still stored separately — dropping the digits would merge many different people into one — but it is **never drawn** |
-| 🆔 ID card | 18 digits, real province code, real birthday, age 0–100 | `510104209901011234` (born 2099) and placeholder ids are dropped |
-| ☎️ phone | mobile `1[3-9]` + 9 digits; landline = real area code (`010`/`02x`/`0[3-9]xx`) + 7–8 digits not starting with `0` | `0100002961` (a unit code) is not a phone |
-| ✉️ postcode | 6 digits starting 1–8, not all the same | `000000`, `999999` are noise |
-| 🏠 address | 4+ characters | — |
+| name | Chinese characters only, no digits; Latin names spelled in letters | codes such as `C1010251006363`, `110101`, and organisation names (`…公司`, `…大厦`) are rejected at import time; a name with a trailing duplicate serial (`张2599`) is still stored separately — dropping the digits would merge many different people into one — but it is **never drawn** |
+| ID card | 18 digits, real province code, real birthday, age 0–100 | `510104209901011234` (born 2099) and placeholder ids are dropped |
+| phone | mobile `1[3-9]` + 9 digits; landline = real area code (`010`/`02x`/`0[3-9]xx`) + 7–8 digits not starting with `0` | `0100002961` (a unit code) is not a phone |
+| postcode | 6 digits starting 1–8, not all the same | `000000`, `999999` are noise |
+| address | 4+ characters | — |
 
-Hovering an 🆔 node shows **where the holder is from** (decoded from the first six digits, province /
+Hovering an ID node shows **where the holder is from** (decoded from the first six digits, province /
 city / district), the birth date, the age and whether the checksum digit matches; the right-hand panel
 shows the same rows. Toggling `± 位数` turns these checks off if you want to see the raw junk as well.
 
@@ -642,8 +645,8 @@ and leaves the shared ones in place. The node keeps a `+N` badge, so one more cl
 
 #### What is drawn by default
 
-Out of the box only four kinds appear: **💙 name, 🆔 ID card (18 digits), ☎️ phone (mobile only), 🏠 address**.
-Postcode (✉️) and case handler (⛄) stay off, and the `± 位数` button additionally drops ID numbers that
+Out of the box only four kinds appear: **name, ID card (18 digits), phone (mobile only), address**.
+Postcode and case handler stay off, and the `± 位数` button additionally drops ID numbers that
 are not 18 characters — in real libraries those are mostly row serials and placeholder numbers such as
 `51010000000000`, not identities.
 

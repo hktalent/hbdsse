@@ -100,6 +100,8 @@
   .li{display:flex;align-items:center;gap:8px;cursor:pointer;padding:4px 6px;border-radius:6px}
   .li:hover{background:#141d2a}
   .li .ico{flex:0 0 auto;width:16px;text-align:center}
+  svg.ico{vertical-align:-2px;flex:0 0 auto}
+  .k svg.ico{margin-right:4px}
   .hit .ico{margin-right:4px}
   .li.off{opacity:.35}
   #stage{position:relative;overflow:hidden;min-width:0}
@@ -260,13 +262,103 @@
 
 <script>
 const KIND = {
-  name:    {color:'#4f9dff', label:'姓名',   icon:'💙'},
-  phone:   {color:'#33c48d', label:'电话',   icon:'☎️'},
-  idcard:  {color:'#f0a23b', label:'身份证', icon:'🆔'},
-  address: {color:'#b07cff', label:'地址',   icon:'🏠'},
-  postal:  {color:'#8892a6', label:'邮编',   icon:'✉️'},
-  agent:   {color:'#ff6b8b', label:'经办人', icon:'⛄'},
+  name:    {color:'#4f9dff', label:'姓名'},
+  phone:   {color:'#33c48d', label:'电话'},
+  idcard:  {color:'#f0a23b', label:'身份证'},
+  address: {color:'#b07cff', label:'地址'},
+  postal:  {color:'#8892a6', label:'邮编'},
+  agent:   {color:'#ff6b8b', label:'经办人'},
 };
+/* ---------- 节点图标：一套自绘矢量图标 ----------
+   以前借 emoji（💙🆔☎️🏠✉️⛄），问题是同一套图在 Windows / macOS 上长得完全不一样，
+   打印、缩放也糊。现在改成一份路径数据两用：画布上用 Path2D 直接画（矢量、缩放不糊），
+   HTML 里用同一份路径拼 <svg>，图和列表永远一致。
+   造型思路：形状本身就要说明是什么 —— 人像=姓名、卡片=身份证、手机=电话、
+   房子=地址、信封=邮编、公文包=经办人；主色近白，类型色只点在关键部位，
+   所以在深色画布上靠着节点底色就能分辨类型，图标本身始终清晰。 */
+const ICON_BASE = '#eaf1ff', ICON_LINE = 'rgba(8,14,24,.55)';
+function rrPath(x, y, w, h, r){
+  const k = Math.min(r, w/2, h/2);
+  return `M${x+k} ${y}h${w-2*k}a${k} ${k} 0 0 1 ${k} ${k}v${h-2*k}a${k} ${k} 0 0 1 ${-k} ${k}`
+       + `h${-(w-2*k)}a${k} ${k} 0 0 1 ${-k} ${-k}v${-(h-2*k)}a${k} ${k} 0 0 1 ${k} ${-k}z`;
+}
+function circlePath(cx, cy, r){
+  return `M${cx-r} ${cy}a${r} ${r} 0 1 0 ${2*r} 0a${r} ${r} 0 1 0 ${-2*r} 0z`;
+}
+const ICON_ART = {
+  name: [
+    {d: circlePath(16, 11.2, 5.6)},
+    {d: 'M5 27.4c0-6 4.9-9.6 11-9.6s11 3.6 11 9.6z'},
+  ],
+  idcard: [
+    {d: rrPath(2.4, 8.2, 27.2, 15.6, 3.2)},
+    {d: circlePath(9.8, 14.4, 3.6), accent: 1},
+    {d: 'M5.2 22.4c0-2.1 2.1-3.3 4.6-3.3s4.6 1.2 4.6 3.3z', accent: 1},
+    {d: rrPath(15.8, 12.2, 9.4, 2.3, 1.15), accent: 1},
+    {d: rrPath(15.8, 17, 6.4, 2.3, 1.15), accent: 1},
+  ],
+  phone: [
+    {d: rrPath(9.4, 3.4, 13.2, 25.2, 3.6)},
+    {d: rrPath(11.9, 7.2, 8.2, 9.6, 1.5), accent: 1},
+    {d: circlePath(16, 24.4, 1.9), accent: 1},
+  ],
+  address: [
+    {d: 'M16 3.8 29 14.4a1.5 1.5 0 0 1-1 2.6H4a1.5 1.5 0 0 1-1-2.6z'},
+    {d: rrPath(6, 16.2, 20, 12, 1.8)},
+    {d: rrPath(12.8, 21, 6.4, 7.2, 1.3), accent: 1},
+  ],
+  postal: [
+    {d: rrPath(2.6, 8.4, 26.8, 15.2, 2.4)},
+    {d: 'M4.6 10.8 16 19.6 27.4 10.8', accent: 1, stroke: 2.3},
+  ],
+  agent: [
+    {d: 'M11.6 10.2V8.6a1.9 1.9 0 0 1 1.9-1.9h5a1.9 1.9 0 0 1 1.9 1.9v1.6', accent: 1, stroke: 2.3},
+    {d: rrPath(3.2, 9.9, 25.6, 15.2, 2.6)},
+    {d: rrPath(13.4, 15.2, 5.2, 4.4, 1.2), accent: 1},
+  ],
+};
+const _iconP2 = new Map();
+function iconPaths(kind){
+  if (_iconP2.has(kind)) return _iconP2.get(kind);
+  const art = ICON_ART[kind];
+  const out = art ? art.map(it => ({d: it.d, accent: it.accent, stroke: it.stroke, p: new Path2D(it.d)})) : null;
+  _iconP2.set(kind, out);
+  return out;
+}
+/* 画布上画：box = 图标外框边长（世界坐标，跟着节点大小走） */
+function drawIconArt(kind, x, y, box){
+  const art = iconPaths(kind);
+  if (!art){
+    ctx.beginPath(); ctx.arc(x, y, box*0.22, 0, 7);
+    ctx.fillStyle = ICON_BASE; ctx.fill();
+    return;
+  }
+  const c = (KIND[kind]||{}).color || '#8892a6';
+  const s = box / 32;
+  ctx.save();
+  ctx.translate(x - box/2, y - box/2);
+  ctx.scale(s, s);
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  for (const it of art){
+    if (it.stroke){ ctx.strokeStyle = c; ctx.lineWidth = it.stroke; ctx.stroke(it.p); continue; }
+    ctx.fillStyle = it.accent ? c : ICON_BASE;
+    ctx.fill(it.p);
+    if (!it.accent){ ctx.strokeStyle = ICON_LINE; ctx.lineWidth = 1.4; ctx.stroke(it.p); }
+  }
+  ctx.restore();
+}
+/* HTML 里画：同一份路径拼 <svg> */
+function iconHTML(kind, size){
+  const art = ICON_ART[kind];
+  const px = size || 14;
+  const c = (KIND[kind]||{}).color || '#8892a6';
+  if (!art) return `<svg class="ico" width="${px}" height="${px}" viewBox="0 0 32 32"><circle cx="16" cy="16" r="7" fill="${c}"/></svg>`;
+  const body = art.map(it => it.stroke
+    ? `<path d="${it.d}" fill="none" stroke="${c}" stroke-width="${it.stroke}" stroke-linecap="round" stroke-linejoin="round"/>`
+    : `<path d="${it.d}" fill="${it.accent ? c : ICON_BASE}" stroke="${it.accent ? 'none' : ICON_LINE}" stroke-width="1.4" stroke-linejoin="round"/>`).join('');
+  return `<svg class="ico" width="${px}" height="${px}" viewBox="0 0 32 32" aria-hidden="true">${body}</svg>`;
+}
+
 const MAX_LEVEL = 3;
 /* 当前登录帐号：{name, role, allow}；未登录时为 null */
 let ME = null;
@@ -656,10 +748,8 @@ function visible(n){
   }
 }
 
-/* ---------- 用 emoji 当节点图标：💙姓名 🆔身份证 ☎️电话 🏠地址 ✉️邮编 ⛄经办人 ---------- */
+/* 性别徽标用系统 emoji 字体里的 ♂ / ♀ 字形 */
 const EMOJI_FONT = '"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji","EmojiOne Color",sans-serif';
-
-function iconOf(kind){ return (KIND[kind]||{}).icon || '●'; }
 
 // 图标的半高（用于标签避让、+N 角标、点击命中）
 function extentOf(kind, r){ return r * 0.98; }
@@ -685,10 +775,8 @@ function drawIcon(kind, x, y, r, sel, glow, dim, sex){
     ctx.stroke();
     ctx.restore();
   }
-  ctx.font = `${size}px ${EMOJI_FONT}`;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   if (dim) ctx.globalAlpha = 0.30;
-  ctx.fillText(iconOf(kind), x, y + size*0.04);
+  drawIconArt(kind, x, y, size*1.2);
   ctx.globalAlpha = 1;
   // 身份证右上角挂一个 ♂ / ♀，一眼看出男女（和右下角的 +N 角标错开）
   if (kind === 'idcard' && SEX_ICON[sex]){
@@ -825,7 +913,7 @@ function drawHalo(x, y, r, c, strong){
 
 // 图例/列表里的小图标
 function shapeSVG(kind, color, size){
-  return `<span class="ico" style="font-size:${(size||13)+1}px;line-height:1">${iconOf(kind)}</span>`;
+  return iconHTML(kind, size || 13);
 }
 
 function draw(){
@@ -1525,6 +1613,34 @@ function annealCrossings(budgetMs){
   return best;
 }
 
+/* 退火会把点推得很散，散到最后 fitView 只能缩到 30%，节点小得看不清。
+   这里从外往内收：只要交叉没变多、最近的两个点还留着 50px，就继续缩一圈。 */
+function minNodeGap(ns){
+  let m = Infinity;
+  for (let i=0;i<ns.length;i++) for (let j=i+1;j<ns.length;j++){
+    const d = Math.hypot(ns[i].x-ns[j].x, ns[i].y-ns[j].y);
+    if (d < m) m = d;
+  }
+  return m;
+}
+function tightenLayout(){
+  const ns = [...state.nodes.values()];
+  if (ns.length < 3) return;
+  const cx = ns.reduce((a,n)=>a+n.x, 0)/ns.length;
+  const cy = ns.reduce((a,n)=>a+n.y, 0)/ns.length;
+  const base = ns.map(n => ({n, x: n.x-cx, y: n.y-cy}));
+  const put = (sc) => { for (const b of base){ b.n.x = cx + b.x*sc; b.n.y = cy + b.y*sc; b.n.vx = b.n.vy = 0; } };
+  const cur = edgeCrossings();
+  let keep = 1;
+  for (const sc of [0.95,0.9,0.85,0.8,0.75,0.7,0.65,0.6]){
+    put(sc);
+    if (minNodeGap(ns) < 50) break;
+    if (edgeCrossings() > cur) break;
+    keep = sc;
+  }
+  put(keep);
+}
+
 function autoLayout(){
   autoFit = false;
   const ns = [...state.nodes.values()];
@@ -1543,6 +1659,7 @@ function autoLayout(){
     optimizeFans(2);
     reduceCrossings(80);
     annealCrossings(ns.length <= 140 ? 110 : 45);   // 小图多给点时间
+    tightenLayout();                                 // 再把散开的点收拢，别让 fitView 缩成 30%
     const c = edgeCrossings();
     if (c < bestCross){ bestCross = c; bestPos = save(); }
     if (!c) break;
@@ -1663,7 +1780,7 @@ function toggleKind(k){
 function renderKinds(){
   const el = document.getElementById('kinds');
   el.innerHTML = Object.entries(KIND).map(([k,v])=>
-    `<button class="k ${state.kinds.has(k)?'on':'off'}" data-k="${k}" title="${v.label}">${v.icon}<span class="t">${v.label}</span></button>`).join('')
+    `<button class="k ${state.kinds.has(k)?'on':'off'}" data-k="${k}" title="${v.label}">${iconHTML(k,14)}<span class="t">${v.label}</span></button>`).join('')
     + `<button class="k strict ${state.strict?'on':'off'}" id="strictBtn" title="只显示形态合理的身份证（18 位、不足百岁）与电话">± 位数</button>`;
   el.querySelectorAll('.k[data-k]').forEach(b=>{
     b.onclick = ()=> toggleKind(b.dataset.k);
