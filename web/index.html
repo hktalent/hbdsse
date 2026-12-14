@@ -177,8 +177,8 @@
       节点标签后是<b>统计数</b>（人数 / 关联数）<br>
       带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点<br>
       单击节点展开下一层，最多 3 层<br>
-      <b>Ctrl / ⌘ + 单击</b> 复制节点文本<br>
-      拖拽移动，滚轮缩放，双击聚焦
+      <b>Ctrl / ⌘ + 单击</b> 复制节点文本 · <b>Alt + 单击</b> 从视图移除<br>
+      拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦
     </div>
   </aside>
 
@@ -308,6 +308,77 @@ addEventListener('resize', resize);
 document.getElementById('app').addEventListener('transitionend', resize);
 new ResizeObserver(resize).observe(document.getElementById('stage'));
 
+/* 找一圈里最大的空角度（新节点往最空的地方放，交叉最少） */
+function widestGap(angles){
+  if (!angles.length) return Math.random()*Math.PI*2;
+  const a = angles.slice().sort((x,y)=>x-y);
+  let best = a[0] + Math.PI, gap = -1;
+  for (let i=0;i<a.length;i++){
+    const lo = a[i], hi = (i+1 < a.length ? a[i+1] : a[0] + Math.PI*2);
+    if (hi - lo > gap){ gap = hi - lo; best = lo + gap/2; }
+  }
+  return best;
+}
+
+/* ---------- 交叉消除：拉完一层后，把"绕着父节点转一点就能少交叉"的节点挪一挪 ---------- */
+function segCross(a1, a2, b1, b2){
+  const d = (o, p, q) => (p.x-o.x)*(q.y-o.y) - (p.y-o.y)*(q.x-o.x);
+  const d1 = d(b1,b2,a1), d2 = d(b1,b2,a2), d3 = d(a1,a2,b1), d4 = d(a1,a2,b2);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+function edgeCrossings(limit){
+  const E = state.edges.slice(0, limit || 360);
+  let c = 0;
+  for (let i=0;i<E.length;i++){
+    const a1 = state.nodes.get(E[i].source), a2 = state.nodes.get(E[i].target);
+    if (!a1 || !a2) continue;
+    for (let j=i+1;j<E.length;j++){
+      const b1 = state.nodes.get(E[j].source), b2 = state.nodes.get(E[j].target);
+      if (!b1 || !b2) continue;
+      if (a1 === b1 || a1 === b2 || a2 === b1 || a2 === b2) continue;  // 共用端点不算交叉
+      if (segCross(a1, a2, b1, b2)) c++;
+    }
+  }
+  return c;
+}
+
+function parentOfNode(n){
+  for (const e of state.edges){
+    const other = e.source === n.id ? e.target : (e.target === n.id ? e.source : null);
+    if (other === null) continue;
+    const m = state.nodes.get(other);
+    if (m && (m.level||0) < (n.level||0)) return m;
+  }
+  return null;
+}
+
+/* 随机"绕着父节点转一点"，只接受让交叉变少的走法。
+   图不大（几十上百个节点），两两判交够用；节点太多就跳过，别卡住主线程。 */
+function reduceCrossings(iters){
+  const movable = [...state.nodes.values()].filter(n => (n.level||0) > 0);
+  if (movable.length < 3 || state.nodes.size > 200 || state.edges.length > 360) return 0;
+  let best = edgeCrossings();
+  if (best === 0) return 0;
+  const tries = iters || 120;
+  for (let k=0;k<tries && best>0;k++){
+    const n = movable[(Math.random()*movable.length)|0];
+    const p = parentOfNode(n);
+    if (!p) continue;
+    const ang = Math.atan2(n.y-p.y, n.x-p.x);
+    const rad = Math.hypot(n.x-p.x, n.y-p.y);
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    const step = dir * (0.2 + Math.random()*0.55);
+    const ox = n.x, oy = n.y;
+    n.x = p.x + Math.cos(ang+step)*rad;
+    n.y = p.y + Math.sin(ang+step)*rad;
+    const now = edgeCrossings();
+    if (now < best) best = now;
+    else { n.x = ox; n.y = oy; }
+  }
+  return best;
+}
+
 /* ---------- 力导向 ---------- */
 function tick(n){
   const nodes = [...state.nodes.values()];
@@ -350,6 +421,14 @@ function tick(n){
     p.x += p.vx; p.y += p.vy;
     if (n > 250) break;
   }
+  // 被拖的节点永远停在光标上：给它无穷大的"质量"，别让斥力把它推开
+  if (state.drag){
+    const dn = state.nodes.get(state.drag.id);
+    if (dn){
+      dn.x = state.drag.tx; dn.y = state.drag.ty;
+      dn.vx = dn.vy = 0;
+    }
+  }
 }
 
 let simLeft = 0;
@@ -372,6 +451,7 @@ function loop(){
   animating = true;
   const step = () => {
     if (simLeft > 0){ tick(6); simLeft -= 1; }
+    else if (state.drag){ tick(2); }      // 拖动时邻居按弹簧慢慢跟过来
     draw();
     if (simLeft > 0 || state.drag || state.panning){ requestAnimationFrame(step); }
     else {
@@ -717,6 +797,7 @@ function fmt(n){
 /* ---------- 数据合并 ---------- */
 function mergeGraph(g){
   state.gen++;
+  const placedAngles = new Map();   // 本轮新节点已占用的角度（按父节点分组）
   const parentOf = new Map();
   for (const e of g.edges){
     if (state.nodes.has(e.source) && !state.nodes.has(e.target)) parentOf.set(e.target, e.source);
@@ -731,9 +812,29 @@ function mergeGraph(g){
       old.level = Math.min(old.level ?? 99, n.level);
       old.expanded = old.expanded || !!n.children_shown;
     } else {
-      const ang = Math.random()*Math.PI*2, rad = 90 + Math.random()*70;
-      const p = parentOf.get(n.id) ? state.nodes.get(parentOf.get(n.id)) : null;
+      // 落位：优先塞进父节点周围最大的角度空隙里，兄弟节点一左一右散开，
+      // 比纯随机角度少很多交叉线（剩下的交给力导向 + 交叉消除去收）
+      const pid = parentOf.get(n.id);
+      const p = pid ? state.nodes.get(pid) : null;
       const bx = p ? p.x : W/2, by = p ? p.y : H/2;
+      let ang;
+      if (p){
+        const taken = [];
+        for (const e of state.edges){
+          const other = e.source === p.id ? e.target : (e.target === p.id ? e.source : null);
+          if (other === null) continue;
+          const m = state.nodes.get(other);
+          if (m) taken.push(Math.atan2(m.y - p.y, m.x - p.x));
+        }
+        for (const a of (placedAngles.get(p.id) || [])) taken.push(a);
+        ang = widestGap(taken);
+        const arr = placedAngles.get(p.id) || [];
+        arr.push(ang);
+        placedAngles.set(p.id, arr);
+      } else {
+        ang = Math.random()*Math.PI*2;
+      }
+      const rad = 95 + Math.random()*40;
       state.nodes.set(n.id, {
         id:n.id, kind:n.kind, label:n.label, hits:n.hits, deg:n.deg,
         degByKind:n.deg_by_kind, level:n.level, childrenShown:n.children_shown||0,
@@ -819,6 +920,10 @@ async function doSearch(kw){
   renderHits(seed);
   autoFit = true;
   runSim(200);
+  reduceCrossings(150);
+  state.gen++;
+  fitView();
+  draw();
   loadDetail(seed.id);
 }
 
@@ -840,7 +945,11 @@ async function expand(id){
   const self = state.nodes.get(id);
   if (self) { self.hasMore = false; }
   autoFit = true;
-  runSim(160);
+  runSim(180);
+  reduceCrossings(120);   // 新长出来的一层先散开，再把能挪的都挪到少交叉的位置
+  state.gen++;
+  fitView();
+  draw();
 }
 
 /* 已经拉过数据的节点：再点一次把"只连着它"的子节点收起来（别的邻居还连着别人，不动） */
@@ -874,6 +983,26 @@ function collapseLeaves(id){
   }
   state.gen++;               // 邻居缓存（hover 高亮）跟着失效
   return drop.size;
+}
+
+/* Alt + 单击：把这个节点从当前视图里摘掉（连同它的边）。
+   只是视图操作，不动库里的数据，刷新或重新查询就会回来。 */
+function deleteNode(id){
+  const n = state.nodes.get(id);
+  if (!n) return;
+  state.nodes.delete(id);
+  state.edges = state.edges.filter(e => e.source !== id && e.target !== id);
+  state.edgeSet = new Set(state.edges.map(e => e.source < e.target ? e.source+'|'+e.target : e.target+'|'+e.source));
+  if (state.selected === id){
+    state.selected = null;
+    document.getElementById('detail').innerHTML =
+      '<div style="color:var(--dim)">节点已从视图中移除（刷新或重新查询会回来）</div>';
+  }
+  if (state.hover === id) state.hover = null;
+  state.gen++;
+  document.getElementById('hint').style.display = state.nodes.size ? 'none' : 'block';
+  draw();
+  flash('已移除该节点：Alt+点击 只影响当前视图，库里的数据不动');
 }
 
 /* 复制节点文本：Ctrl / ⌘ + 单击 */
@@ -988,21 +1117,18 @@ cv.addEventListener('mousedown', ev=>{
   const mx = ev.clientX-r.left, my = ev.clientY-r.top;
   const n = pick(mx,my);
   if (n){
-    // 拖动时把 1 层邻居一起搬走：整块形状不变，位置关系看得更清楚
-    const group = [];
-    for (const id of neighborsOf(n.id)){
-      if (id === n.id) continue;
-      const m = state.nodes.get(id);
-      if (!m) continue;
-      group.push({id, ox:m.x-n.x, oy:m.y-n.y});
-    }
+    // 拖动：只把被拖的节点钉在光标上，邻居交给弹簧去"拽"——
+    // 以前是把 1 层邻居整体平移（刚性），看着像拖一张纸；现在是力导向跟着走
+    const w = toWorld(mx, my);
     state.hover = n.id;
     cv.style.cursor = 'grabbing';
+    n.vx = n.vy = 0;
     state.drag = {
-      id:n.id, moved:false, group,
-      dx:n.x-(mx-state.view.x)/state.view.k,
-      dy:n.y-(my-state.view.y)/state.view.k,
+      id: n.id, moved: false,
+      offX: n.x - w.x, offY: n.y - w.y,
+      tx: n.x, ty: n.y, sx: mx, sy: my,
     };
+    if (!animating) loop();        // 拖动期间力导向要一直在跑
   }
   else { state.panning = {x:mx, y:my, ox:state.view.x, oy:state.view.y}; state.fitted = false; }
 });
@@ -1014,18 +1140,15 @@ cv.addEventListener('mousemove', ev=>{
   if (state.drag){
     const n = state.nodes.get(state.drag.id);
     if (n){
-      n.x = (mx-state.view.x)/state.view.k + state.drag.dx;
-      n.y = (my-state.view.y)/state.view.k + state.drag.dy;
+      const w = toWorld(mx, my);
+      state.drag.tx = w.x + state.drag.offX;
+      state.drag.ty = w.y + state.drag.offY;
       n.vx = n.vy = 0;
-      for (const g of state.drag.group){
-        const m = state.nodes.get(g.id);
-        if (!m) continue;
-        m.x = n.x + g.ox; m.y = n.y + g.oy;
-        m.vx = m.vy = 0;
+      if (!state.drag.moved && Math.hypot(mx-state.drag.sx, my-state.drag.sy) > 3){
+        state.drag.moved = true;
+        tip.style.display = 'none';   // 一开始拖就别再显示悬停框
       }
-      if (!state.drag.moved) tip.style.display = 'none';
-      state.drag.moved = true;
-      draw();
+      if (!animating) loop();
     }
     return;
   }
@@ -1058,9 +1181,14 @@ addEventListener('mouseup', ev=>{
     const moved = state.drag.moved;
     const id = state.drag.id;
     state.drag = null;
-    if (!moved){
-      // Ctrl（Windows/Linux）或 ⌘（macOS）+ 单击：只复制文本，不展开、不改选中
-      if (ev.ctrlKey || ev.metaKey){ copyNode(state.nodes.get(id)); }
+    if (moved){
+      // 松手后别让图僵住：留几帧让被拉长的边回弹、邻居自己收拢
+      simLeft = Math.max(simLeft, 24);
+      if (!animating) loop();
+    } else {
+      // Alt+点击 移除节点 / Ctrl ⌘+单击 复制文本 / 单击 展开-收起
+      if (ev.altKey){ deleteNode(id); }
+      else if (ev.ctrlKey || ev.metaKey){ copyNode(state.nodes.get(id)); }
       else { selectNode(id); }
     }
   }

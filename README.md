@@ -594,8 +594,10 @@ physical device, not globally.
 | click a node | expand one more level (hard stop at 3) |
 | `+N` badge | how many children are still collapsed |
 | hover a node | it lights up together with its **1-hop neighbours**: each neighbour gets a coloured halo, the edges to it thicken, everything else fades — the fastest way to see "what else is bound to this phone" without clicking |
-| drag a node | the node **and its 1-hop neighbours move together** as a rigid group (relative positions are preserved), so you can pull a dense cluster aside and keep reading it |
+| drag a node | only the grabbed node is pinned under the cursor; its 1-hop neighbours are **pulled by the springs**, so the cluster stretches and settles instead of sliding as one rigid sheet. On release the edges snap back over a few frames |
+| `Alt + click` a node | removes that node and its edges **from the current view** — a reading aid, not a delete: nothing in the database changes and it comes back on the next search or reload |
 | drag empty space / wheel / double-click | pan / zoom / focus |
+| expand a level | new children are seeded into the largest free angular gap around their parent, then laid out with the force simulation plus a crossing-reduction pass, so the fan of edges stays readable instead of tangling |
 | `Ctrl/⌘ + click` a node (or a neighbour row in the detail panel) | copy that node's full text to the clipboard — handy for pasting an ID into another tool |
 | node icon | 💙 name · 🆔 ID card · ☎️ phone · 🏠 address · ✉️ postcode · ⛄ case handler; icon size and the `+N` badge carry the hit count |
 | top chips 💙🆔☎️🏠✉️⛄ | switch kinds on/off; only the first four are on by default |
