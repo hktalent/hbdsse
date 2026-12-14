@@ -995,26 +995,28 @@ function draw(){
     const r = radius(n);
     const ext = extentOf(n.kind, r);
     const sel = state.selected === n.id;
-    const text = shortLabel(n);
-    ctx.font = (sel ? '600 ' : '') + '11px -apple-system,PingFang SC,sans-serif';
+    const font = (sel ? '600 ' : '') + '11px -apple-system,PingFang SC,sans-serif';
+    const lines = labelLines(n, 11);
+    ctx.font = font;
     ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-    const tw = ctx.measureText(text).width;
+    const tw = Math.max.apply(null, lines.map(t => ctx.measureText(t).width));
+    const lh = 13, th = lines.length * lh - 2;
     const forced = sel || state.hover === n.id;
     // 依次试：下 / 上 / 右 / 左，挑第一个不打架的位置
-    const cands = [[0, ext+4], [0, -ext-18], [ext + tw/2 + 8, -7], [-ext - tw/2 - 8, -7]];
+    const cands = [[0, ext+4], [0, -ext-4-th], [ext + tw/2 + 8, -th/2], [-ext - tw/2 - 8, -th/2]];
     let box = null;
     for (const [dx, dy] of cands){
       let x0 = n.x + dx - tw/2 - 3;
       if (x0 < wl) x0 = wl;
       if (x0 + tw + 6 > wr) x0 = wr - tw - 6;
-      const cand = [x0, n.y + dy - 1, tw + 6, 14];
+      const cand = [x0, n.y + dy - 1, tw + 6, th + 2];
       if (!clashAt(cand, n.id)){ box = cand; break; }
     }
     if (!box && forced){
       let x0 = n.x - tw/2 - 3;
       if (x0 < wl) x0 = wl;
       if (x0 + tw + 6 > wr) x0 = wr - tw - 6;
-      box = [x0, n.y + ext + 3, tw + 6, 14];
+      box = [x0, n.y + ext + 3, tw + 6, th + 2];
     }
     if (!box) continue;
     boxes.push(box);
@@ -1023,7 +1025,7 @@ function draw(){
     ctx.fillRect(box[0], box[1], box[2], box[3]);
     ctx.fillStyle = sel ? '#ffffff' : '#dbe7f3';
     if (dimLabel) ctx.globalAlpha = 0.45;
-    ctx.fillText(text, box[0] + 3 + tw/2, box[1] + 1);
+    lines.forEach((t, i) => ctx.fillText(t, box[0] + 3 + tw/2, box[1] + 1 + i*lh));
     ctx.globalAlpha = 1;
   }
 
@@ -1046,9 +1048,39 @@ function draw(){
     `节点 ${state.nodes.size} · 边 ${state.edges.length} · ${Math.round(state.view.k*100)}%`;
 }
 
+/* 地址太长，一行塞不下也看不清门牌号，所以按「约 11 个汉字宽」折行，最多 3 行；
+   数字/字母连在一起（401、11-401、A303）当成一个整体，不从中间劈开。 */
+function labelLines(n, fontPx){
+  const t = n.label || '';
+  const tail = '·' + fmt(n.hits);
+  if (n.kind !== 'address') return [shortLabel(n)];
+  const fs = fontPx || 11;
+  const cjk = fs;                       // 汉字在当前字号下大约就是一个字号宽
+  const maxW = cjk * 11;                // 一行约 11 个汉字
+  ctx.font = `${fs}px -apple-system,PingFang SC,sans-serif`;
+  const toks = [];
+  for (let i = 0; i < t.length; ){
+    const ascii = /[0-9A-Za-z\-_.]/.test(t[i]);
+    if (ascii){ let j = i; while (j < t.length && /[0-9A-Za-z\-_.]/.test(t[j])) j++; toks.push(t.slice(i,j)); i = j; }
+    else { toks.push(t[i]); i++; }
+  }
+  const lines = [];
+  let cur = '';
+  for (const tk of toks){
+    const next = cur + tk;
+    if (ctx.measureText(next).width > maxW && cur){ lines.push(cur); cur = tk; }
+    else cur = next;
+  }
+  if (cur) lines.push(cur);
+  if (lines.length <= 3){ lines[lines.length-1] += tail; return lines; }
+  lines.length = 3;
+  lines[2] = lines[2].slice(0, Math.max(1, lines[2].length - 1)) + '…' + tail;
+  return lines;
+}
+
 function shortLabel(n){
   const t = n.label || '';
-  const lim = n.kind === 'address' ? 9 : 12;
+  const lim = n.kind === 'address' ? 12 : 12;
   const shown = t.length > lim ? t.slice(0,lim)+'…' : t;
   return `${shown}·${fmt(n.hits)}`;
 }

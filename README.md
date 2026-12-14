@@ -78,7 +78,9 @@ What you get on screen, in words:
 
 1. **Root query** (`/?q=赵六`) — the name node in the centre, one ring of neighbours around it
    (phones, IDs, addresses, postcodes). The header carries segment-wide totals (records, nodes,
-   edges, counts per kind); each node is labelled `value · record count` with a `+N` badge for the
+   edges, counts per kind); each node is labelled `value · record count` — an **address is shown in full**, wrapped at roughly 11 CJK characters per
+   line and capped at three lines, with the record count on the last line; digit runs such as `401`
+   or `11-401` are never split — with a `+N` badge for the
    children still collapsed. Each kind gets its own hand-drawn vector icon on a tinted disc — a
    person for a name, a card for an ID number, a mobile for a phone, a house for an address, an
    envelope for a postcode, a briefcase for a case handler — so a wall of nodes stays readable at a
