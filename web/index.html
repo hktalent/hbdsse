@@ -582,8 +582,10 @@ function shown(n){
    C1010251006363 这种编码不是人。 */
 function namePlausible(label){
   const s = String(label || '');
+  // 带数字的一律不画：`张2599` 这种多半是导出时的重名序号，不是名字的一部分。
+  // 库里仍然单独存着（不然会把几十个人合成一个），只是不上图。
+  if (/[0-9０-９]/.test(s)) return false;
   if (/^[\u3400-\u9FFF·]{1,12}$/.test(s)) return true;
-  if (/^[\u3400-\u9FFF]+[0-9]+$/.test(s)) return true;
   if (/^[A-Za-z][A-Za-z .'-]{1,39}$/.test(s)) return true;
   return false;
 }
@@ -606,17 +608,18 @@ function shapeNote(n){
 }
 
 function visible(n){
-  if (n.level === 0) return true;   // 查询命中的种子节点永远显示，否则一查就被自己藏掉
-  if (!state.kinds.has(n.kind)) return false;
   const l = n.label || '';
+  // 姓名带数字（`张2599` 这类导出重名序号）一律不画，连种子也不算——这是硬规则
+  if ((n.kind === 'name' || n.kind === 'agent') && !namePlausible(l)) return false;
   // 电话只画符合手机规则的号码：座机（含被当成 11 位号码的单位编码）和 400/800 服务号都不进图。
   // 这条不受「± 位数」影响——座机规整后也是 11 位，用位数分不开，只能按号段判。
-  if (n.kind === 'phone') return phoneKind(l) === 'mobile';
+  // 例外：直接搜这个号码本身时仍然显示，否则等于查不到。
+  if (n.kind === 'phone') return n.level === 0 || phoneKind(l) === 'mobile';
+  if (n.level === 0) return true;   // 其余类型的种子节点永远显示
+  if (!state.kinds.has(n.kind)) return false;
   if (!state.strict) return true;
   switch (n.kind){
     case 'idcard':  return !!idInfo(l);
-    case 'name':
-    case 'agent':   return namePlausible(l);
     case 'postal':  return /^[1-8][0-9]{5}$/.test(l) && !/^(\d)\1{5}$/.test(l);
     case 'address': return l.length >= 4;
     default:        return true;
@@ -955,6 +958,11 @@ async function doSearch(kw){
   const g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
   if (!g.nodes.length){ clearGraph(); toastEmpty(kw); return; }
   mergeGraph(g);
+  if (![...state.nodes.values()].some(shown)){
+    clearGraph();
+    toastEmpty(kw, '姓名里带数字的节点按规则不显示；用 TA 的身份证或手机号查，就能看到关联信息');
+    return;
+  }
   const seed = g.nodes.find(n => n.level === 0) || g.nodes[0];
   // 搜索已经把中心节点的一层邻居画出来了，等于"已经拉过数据"：
   // 第一次点它就应该是收起，而不是再发一遍同样的请求
@@ -970,10 +978,12 @@ async function doSearch(kw){
   loadDetail(seed.id);
 }
 
-function toastEmpty(kw){
+function toastEmpty(kw, why){
   const h = document.getElementById('hint');
   h.style.display = 'block';
-  h.innerHTML = `<b>没有命中「${kw}」</b>换个写法试试：姓名用全名，电话用 11 位，身份证 18 位`;
+  h.innerHTML = why
+    ? `<b>「${kw}」画不出来</b>${why}`
+    : `<b>没有命中「${kw}」</b>换个写法试试：姓名用全名，电话用 11 位，身份证 18 位`;
 }
 
 async function expand(id){

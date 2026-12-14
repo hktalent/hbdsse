@@ -619,7 +619,7 @@ cannot fill the canvas with fake people:
 
 | Kind | Must look like | Otherwise |
 |---|---|---|
-| 💙 name | Chinese characters only, or characters plus a trailing duplicate serial (`张2599`); Latin names spelled in letters | codes such as `C1010251006363`, `110101`, and organisation names (`…公司`, `…大厦`) are rejected — **at import time too**, they never become nodes |
+| 💙 name | Chinese characters only, no digits; Latin names spelled in letters | codes such as `C1010251006363`, `110101`, and organisation names (`…公司`, `…大厦`) are rejected at import time; a name with a trailing duplicate serial (`张2599`) is still stored separately — dropping the digits would merge many different people into one — but it is **never drawn** |
 | 🆔 ID card | 18 digits, real province code, real birthday, age 0–100 | `510104209901011234` (born 2099) and placeholder ids are dropped |
 | ☎️ phone | mobile `1[3-9]` + 9 digits; landline = real area code (`010`/`02x`/`0[3-9]xx`) + 7–8 digits not starting with `0` | `0100002961` (a unit code) is not a phone |
 | ✉️ postcode | 6 digits starting 1–8, not all the same | `000000`, `999999` are noise |
