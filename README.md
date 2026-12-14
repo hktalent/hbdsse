@@ -600,6 +600,7 @@ physical device, not globally.
 | expand a level | new children are seeded into the largest free angular gap around their parent, then laid out with the force simulation plus a crossing-reduction pass, so the fan of edges stays readable instead of tangling |
 | `Ctrl/⌘ + click` a node (or a neighbour row in the detail panel) | copy that node's full text to the clipboard — handy for pasting an ID into another tool |
 | node icon | 💙 name · 🆔 ID card · ☎️ phone · 🏠 address · ✉️ postcode · ⛄ case handler; icon size and the `+N` badge carry the hit count |
+| 🆔 badge `♂` / `♀` | gender decoded from the ID number (17th digit odd = male, even = female; 15-digit numbers use the last digit), shown as a blue/pink badge on the top-left of the icon and repeated in the hover tip and detail panel |
 | top chips 💙🆔☎️🏠✉️⛄ | switch kinds on/off; only the first four are on by default |
 | `± 位数` | keep only 18-character ID numbers and 11-digit phones (drops row serials and placeholders) |
 | `ⓘ` (top right, or press `i`) | the database scale — records / nodes / edges and the per-kind counts — is hidden by default and only shows on hover or click, so the header stays clean |

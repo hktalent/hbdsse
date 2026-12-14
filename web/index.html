@@ -189,7 +189,7 @@
     <div style="color:var(--dim);line-height:1.7">
       图标区分类别：<b>💙</b>姓名 · <b>🆔</b>身份证 · <b>☎️</b>电话 · <b>🏠</b>地址 · <b>✉️</b>邮编 · <b>⛄</b>经办人<br>
       节点标签后是<b>统计数</b>（人数 / 关联数）<br>
-      带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点<br>
+      带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点；<b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> 是身份证的性别<br>
       单击节点展开下一层，最多 3 层<br>
       <b>Ctrl / ⌘ + 单击</b> 复制节点文本 · <b>Alt + 单击</b> 从视图移除<br>
       拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦
@@ -542,6 +542,17 @@ function idInfo(label){
   return {y, m, d, age, region: regionOf(s.slice(0,6)), ok: idChecksumOk(s)};
 }
 
+/* 身份证第 17 位（18 位号）或最后一位（15 位号）奇数为男、偶数为女 */
+function idSex(label){
+  const s = String(label || '');
+  if (/^[0-9]{17}[0-9Xx]$/.test(s)) return (+s[16] % 2) ? 'male' : 'female';
+  if (/^[0-9]{15}$/.test(s)) return (+s[14] % 2) ? 'male' : 'female';
+  return null;
+}
+const SEX_ICON = { male: '♂', female: '♀' };
+const SEX_COLOR = { male: '#5aa9ff', female: '#ff8fc7' };
+const SEX_TEXT = { male: '男', female: '女' };
+
 /* 电话：11 位必须是 1[3-9] 开头的手机号；座机必须区号 + 7/8 位号码 */
 function phoneKind(label){
   const s = String(label || '');
@@ -598,7 +609,9 @@ function shapeNote(n){
   if (n.kind === 'idcard'){
     const i = idInfo(l);
     if (!i) return '<br><span style="color:#ff8b8b">形态不符：不算身份证</span>';
-    return `<br><span style="color:#9fb3c8">📍 ${esc(i.region || '归属地未知')}</span>`
+    const sx = idSex(l);
+    const sexLine = sx ? `<span style="color:${SEX_COLOR[sx]}">${SEX_ICON[sx]} ${SEX_TEXT[sx]}</span> · ` : '';
+    return `<br><span style="color:#9fb3c8">${sexLine}📍 ${esc(i.region || '归属地未知')}</span>`
       + `<br><span style="color:#9fb3c8">${i.y}-${pad2(i.m)}-${pad2(i.d)} · ${i.age} 岁${i.ok ? '' : ' · 校验位不符'}</span>`;
   }
   if (n.kind === 'phone') return phoneKind(l) ? '' : '<br><span style="color:#ff8b8b">号码形态不符</span>';
@@ -634,7 +647,7 @@ function iconOf(kind){ return (KIND[kind]||{}).icon || '●'; }
 // 图标的半高（用于标签避让、+N 角标、点击命中）
 function extentOf(kind, r){ return r * 0.98; }
 
-function drawIcon(kind, x, y, r, sel, glow, dim){
+function drawIcon(kind, x, y, r, sel, glow, dim, sex){
   const c = (KIND[kind]||{}).color || '#888';
   // 直径跟着记录数走，外面留一圈很淡的同色底，密集时也能看出体量差异
   const size = r * 1.62;
@@ -660,6 +673,17 @@ function drawIcon(kind, x, y, r, sel, glow, dim){
   if (dim) ctx.globalAlpha = 0.30;
   ctx.fillText(iconOf(kind), x, y + size*0.04);
   ctx.globalAlpha = 1;
+  // 身份证右上角挂一个 ♂ / ♀，一眼看出男女（和右下角的 +N 角标错开）
+  if (kind === 'idcard' && SEX_ICON[sex]){
+    const bx = x - r*1.22, by = y - r*1.02, br = Math.max(6.4, r*0.46);
+    ctx.beginPath(); ctx.arc(bx, by, br, 0, 7);
+    ctx.fillStyle = SEX_COLOR[sex]; ctx.fill();
+    ctx.strokeStyle = 'rgba(10,16,24,.55)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = '#0b1220';
+    ctx.font = `700 ${Math.round(br*1.5)}px ${EMOJI_FONT}`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(SEX_ICON[sex], bx, by + br*0.06);
+  }
 }
 
 /* ---------- 1 层邻接：悬停高亮 / 拖动带邻居 ---------- */
@@ -748,7 +772,8 @@ function draw(){
   for (const n of ordered){
     const r = radius(n);
     const glow = !hl ? 0 : (n.id === hoverNode.id ? 2 : (hl.has(n.id) ? 1 : 0));
-    drawIcon(n.kind, n.x, n.y, r, state.selected === n.id, glow, !!hl && !glow);
+    drawIcon(n.kind, n.x, n.y, r, state.selected === n.id, glow, !!hl && !glow,
+             n.kind === 'idcard' ? idSex(n.label) : null);
   }
 
 
@@ -1110,6 +1135,8 @@ async function loadDetail(id){
   if (d.kind === 'idcard'){
     const i = idInfo(d.label);
     if (i){
+      const sx = idSex(d.label);
+      if (sx) html += `<div class="kv"><span>性别</span><b style="color:${SEX_COLOR[sx]}">${SEX_ICON[sx]} ${SEX_TEXT[sx]}</b></div>`;
       html += `<div class="kv"><span>归属地</span><b>${esc(i.region || '未知（代码不在表内）')}</b></div>
         <div class="kv"><span>出生</span><b>${i.y}-${pad2(i.m)}-${pad2(i.d)}（${i.age} 岁）</b></div>
         <div class="kv"><span>校验位</span><b style="color:${i.ok?'#33c48d':'#ffd166'}">${i.ok?'通过':'不符'}</b></div>`;
