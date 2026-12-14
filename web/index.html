@@ -167,7 +167,7 @@
       <div class="pop" id="kindsPop" hidden>
         <div class="pop-h">显示哪些类型<button id="kindsX" title="关闭">×</button></div>
         <div class="kinds" id="kinds"></div>
-        <div class="pop-f">查到的节点永远显示。<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。</div>
+        <div class="pop-f">查到的节点永远显示。<b>电话只画手机号</b>（座机、400/800 不画）；<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。</div>
       </div>
     </div>
     <div class="iwrap" id="iwrap">
@@ -396,7 +396,9 @@ function reduceCrossings(iters){
 
 /* ---------- 力导向 ---------- */
 function tick(n){
-  const nodes = [...state.nodes.values()];
+  // 只让"真的画出来"的节点参与力学：被挡掉的座机、孤立地址不该继续占着版面
+  const nodes = [...state.nodes.values()].filter(shown);
+  const act = new Set(nodes.map(p => p.id));
   const cx = W/2, cy = H/2;
   // 斥力
   for (let i=0;i<nodes.length;i++){
@@ -415,6 +417,7 @@ function tick(n){
   }
   // 弹簧
   for (const e of state.edges){
+    if (!act.has(e.source) || !act.has(e.target)) continue;
     const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
     if (!a || !b) continue;
     let dx = b.x-a.x, dy = b.y-a.y;
@@ -552,6 +555,29 @@ function phoneKind(label){
   return 'landline';
 }
 
+/* 一个节点"真的画出来"要满足：类型开着且形态过关，并且还连着别的可见节点。
+   后者专治这种情况——某条地址只挂在一个座机上，座机按"只画手机"被挡掉后，
+   地址就变成一个孤零零的点，看不出它为什么在那儿。种子节点不受这条限制。 */
+let _degKey = '', _degMap = new Map();
+function visibleDegree(){
+  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0);
+  if (key === _degKey) return _degMap;
+  const deg = new Map();
+  for (const e of state.edges){
+    const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
+    if (!a || !b || !visible(a) || !visible(b)) continue;
+    deg.set(e.source, (deg.get(e.source)||0) + 1);
+    deg.set(e.target, (deg.get(e.target)||0) + 1);
+  }
+  _degKey = key; _degMap = deg;
+  return deg;
+}
+function shown(n){
+  if (!visible(n)) return false;
+  if (n.level === 0) return true;
+  return (visibleDegree().get(n.id) || 0) > 0;
+}
+
 /* 姓名：汉字（可带间隔号），或「汉字 + 末尾 1~2 位重名序号」，或纯外文名。
    C1010251006363 这种编码不是人。 */
 function namePlausible(label){
@@ -582,11 +608,13 @@ function shapeNote(n){
 function visible(n){
   if (n.level === 0) return true;   // 查询命中的种子节点永远显示，否则一查就被自己藏掉
   if (!state.kinds.has(n.kind)) return false;
-  if (!state.strict) return true;
   const l = n.label || '';
+  // 电话只画符合手机规则的号码：座机（含被当成 11 位号码的单位编码）和 400/800 服务号都不进图。
+  // 这条不受「± 位数」影响——座机规整后也是 11 位，用位数分不开，只能按号段判。
+  if (n.kind === 'phone') return phoneKind(l) === 'mobile';
+  if (!state.strict) return true;
   switch (n.kind){
     case 'idcard':  return !!idInfo(l);
-    case 'phone':   return !!phoneKind(l);
     case 'name':
     case 'agent':   return namePlausible(l);
     case 'postal':  return /^[1-8][0-9]{5}$/.test(l) && !/^(\d)\1{5}$/.test(l);
@@ -703,7 +731,7 @@ function draw(){
   }
 
   // 节点：先画完所有形状，再统一画标签和角标，避免后面的节点盖住前面的文字
-  const ordered = [...state.nodes.values()].filter(visible).sort((a,b)=>radius(b)-radius(a));
+  const ordered = [...state.nodes.values()].filter(shown).sort((a,b)=>radius(b)-radius(a));
 
   // 光晕垫在最底层，免得把 emoji 糊掉；邻居太多时只留描边，省掉 shadowBlur 的开销
   if (hl && hl.size <= 80){
@@ -1083,14 +1111,22 @@ async function loadDetail(id){
   for (const k of order){
     const cnt = d.counts[k] || 0;
     if (!cnt) continue;
-    const arr = (d.neighbors[k] || []).slice(0, 12);
-    html += `<div class="grp" style="color:${(KIND[k]||{}).color}">${KIND[k].label} · ${cnt}</div>`;
+    let arr = (d.neighbors[k] || []).slice(0, 12);
+    // 电话和图上保持一致：只列符合手机规则的号码，座机/服务号不进这一栏
+    if (k === 'phone'){
+      arr = arr.filter(it => phoneKind(it.label) === 'mobile');
+      if (!arr.length) continue;
+    }
+    const head = k === 'phone'
+      ? `${KIND[k].label} · ${fmt(arr.length)}<span style="color:var(--dim);font-weight:400"> · 仅手机</span>`
+      : `${KIND[k].label} · ${cnt}`;
+    html += `<div class="grp" style="color:${(KIND[k]||{}).color}">${head}</div>`;
     for (const it of arr){
       html += `<div class="nbr" data-id="${it.id}">
         <span class="l">${esc(it.label)}${it.family?' <span style="color:#ffd166">家庭</span>':''}</span>
         <span class="c">${fmt(it.hits)}</span></div>`;
     }
-    if (cnt > arr.length) html += `<div class="grp">… 另有 ${fmt(cnt-arr.length)} 个未显示</div>`;
+    if (k !== 'phone' && cnt > arr.length) html += `<div class="grp">… 另有 ${fmt(cnt-arr.length)} 个未显示</div>`;
   }
   document.getElementById('detail').innerHTML = html;
   document.querySelectorAll('.nbr').forEach(el=>{
@@ -1119,7 +1155,7 @@ function pick(px, py){
   const p = toWorld(px, py);
   let best = null, bd = 1e9;
   for (const n of state.nodes.values()){
-    if (!visible(n)) continue;
+    if (!shown(n)) continue;
     const d = Math.hypot(n.x-p.x, n.y-p.y);
     const tol = Math.max(radius(n), extentOf(n.kind, radius(n))) + 8/Math.max(state.view.k, 0.2);
     if (d < tol && d < bd){ bd = d; best = n; }
@@ -1254,7 +1290,7 @@ cv.addEventListener('wheel', ev=>{
 }, {passive:false});
 
 function fitView(){
-  const ns = [...state.nodes.values()].filter(visible);
+  const ns = [...state.nodes.values()].filter(shown);
   if (!ns.length) return;
   let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
   for (const n of ns){ minx=Math.min(minx,n.x); miny=Math.min(miny,n.y); maxx=Math.max(maxx,n.x); maxy=Math.max(maxy,n.y); }

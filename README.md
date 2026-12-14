@@ -637,10 +637,16 @@ and leaves the shared ones in place. The node keeps a `+N` badge, so one more cl
 
 #### What is drawn by default
 
-Out of the box only four kinds appear: **💙 name, 🆔 ID card (18 digits), ☎️ phone (11 digits), 🏠 address**.
+Out of the box only four kinds appear: **💙 name, 🆔 ID card (18 digits), ☎️ phone (mobile only), 🏠 address**.
 Postcode (✉️) and case handler (⛄) stay off, and the `± 位数` button additionally drops ID numbers that
-are not 18 characters and phone numbers that are not 11 digits — in real libraries those are mostly row
-serials and placeholder numbers such as `51010000000000`, not identities. Both choices are stored per
+are not 18 characters — in real libraries those are mostly row serials and placeholder numbers such as
+`51010000000000`, not identities.
+
+Phones are stricter than "11 digits": only numbers that match a real mobile prefix (`1[3-9]` + 9 digits)
+are drawn. Landlines, 400/800 service numbers and unit codes that happen to normalise to 11 digits are
+kept in the graph data but never painted — digit count alone cannot tell them apart, the prefix can. A
+node left with no visible neighbour after that filtering is hidden too, so you never get a lone address
+dot whose only phone was a switchboard. The detail panel's phone list follows the same rule. Both choices are stored per
 browser (`localStorage: pii.kinds`, `pii.strict`), and toggling a kind re-runs the query with `kinds=…`
 so the server never spends neighbour slots on kinds you cannot see. The node you searched for is always
 drawn, even when its own kind is switched off.
