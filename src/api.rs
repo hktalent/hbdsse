@@ -117,6 +117,18 @@ async fn health() -> impl IntoResponse {
 
 /* ---------------- 会话与权限 ---------------- */
 
+/// 查询词清洗：去掉前后的空白（含全角空格、不换行空格）和零宽字符。
+/// 从表格里复制粘贴过来的关键词十有八九带着这些，肉眼看不见，却能把人查成"没有命中"。
+fn clean_q(v: Option<&String>) -> String {
+    v.map(|s| {
+        s.replace(['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}'], "")
+            .trim()
+            .to_string()
+    })
+    .unwrap_or_default()
+}
+
+
 fn cookie_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(COOKIE)?.to_str().ok()?;
     let prefix = format!("{}=", auth::COOKIE_NAME);
@@ -341,8 +353,8 @@ async fn search(
         Some(v) => v,
         None => return unauthorized(),
     };
-    let kw = q.get("q").cloned().unwrap_or_default();
-    if kw.trim().is_empty() {
+    let kw = clean_q(q.get("q"));
+    if kw.is_empty() {
         return Json(json!({"nodes": []})).into_response();
     }
     let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
@@ -430,8 +442,8 @@ async fn graph_handler(
     }
 
     if seeds.is_empty() {
-        let kw = q.get("q").cloned().unwrap_or_default();
-        if kw.trim().is_empty() {
+        let kw = clean_q(q.get("q"));
+        if kw.is_empty() {
             return Json(json!({"nodes": [], "edges": [], "truncated": false})).into_response();
         }
         let allow = sess.allow.clone();
@@ -636,5 +648,33 @@ async fn neighbors(
         }
         Ok(Err(e)) => err(e),
         Err(e) => err(anyhow::anyhow!(e)),
+    }
+}
+
+#[cfg(test)]
+mod clean_q_tests {
+    use super::clean_q;
+
+    fn c(v: &str) -> String {
+        clean_q(Some(&v.to_string()))
+    }
+
+    #[test]
+    fn trims_ascii_and_fullwidth_spaces() {
+        assert_eq!(c("  示例甲  "), "示例甲");
+        assert_eq!(c("\u{3000}示例甲\u{3000}"), "示例甲");
+        assert_eq!(c("\u{a0}示例甲\t\n"), "示例甲");
+    }
+
+    #[test]
+    fn strips_zero_width_and_keeps_inner_text() {
+        assert_eq!(c("\u{feff}示例 甲\u{200b}"), "示例 甲");
+        assert_eq!(c("510107199001011234\u{200d}"), "510107199001011234");
+    }
+
+    #[test]
+    fn missing_or_blank_is_empty() {
+        assert_eq!(clean_q(None), "");
+        assert_eq!(c("   "), "");
     }
 }

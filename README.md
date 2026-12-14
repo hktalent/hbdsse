@@ -591,6 +591,7 @@ physical device, not globally.
 |---|---|
 | type a name / phone / ID / address → Enter | exact hit + prefix suggestions; **first screen is two levels only** (center + one ring). The server forces `depth=1` on every search, so an old client cannot paint three levels at once |
 | only remember a few characters in the middle of an address (`示例花园`) | only when exact and prefix both miss does it fall back to a **substring scan** (v2 segment, capped at 250 ms / 4×limit); the hit is the address node itself, never a digit fragment matched into another kind |
+| type a keyword with pasted spaces | leading/trailing whitespace is trimmed on both sides — plain spaces, full-width `　` and the zero-width characters that come along with a copy from a spreadsheet — and the box is rewritten so you can see what was actually searched. A query that is nothing but spaces does nothing instead of blanking the canvas |
 | click a node | expand one more level (hard stop at 3) |
 | `+N` badge | how many children are still collapsed |
 | hover a node | it lights up together with its **1-hop neighbours**: each neighbour gets a coloured halo, the edges to it thicken, everything else fades — the fastest way to see "what else is bound to this phone" without clicking |

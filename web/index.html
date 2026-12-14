@@ -975,9 +975,20 @@ function clearGraph(){
   draw();
 }
 
-async function doSearch(kw){
-  if (!kw.trim()) return;
-  state.lastQuery = kw.trim();
+/* 查询词清洗：前后空格一律去掉（含全角空格、不换行空格），顺手清掉看不见的零宽字符。
+   从表格里复制粘贴时最爱带这些，肉眼又看不出来，只会把人查没。 */
+function cleanQuery(v){
+  return String(v ?? '')
+    .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
+    .trim();
+}
+
+async function doSearch(raw){
+  const kw = cleanQuery(raw);
+  if (!kw) return;
+  const box = document.getElementById('q');
+  if (box && box.value !== kw) box.value = kw;   // 输入框里也清掉，让人看到实际查的是什么
+  state.lastQuery = kw;
   clearGraph();
   const kp = kindParam();
   const g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
