@@ -26,7 +26,15 @@ pub struct NodeView {
     pub children_shown: u32,
     /// 是否还有没返回的子节点（>0 说明可以继续点开）
     pub has_more: bool,
+    /// 这个节点是怎么被查出来的：exact=值完全相等，prefix=前缀相近，contains=子串包含。
+    /// 前端据此提示"没有精确命中"，后端也只有在完全没有精确命中时才把近似结果当种子。
+    #[serde(rename = "match")]
+    pub match_: &'static str,
 }
+
+pub const MATCH_EXACT: &str = "exact";
+pub const MATCH_PREFIX: &str = "prefix";
+pub const MATCH_CONTAINS: &str = "contains";
 
 #[derive(Serialize, Clone, Debug)]
 pub struct EdgeView {
@@ -76,7 +84,14 @@ impl NodeView {
             level,
             children_shown: 0,
             has_more: total > 0 || capped,
+            match_: MATCH_EXACT,
         }
+    }
+
+    /// 标上匹配方式（精确 / 前缀 / 子串），让调用方可以只拿精确的那一批
+    pub fn as_match(mut self, m: &'static str) -> NodeView {
+        self.match_ = m;
+        self
     }
 }
 
@@ -119,6 +134,9 @@ pub fn search(store: &dyn GraphStore, q: &str, kind: Option<Kind>, limit: usize)
     let q = q.trim();
     let mut out: Vec<NodeView> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    // 前缀 / 子串结果先收着：只有"精确一个都没有"时才拿出来，否则查「李刚」会把
+    // 「李刚甲」「李刚乙」一起当命中，看起来像查错了人。
+    let mut loose: Vec<NodeView> = Vec::new();
 
     // 1) 精确命中：按类型分别归一化后直接算 ID
     let kinds: Vec<Kind> = match kind {
@@ -133,25 +151,32 @@ pub fn search(store: &dyn GraphStore, q: &str, kind: Option<Kind>, limit: usize)
             Kind::Address => crate::normalize::norm_addr(q),
             Kind::Postal => crate::normalize::norm_postal(q),
         };
-        if let Some(key) = key {
-            if let Some((id, rec)) = store.find_exact(k, &key)? {
+        let Some(key) = key else { continue };
+        if let Some((id, rec)) = store.find_exact(k, &key)? {
+            if seen.insert(id) {
+                let (deg, capped) = store.deg_of(id, 500)?;
+                out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped));
+            }
+            // 这一类型已经精确命中，就不再做前缀补全
+            continue;
+        }
+        // 前缀相近只在姓名/地址/经办人上有意义（"只记得开头几个字"）
+        if matches!(k, Kind::Name | Kind::Address | Kind::Agent) {
+            for (id, rec) in store.prefix(k, &key, limit)? {
                 if seen.insert(id) {
                     let (deg, capped) = store.deg_of(id, 500)?;
-                    out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped));
-                }
-            }
-            // 前缀补全（姓名/地址才有意义）
-            if matches!(k, Kind::Name | Kind::Address | Kind::Agent) {
-                for (id, rec) in store.prefix(k, &key, limit)? {
-                    if seen.insert(id) {
-                        let (deg, capped) = store.deg_of(id, 500)?;
-                        out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped));
-                    }
+                    loose.push(NodeView::new_with_deg(id, &rec, 0, deg, capped).as_match(MATCH_PREFIX));
                 }
             }
         }
     }
-    // 2) 兜底：精确和前缀都没命中时，才做子串扫描（地址/姓名只记得中间几个字）
+
+    // 2) 一个精确命中都没有，才用前缀结果顶上
+    if out.is_empty() {
+        out = loose;
+    }
+
+    // 3) 还是没有：子串扫描兜底（地址/姓名只记得中间几个字）
     if out.is_empty() {
         let kinds: Vec<Kind> = match kind {
             Some(k) => vec![k],
@@ -161,7 +186,7 @@ pub fn search(store: &dyn GraphStore, q: &str, kind: Option<Kind>, limit: usize)
             for (id, rec) in store.contains(k, q, limit)? {
                 if seen.insert(id) {
                     let (deg, capped) = store.deg_of(id, 500)?;
-                    out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped));
+                    out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped).as_match(MATCH_CONTAINS));
                 }
             }
         }

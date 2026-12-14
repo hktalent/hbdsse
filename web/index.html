@@ -1136,7 +1136,7 @@ function mergeGraph(g){
       state.nodes.set(n.id, {
         id:n.id, kind:n.kind, label:n.label, hits:n.hits, deg:n.deg,
         degByKind:n.deg_by_kind, level:n.level, childrenShown:n.children_shown||0,
-        hasMore:n.has_more, expanded:false,
+        hasMore:n.has_more, expanded:false, match:n.match||'exact',
         x: bx + Math.cos(ang)*rad, y: by + Math.sin(ang)*rad, vx:0, vy:0
       });
     }
@@ -1237,6 +1237,10 @@ async function doSearch(raw){
   state.seedId = seed.id;
   state.seedKind = seed.kind;
   renderHits(seed);
+  if (seed.match && seed.match !== 'exact'){
+    const roots = g.nodes.filter(n => n.level === 0).length;
+    flash(`没有「${kw}」的精确命中，下面是${seed.match==='prefix'?'前缀相近':'包含'}它的 ${roots} 个`);
+  }
   autoFit = true;
   runSim(200);
   reduceCrossings(150);
@@ -1420,9 +1424,11 @@ async function loadDetail(id){
 
 function renderHits(n){
   const c = (KIND[n.kind]||{}).color || '#888';
+  const apx = n.match && n.match !== 'exact'
+    ? `<div class="m" style="color:#ffd166">近似结果：库里没有值完全等于查询词的节点，这是${n.match==='prefix'?'前缀相近':'包含'}的</div>` : '';
   document.getElementById('hits').innerHTML =
     `<div class="hit" title="Ctrl / ⌘ + 单击复制"><div class="t" style="color:${c}">${shapeSVG(n.kind, c, 12)} ${esc(n.label)}</div>
-      <div class="m">${KIND[n.kind]?.label||n.kind} · 命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}</div></div>`;
+      <div class="m">${KIND[n.kind]?.label||n.kind} · 命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}</div>${apx}</div>`;
 }
 
 function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }

@@ -599,7 +599,7 @@ physical device, not globally.
 
 | Action | Effect |
 |---|---|
-| type a name / phone / ID / address → Enter | exact hit + prefix suggestions; **first screen is two levels only** (center + one ring). The server forces `depth=1` on every search, so an old client cannot paint three levels at once |
+| type a name / phone / ID / address → Enter | **exact match only**: a node is a hit when its normalized value equals the query, so searching `李刚` never drags in `李刚甲` / `李刚乙`. Prefix (and, failing that, substring) results are returned *only* when nothing matches exactly, are labelled `prefix` / `contains` on the wire, and the UI says so. **First screen is two levels only** (center + one ring); the server forces `depth=1` on every search |
 | only remember a few characters in the middle of an address (`示例花园`) | only when exact and prefix both miss does it fall back to a **substring scan** (v2 segment, capped at 250 ms / 4×limit); the hit is the address node itself, never a digit fragment matched into another kind |
 | type a keyword with pasted spaces | leading/trailing whitespace is trimmed on both sides — plain spaces, full-width `　` and the zero-width characters that come along with a copy from a spreadsheet — and the box is rewritten so you can see what was actually searched. A query that is nothing but spaces does nothing instead of blanking the canvas |
 | click a node | expand one more level (hard stop at 3) |
@@ -674,7 +674,7 @@ three rings total.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/search?q=赵六&limit=20&kind=name` | exact + prefix match, with per-kind degree |
+| `GET /api/search?q=赵六&limit=20&kind=name` | exact match, falling back to prefix / substring only when exact misses; every node carries `match: exact\|prefix\|contains` |
 | `GET /api/graph?q=赵六&depth=3&fanout=40` | subgraph from a keyword (depth ≤ 3) |
 | `GET /api/graph?seed=<hex id>&depth=1&fanout=40` | subgraph from a node (click-to-expand) |
 | `GET /api/node/{hex}` | node detail + grouped neighbours |

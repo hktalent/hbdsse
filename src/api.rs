@@ -428,6 +428,9 @@ async fn graph_handler(
     let fanout: usize = q.get("fanout").and_then(|v| v.parse().ok()).unwrap_or(30).clamp(1, 500);
 
     let mut seeds: Vec<u64> = Vec::new();
+    // 种子的命中方式（exact / prefix / contains），用来在返回的图上标注
+    let mut seed_match: std::collections::HashMap<u64, &'static str> =
+        std::collections::HashMap::new();
     if let Some(seed) = q.get("seed") {
         match unhex(seed) {
             None => return bad_request("bad id"),
@@ -462,9 +465,24 @@ async fn graph_handler(
                 if !admin {
                     grant_nodes(&st, &token, &hits);
                 }
+                // 有精确命中就只画精确的：查「李刚」不该把「李刚甲」「李刚乙」一起当根节点。
+                // 只有库里根本没有这个值（一个字都没精确命中）时，才退回前缀/子串结果。
+                let has_exact = hits.iter().any(|h| h.match_ == graph::MATCH_EXACT);
+                // 近似结果最多画 3 个当起点：再多就是一片互不相连的中心，反而看不清
+                let mut loose = 0usize;
                 for h in hits {
+                    if h.match_ != graph::MATCH_EXACT {
+                        if has_exact {
+                            continue;
+                        }
+                        if loose >= 3 {
+                            continue;
+                        }
+                        loose += 1;
+                    }
                     if let Some(id) = unhex(&h.id) {
                         seeds.push(id);
+                        seed_match.insert(id, h.match_);
                     }
                 }
             }
@@ -492,7 +510,16 @@ async fn graph_handler(
 
     let s = st.store.read().unwrap().clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
-        let g = graph::subgraph(&*s, &seeds, depth, fanout, allow.as_ref())?;
+        let mut g = graph::subgraph(&*s, &seeds, depth, fanout, allow.as_ref())?;
+        // 子图里的节点默认都是 exact，种子要把前缀/子串的来源带出去，
+        // 否则前端会把「近似结果」当成精确命中
+        for n in g.nodes.iter_mut() {
+            if n.level == 0 {
+                if let Some(m) = unhex(&n.id).and_then(|id| seed_match.get(&id).copied()) {
+                    n.match_ = m;
+                }
+            }
+        }
         Ok(serde_json::to_value(g)?)
     })
     .await;

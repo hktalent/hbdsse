@@ -3173,6 +3173,63 @@ mod tests {
         assert!(addrs.iter().all(|a| a == "成都市青羊区示例路12-3号3栋2单元501号"), "{:?}", addrs);
     }
 
+    fn build_names(name: &str, names: &[&str]) -> SegDb {
+        let d = tmp(name);
+        let p = d.join("x.txt");
+        let mut s = String::new();
+        for n in names {
+            s.push_str(&format!(
+                "{}|510104199001011234|13900000001|示例市示例区示例路1号
+",
+                n
+            ));
+        }
+        fs::write(&p, &s).unwrap();
+        let db = d.join("db");
+        build(&BuildOpts {
+            dir: db.clone(),
+            inputs: vec![p],
+            format: crate::parse::Format::Auto,
+            pattern: None,
+            chunk: 1 << 20,
+            threads: 2,
+            stage: crate::stage::StageMode::Off,
+            stage_dir: None,
+            precheck: false,
+            job_cache: true,
+            job_cache_gb: 16.0,
+        })
+        .unwrap();
+        SegDb::open(&db).unwrap()
+    }
+
+    #[test]
+    fn name_search_is_exact_first() {
+        // 回归：查「示例甲」曾把「示例甲一」「示例甲二」这些前缀相近的姓名一起当命中，
+        // 于是图里同时冒出好几个"看着像但不是"的人。
+        let db = build_names(
+            "exact-name",
+            &["示例甲", "示例甲一", "示例甲二", "示例乙"],
+        );
+        let hits = crate::graph::search(&db, "示例甲", Some(Kind::Name), 8).unwrap();
+        let labels: Vec<&str> = hits.iter().map(|h| h.label.as_str()).collect();
+        assert_eq!(labels, vec!["示例甲"], "精确命中时不该带出前缀相近的姓名");
+        assert_eq!(hits[0].match_, crate::graph::MATCH_EXACT);
+
+        // 库里没有的姓名就是没有，不许拿前缀/子串凑数
+        let none = crate::graph::search(&db, "示例甲三", Some(Kind::Name), 8).unwrap();
+        assert!(none.is_empty(), "查到不存在的人：{:?}", none.len());
+    }
+
+    #[test]
+    fn name_search_falls_back_to_prefix_and_says_so() {
+        let db = build_names("prefix-name", &["示例丙丁"]);
+        let hits = crate::graph::search(&db, "示例丙", Some(Kind::Name), 8).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label, "示例丙丁");
+        assert_eq!(hits[0].match_, crate::graph::MATCH_PREFIX, "退回前缀时必须标明是近似结果");
+    }
+
     #[test]
     fn postings_and_records_roundtrip() {
         // 回归：post 段曾把"绝对记录号"按"增量"读、偏移按 count 估长度算，
