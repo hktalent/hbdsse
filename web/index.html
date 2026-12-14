@@ -1848,6 +1848,41 @@ document.addEventListener('click', ev=>{
   if (ev.target.closest('#kindsPop') || ev.target.closest('#kindsBtn')) return;
   openKinds(false);
 });
+/* ---------- 连按两次 Ctrl 清空 ----------
+   清画布、清命中面板、清输入框，地址栏里的 ?q= 也一起去掉。
+   判定为"轻点两下"而不是"按住 Ctrl"：每次按下到松开 <350ms、期间没按别的键、
+   期间没按鼠标（Ctrl+点击是复制文本，不能误判成清空），两次之间 <450ms。 */
+let _ctrlDownAt = 0, _ctrlDirty = false, _ctrlTap = 0;
+function resetAll(){
+  const box = document.getElementById('q');
+  if (box) box.value = '';
+  state.lastQuery = '';
+  clearGraph();
+  const u = new URL(location.href);
+  if (u.searchParams.has('q') || u.searchParams.has('seed')){
+    u.searchParams.delete('q');
+    u.searchParams.delete('seed');
+    history.replaceState(null, '', u);
+  }
+  flash('已清空');
+}
+document.addEventListener('keydown', ev=>{
+  if (ev.key !== 'Control'){ if (_ctrlDownAt) _ctrlDirty = true; return; }
+  if (ev.repeat) return;                  // 按住不放产生的重复事件不算第二次
+  _ctrlDownAt = Date.now();
+  _ctrlDirty = false;
+}, true);
+document.addEventListener('mouseup', ()=>{ if (_ctrlDownAt) _ctrlDirty = true; }, true);
+document.addEventListener('keyup', ev=>{
+  if (ev.key !== 'Control') return;
+  const downAt = _ctrlDownAt;
+  _ctrlDownAt = 0;
+  if (!downAt || _ctrlDirty || Date.now() - downAt > 350){ _ctrlTap = 0; return; }
+  const now = Date.now();
+  if (_ctrlTap && now - _ctrlTap < 450){ _ctrlTap = 0; resetAll(); }
+  else _ctrlTap = now;
+}, true);
+
 document.addEventListener('keydown', ev=>{
   const tag = (ev.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea') return;
