@@ -52,6 +52,17 @@
     background:#0e1420f7;border:1px solid var(--line);border-radius:10px;box-shadow:0 12px 32px #0008;
     backdrop-filter:saturate(150%) blur(10px)}
   .stats{color:var(--dim);font-variant-numeric:tabular-nums;line-height:1.65;text-align:left}
+  /* 画布右键菜单 */
+  .ctxmenu{position:fixed;z-index:80;min-width:172px;padding:5px;border-radius:10px;
+    background:#0e1420f7;border:1px solid var(--line);box-shadow:0 14px 34px #000a;
+    backdrop-filter:saturate(150%) blur(10px);font-size:13px;color:#cfe0f2}
+  .ctxmenu .it{padding:7px 10px;border-radius:7px;cursor:pointer;white-space:nowrap;
+    display:flex;align-items:center;gap:8px}
+  .ctxmenu .it:hover{background:#1b2f4d;color:#eaf4ff}
+  .ctxmenu .it.danger:hover{background:#4a1f28;color:#ffd7dd}
+  .ctxmenu .sep{height:1px;margin:4px 6px;background:var(--line)}
+  .ctxmenu .k{margin-left:auto;color:#7c93ad;font-size:11px}
+
   /* 顶部类型开关：默认只开 姓名/身份证/电话/地址 */
   .kwrap{position:relative;flex:0 0 auto}
   .pop{position:absolute;top:calc(100% + 8px);left:0;z-index:60;width:300px;padding:10px 12px 8px;
@@ -196,6 +207,8 @@
     </div>
   </aside>
 
+  <div id="ctxmenu" class="ctxmenu" hidden></div>
+
   <div id="stage">
     <canvas id="cv"></canvas>
     <div id="hint"><b>输入「赵六」试试</b>同名多少人、关联哪些电话/地址/身份证，再逐层点开</div>
@@ -290,7 +303,10 @@ const state = {
   edgeSet: new Set(),
   // 默认只看 姓名 / 身份证 / 电话 / 地址；邮编、经办人在设置里按需打开
   kinds: new Set(['name','idcard','phone','address']),
-  infoPinned: false,      // ⓘ 库概况被点住没（点住后不随鼠标移开而收起）
+  infoPinned: false,
+  seedId: null,           // 这一屏是从哪个节点查出来的
+  seedKind: null,         // 它的类型（手机号 / 身份证时给关联线加箭头和流动）
+  flow: 0,                // 流动虚线的相位      // ⓘ 库概况被点住没（点住后不随鼠标移开而收起）
   // 严格位数：身份证只认 18 位、电话只认 11 位（挡掉 9 位序号、14 位占位号这类噪声）
   strict: true,
   gen: 0,               // 图结构版本：每次查询/展开/清空 +1，邻接缓存据此失效
@@ -470,8 +486,9 @@ function loop(){
   const step = () => {
     if (simLeft > 0){ tick(6); simLeft -= 1; }
     else if (state.drag){ tick(2); }      // 拖动时邻居按弹簧慢慢跟过来
+    if (flowEdgeOn()) state.flow = (state.flow + 1.5) % 360;   // 虚线往外流
     draw();
-    if (simLeft > 0 || state.drag || state.panning){ requestAnimationFrame(step); }
+    if (simLeft > 0 || state.drag || state.panning || flowEdgeOn()){ requestAnimationFrame(step); }
     else {
       if (autoFit){ autoFit = false; fitView(); }
       animating = false;
@@ -711,6 +728,53 @@ function tint(c, a){
   return `rgba(${(v>>16)&255},${(v>>8)&255},${v&255},${a})`;
 }
 
+/* ---------- 根 → 唯一标识 的箭头 + 流动线 ---------- */
+const FLOW_KINDS = new Set(['idcard', 'phone', 'address']);
+const FLOW_COLOR = { idcard: '#d07bff', phone: '#ff8a8a', address: '#6fd3ff' };
+
+// 只有"查的是手机号 / 身份证"这种唯一标识时才有钻探方向可讲
+function flowEdgeOn(){
+  if (state.seedKind !== 'phone' && state.seedKind !== 'idcard') return false;
+  if (!state.seedId || !state.nodes.has(state.seedId)) return false;
+  for (const e of state.edges){
+    const other = e.source === state.seedId ? e.target : (e.target === state.seedId ? e.source : null);
+    if (!other) continue;
+    const m = state.nodes.get(other);
+    if (m && FLOW_KINDS.has(m.kind) && shown(m)) return true;
+  }
+  return false;
+}
+
+function drawFlowEdge(a, b, w, hot){
+  const c = FLOW_COLOR[b.kind] || '#57c7ff';
+  const r = radius(b) + 4;
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx/len, uy = dy/len;
+  // 箭头落在目标圆的边上
+  const tx = b.x - ux*r, ty = b.y - uy*r;
+  const size = 8;
+  ctx.beginPath();
+  ctx.moveTo(tx, ty);
+  ctx.lineTo(tx - ux*size - uy*size*0.55, ty - uy*size + ux*size*0.55);
+  ctx.lineTo(tx - ux*size + uy*size*0.55, ty - uy*size - ux*size*0.55);
+  ctx.closePath();
+  ctx.fillStyle = tint(c, hot ? 1 : 0.92);
+  ctx.fill();
+
+  // 流动虚线：从根往外跑，lineDashOffset 递减 = 视觉上往外流
+  ctx.save();
+  ctx.setLineDash([7, 11]);
+  ctx.lineDashOffset = -state.flow;
+  ctx.strokeStyle = tint(c, hot ? 0.95 : 0.62);
+  ctx.lineWidth = Math.max(1.2, w * (hot ? 1.5 : 1.1));
+  ctx.beginPath();
+  ctx.moveTo(a.x + ux*(radius(a)+3), a.y + uy*(radius(a)+3));
+  ctx.lineTo(tx, ty);
+  ctx.stroke();
+  ctx.restore();
+}
+
 // 悬停高亮：节点背后的柔光，不像圆圈那么硬，密集区也能一眼挑出 1 层邻居
 function drawHalo(x, y, r, c, strong){
   const R = r * 2.7;
@@ -739,22 +803,32 @@ function draw(){
   const hlColor = hoverNode ? ((KIND[hoverNode.kind]||{}).color || '#9ec1e8') : '#9ec1e8';
 
   // 边
+  const flowOn = flowEdgeOn();
   for (const e of state.edges){
     const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
     if (!a || !b || !visible(a) || !visible(b)) continue;
     const hot = hl && hl.has(e.source) && hl.has(e.target);
     const w = Math.min(3, 0.6 + Math.log2(1+(e.weight||1))*0.45);
-    if (hot){
-      ctx.strokeStyle = tint(hlColor, 0.85);
-      ctx.lineWidth = w * 1.7;
-    } else if (hl){
-      ctx.strokeStyle = e.family ? 'rgba(255,209,102,.16)' : 'rgba(120,150,190,.07)';
-      ctx.lineWidth = w * 0.9;
-    } else {
-      ctx.strokeStyle = e.family ? 'rgba(255,209,102,.42)' : 'rgba(120,150,190,.22)';
-      ctx.lineWidth = w;
-    }
+    // 这条边待会儿要盖一层流动虚线，底下的实线就画淡些，免得看成两条线
+    const willFlow = flowOn && (a.id === state.seedId || b.id === state.seedId);
+    let stroke, lw;
+    if (hot){ stroke = tint(hlColor, 0.85); lw = w * 1.7; }
+    else if (willFlow){ stroke = e.family ? 'rgba(255,209,102,.10)' : 'rgba(120,150,190,.08)'; lw = w * 0.8; }
+    else if (hl){ stroke = e.family ? 'rgba(255,209,102,.16)' : 'rgba(120,150,190,.07)'; lw = w * 0.9; }
+    else { stroke = e.family ? 'rgba(255,209,102,.42)' : 'rgba(120,150,190,.22)'; lw = w; }
+    ctx.strokeStyle = stroke; ctx.lineWidth = lw;
     ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
+
+    // 从根节点指向"唯一标识"（身份证 / 手机 / 门牌地址）的线：箭头说明钻探方向，
+    // 虚线流动说明"这里还牵着更多东西"。只有查的是手机号或身份证时才开，避免满屏乱动。
+    // 边的 source/target 是按 id 存的，不一定从根出发，这里按"谁是根"再定方向。
+    if (flowOn){
+      const from = a.id === state.seedId ? a : (b.id === state.seedId ? b : null);
+      if (from){
+        const to = from === a ? b : a;
+        if (FLOW_KINDS.has(to.kind)) drawFlowEdge(from, to, w, hot);
+      }
+    }
   }
 
   // 节点：先画完所有形状，再统一画标签和角标，避免后面的节点盖住前面的文字
@@ -956,6 +1030,8 @@ function clearGraph(){
   state.edges = [];
   state.edgeSet.clear();
   state.selected = null;
+  state.seedId = null;
+  state.seedKind = null;
   state.drag = null;
   state.panning = null;
   state.hover = null;
@@ -1004,6 +1080,8 @@ async function doSearch(raw){
   // 第一次点它就应该是收起，而不是再发一遍同样的请求
   for (const n of state.nodes.values()) if (n.level === 0) n.expanded = true;
   state.selected = seed.id;
+  state.seedId = seed.id;
+  state.seedKind = seed.kind;
   renderHits(seed);
   autoFit = true;
   runSim(200);
@@ -1313,9 +1391,190 @@ function selectNode(id){
   renderHits(n); loadDetail(id); draw(); expand(id);
 }
 
-// macOS 的 Ctrl+单击等于右键，会被系统菜单吃掉：这里拦掉
+/* ---------- 右键菜单 ---------- */
+const ctxEl = document.getElementById('ctxmenu');
+let ctxNode = null;
+
+function closeCtx(){
+  ctxEl.hidden = true;
+  ctxNode = null;
+}
+
+/* 重新算布局：力导向跑热 → 交叉消除 → 按新范围取景 */
+/* 把"一个父节点的一圈孩子"当成整组：整体转个角度、或把扇形收窄/张开放，
+   一次动一群，比一个点一个点挪有效得多 —— 星形图里绝大多数交叉来自扇形的朝向和宽窄。 */
+function optimizeFans(rounds){
+  const mov = [...state.nodes.values()].filter(n => shown(n) && (n.level||0) > 0);
+  if (mov.length < 3 || state.nodes.size > 400 || state.edges.length > 700) return edgeCrossings();
+  let best = edgeCrossings();
+  if (!best) return 0;
+  const groups = new Map();
+  for (const n of mov){
+    const p = parentOfNode(n);
+    if (!p) continue;
+    if (!groups.has(p.id)) groups.set(p.id, {p, kids: []});
+    groups.get(p.id).kids.push(n);
+  }
+  for (let r = 0; r < (rounds || 3) && best > 0; r++){
+    for (const g of groups.values()){
+      const kids = g.kids;
+      if (kids.length < 2) continue;
+      const p = g.p;
+      const base = kids.map(k => ({k, ang: Math.atan2(k.y-p.y, k.x-p.x), rad: (Math.hypot(k.x-p.x, k.y-p.y) || 70)}));
+      const apply = (d, sc) => {
+        for (const b of base){
+          const a = b.ang + d, rr = b.rad * sc;
+          b.k.x = p.x + Math.cos(a)*rr;
+          b.k.y = p.y + Math.sin(a)*rr;
+          b.k.vx = b.k.vy = 0;
+        }
+      };
+      // 1) 整扇形旋转：默认 24 个候选角，图大就少试几个
+      const cand = state.edges.length > 120 ? 8 : 24;
+      let bd = 0, bc = best;
+      for (let i=1;i<=cand;i++){
+        const d = i/cand*Math.PI*2;
+        apply(d, 1);
+        const c = edgeCrossings();
+        if (c < bc){ bc = c; bd = d; }
+      }
+      // 2) 扇形收放：从最好角度出发再调半径
+      let bs = 1;
+      apply(bd, 1);
+      for (const sc of [0.65,0.8,0.9,1.15,1.35,1.6]){
+        apply(bd, sc);
+        const c = edgeCrossings();
+        if (c < bc){ bc = c; bs = sc; }
+      }
+      apply(bd, bs);
+      if (bc < best) best = bc;
+    }
+  }
+  return best;
+}
+
+/* 时间盒退火：允许偶尔走更差的解，跳出"绕圈微调"卡住的局部最优。
+   代价 = 交叉数；另外硬性禁止把节点叠到一起（否则"零交叉"只是把点堆成一团）。 */
+function annealCrossings(budgetMs){
+  const ns = [...state.nodes.values()];
+  if (ns.length < 4 || state.edges.length > 200) return edgeCrossings();
+  const minD = 58;
+  const tooClose = (n) => {
+    for (const m of ns){
+      if (m === n) continue;
+      if (Math.hypot(m.x-n.x, m.y-n.y) < minD) return true;
+    }
+    return false;
+  };
+  let cur = edgeCrossings(), best = cur;
+  if (!best) return 0;
+  const snap = ns.map(n => ({n, x: n.x, y: n.y}));
+  const bestSnap = snap.map(it => ({n: it.n, x: it.x, y: it.y}));
+  const t0 = performance.now();
+  const budget = budgetMs || 80;
+  let k = 0;
+  while (performance.now() - t0 < budget && best > 0){
+    const n = ns[(Math.random()*ns.length)|0];
+    const ox = n.x, oy = n.y;
+    const amp = 30 + 180 * Math.max(0, 1 - (performance.now()-t0)/budget);
+    n.x += (Math.random()-0.5) * amp;
+    n.y += (Math.random()-0.5) * amp;
+    k++;
+    if (tooClose(n)){ n.x = ox; n.y = oy; continue; }
+    const c = edgeCrossings();
+    const T = 1.6 * Math.max(0.02, 1 - (performance.now()-t0)/budget);
+    if (c <= cur || Math.random() < Math.exp((cur - c) / T)){
+      cur = c;
+      if (c < best){ best = c; for (let i=0;i<ns.length;i++){ bestSnap[i].x = ns[i].x; bestSnap[i].y = ns[i].y; } }
+    } else { n.x = ox; n.y = oy; }
+  }
+  for (const it of bestSnap){ it.n.x = it.x; it.n.y = it.y; it.n.vx = it.n.vy = 0; }
+  return best;
+}
+
+function autoLayout(){
+  autoFit = false;
+  const ns = [...state.nodes.values()];
+  const save = () => ns.map(n => ({n, x: n.x, y: n.y}));
+  const restore = (snap) => { for (const it of snap){ it.n.x = it.x; it.n.y = it.y; it.n.vx = it.n.vy = 0; } };
+  const restarts = ns.length <= 80 ? 3 : (ns.length <= 200 ? 2 : 1);   // 小图多试几次，大图别卡
+  let bestCross = Infinity, bestPos = save();
+  for (let r = 0; r < restarts; r++){
+    if (r){                                   // 重新撒点，跳出局部最优
+      for (const n of ns){
+        const a = Math.random()*Math.PI*2, rr = 70 + Math.random()*180;
+        n.x = W/2 + Math.cos(a)*rr; n.y = H/2 + Math.sin(a)*rr; n.vx = n.vy = 0;
+      }
+    }
+    for (let i = 0; i < 240; i++) tick(6);   // 同步跑完，别等 rAF
+    optimizeFans(2);
+    reduceCrossings(80);
+    annealCrossings(ns.length <= 140 ? 110 : 45);   // 小图多给点时间
+    const c = edgeCrossings();
+    if (c < bestCross){ bestCross = c; bestPos = save(); }
+    if (!c) break;
+  }
+  restore(bestPos);
+  state.gen++;
+  fitView();
+  draw();
+  flash(bestCross > 0 ? `已重新布局（还剩 ${bestCross} 条交叉，节点太多时只能做到这一步）` : '已重新布局：关联线不再交叉');
+}
+
+function openCtx(x, y, node){
+  ctxNode = node || null;
+  const items = [];
+  items.push({act:'layout', icon:'✨', text:'自动布局（减少交叉）'});
+  items.push({act:'fit', icon:'🔎', text:'适配视图', key:'双击空白'});
+  if (node){
+    items.push({sep:true});
+    items.push({act:'copy', icon:'📋', text:'复制文本', key:'⌘/Ctrl+点击'});
+    const canExpand = (node.level||0) < MAX_LEVEL;
+    if (node.expanded && leafChildren(node.id).length)
+      items.push({act:'fold', icon:'➖', text:'收起只连着它的子节点'});
+    else if (canExpand)
+      items.push({act:'expand', icon:'➕', text:'展开下一层'});
+    items.push({act:'remove', icon:'🗑', text:'从视图移除', key:'Alt+点击', danger:true});
+  }
+  ctxEl.innerHTML = items.map(it => it.sep
+    ? '<div class="sep"></div>'
+    : `<div class="it${it.danger?' danger':''}" data-act="${it.act}">${it.icon} ${it.text}${it.key?`<span class="k">${it.key}</span>`:''}</div>`
+  ).join('');
+  ctxEl.hidden = false;
+  // 贴边时往回收，别飘到窗口外面
+  const w = ctxEl.offsetWidth, h = ctxEl.offsetHeight;
+  ctxEl.style.left = Math.min(x, innerWidth - w - 8) + 'px';
+  ctxEl.style.top = Math.min(y, innerHeight - h - 8) + 'px';
+}
+
+ctxEl.addEventListener('click', ev=>{
+  const it = ev.target.closest('.it');
+  if (!it) return;
+  const act = it.dataset.act, n = ctxNode;
+  closeCtx();
+  if (act === 'layout') autoLayout();
+  else if (act === 'fit'){ fitView(); draw(); }
+  else if (act === 'copy' && n) copyNode(n);
+  else if (act === 'expand' && n) selectNode(n.id);
+  else if (act === 'fold' && n){
+    const k = collapseLeaves(n.id);
+    state.gen++; draw();
+    flash(k ? `已收起 ${k} 个只连着它的子节点` : '没有可收起的子节点');
+  }
+  else if (act === 'remove' && n) deleteNode(n.id);
+});
+
+addEventListener('mousedown', ev=>{
+  if (!ctxEl.hidden && !ctxEl.contains(ev.target)) closeCtx();
+}, true);
+addEventListener('wheel', ()=>{ if (!ctxEl.hidden) closeCtx(); }, {passive:true});
+addEventListener('blur', closeCtx);
+
+// macOS 的 Ctrl+单击等于右键，会被系统菜单吃掉：这里统一拦掉，改成自己的菜单
 cv.addEventListener('contextmenu', ev=>{
-  if (ev.ctrlKey || ev.metaKey) ev.preventDefault();
+  ev.preventDefault();
+  const r = cv.getBoundingClientRect();
+  openCtx(ev.clientX, ev.clientY, pick(ev.clientX - r.left, ev.clientY - r.top));
 });
 
 cv.addEventListener('dblclick', ev=>{
@@ -1403,7 +1662,7 @@ document.addEventListener('click', ev=>{
 document.addEventListener('keydown', ev=>{
   const tag = (ev.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea') return;
-  if (ev.key === 'Escape') { openKinds(false); openInfo(false, false); return; }
+  if (ev.key === 'Escape') { openKinds(false); openInfo(false, false); closeCtx(); return; }
   if (ev.key === 't' || ev.key === 'T') { ev.preventDefault(); openKinds(); }
   if (ev.key === 'i' || ev.key === 'I') { ev.preventDefault(); openInfo(!state.infoPinned, !state.infoPinned); }
 });
