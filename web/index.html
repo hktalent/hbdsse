@@ -29,9 +29,17 @@
     backdrop-filter:saturate(150%) blur(10px);-webkit-backdrop-filter:saturate(150%) blur(10px)}
   .brand{font-weight:700;letter-spacing:.5px;color:#cfe3ff}
   .brand span{color:var(--name)}
-  #q{flex:1 1 220px;min-width:140px;max-width:460px;height:32px;border-radius:8px;border:1px solid var(--line);
+  .qwrap{position:relative;flex:1 1 220px;min-width:140px;max-width:460px;display:flex}
+  #q{flex:1 1 auto;width:100%;min-width:0;height:32px;border-radius:8px;border:1px solid var(--line);
     background:#0a1018;color:var(--fg);padding:0 12px;outline:none}
   #q:focus{border-color:#2f6fbf;box-shadow:0 0 0 3px #2f6fbf22}
+  /* 历史下拉：贴在输入框正下方，left/right 都对齐，宽度天然等于输入框 */
+  .qdrop{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:60;max-height:280px;overflow:auto;
+    padding:5px;background:#0e1420f7;border:1px solid var(--line);border-radius:10px;
+    box-shadow:0 12px 32px #0008;backdrop-filter:saturate(150%) blur(10px);-webkit-backdrop-filter:saturate(150%) blur(10px)}
+  .qdrop .qi{padding:6px 9px;border-radius:7px;cursor:pointer;color:#cfe0f2;font-size:13px;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+  .qdrop .qi:hover{background:#1b2f4d;color:#eaf4ff}
   button{background:#182234;color:var(--fg);border:1px solid var(--line);border-radius:8px;
     padding:6px 12px;cursor:pointer}
   button:hover{background:#1f2c42}
@@ -86,6 +94,10 @@
   .k.strict{color:#ffd166}
   .k.strict.on{background:#22190a;border-color:#5a4213;color:#ffd166}
   @media (max-width:1599px){.k .t{display:none}}
+  /* 输入框历史：datalist 负责下拉，这个按钮只负责清空 */
+  #histClear{padding:6px 9px;font-size:12px;color:#9fb3c8}
+  #histClear:disabled{opacity:.4;cursor:not-allowed}
+  #histClear:not(:disabled):hover{color:#ffd7dd;border-color:#5a4213;background:#22190a}
   #left{grid-column:1;grid-row:1}
   #stage{grid-column:2;grid-row:1}
   #right{grid-column:3;grid-row:1}
@@ -184,8 +196,12 @@
 <div id="app">
   <header>
     <div class="brand">HBD<span>SSE</span></div>
-    <input id="q" autocomplete="yes" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
+    <div class="qwrap">
+      <input id="q" name="q" autocomplete="off" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
+      <div class="qdrop" id="qhist" hidden></div>
+    </div>
     <button id="go">查询</button>
+    <button id="histClear" title="清除输入框里保留的查询历史（仅本机浏览器）" disabled>清除历史</button>
     <button id="fit">适配</button>
     <button id="mode3d" class="tgl" title="切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放">🌐 3D</button>
     <button id="tglLeft" class="tgl" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
@@ -219,6 +235,8 @@
       节点标签后是<b>统计数</b>（人数 / 关联数）<br>
       带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点；<b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> 是身份证的性别<br>
       单击节点展开下一层，最多 3 层<br>
+      查出来的<b>手机号 / 身份证</b>若足够唯一（记录数 ≤ 5），会自动一层层往下钻<br>
+      带<b style="color:#7fd4ff">光粒</b>的连线表示钻探方向：从查询主节点出发，遇到唯一号码就继续往它下面流<br>
       <b>Ctrl / ⌘ + 单击</b> 复制节点文本 · <b>Alt + 单击</b> 从视图移除<br>
       拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦<br>
       <b>🌐 3D</b>（快捷键 <b>3</b>）切换三维球形视图：拖动旋转、滚轮缩放，点击行为不变
@@ -400,6 +418,14 @@ function iconHTML(kind, size){
 }
 
 const MAX_LEVEL = 3;
+/* 自动下钻：查询结果里出现「手机号 / 身份证」这种唯一标识时，顺着它再拉一层，
+   一次查询就能看到「人 → 号码 → 号码指向的地址/另一个人」这条链。
+   只钻「近乎唯一」的号码（记录数 ≤ 2）：5013938 条记录的单位编码一旦自动展开，
+   整张图会被瞬间拉爆，那不是钻探是灾难。 */
+const DRILL_KINDS = new Set(['phone', 'idcard']);
+const DRILL_HITS_MAX = 5;     // 号码在库里出现超过这么多次就不再自动钻（多半是单位号 / 占位值）
+const DRILL_MAX = 6;          // 一次交互最多自动钻几个（可一层层接力）
+const DRILL_NODE_CAP = 200;   // 图超过这个规模就不再自动钻
 /* 当前登录帐号：{name, role, allow}；未登录时为 null */
 let ME = null;
 
@@ -438,6 +464,10 @@ const state = {
   infoPinned: false,
   seedId: null,           // 这一屏是从哪个节点查出来的
   seedKind: null,         // 它的类型（手机号 / 身份证时给关联线加箭头和流动）
+  qseq: 0,                // 查询序号：新查询开始后，上一轮没跑完的自动下钻要自己停
+  drilling: false,        // 是否已有一轮自动下钻在跑（同一时刻只允许一轮）
+  drillPending: 0,        // 跑的过程中又来了新查询：先记下，等这一轮收尾后再跑新的
+  inflight: new Set(),    // 正在请求中的节点 id：同一个节点只发一次，避免并发重复拉取
   flow: 0,                // 流动虚线的相位      // ⓘ 库概况被点住没（点住后不随鼠标移开而收起）
   // 严格位数：身份证只认 18 位、电话只认 11 位（挡掉 9 位序号、14 位占位号这类噪声）
   strict: true,
@@ -509,30 +539,138 @@ function parentOfNode(n){
   return null;
 }
 
-/* 随机"绕着父节点转一点"，只接受让交叉变少的走法。
-   图不大（几十上百个节点），两两判交够用；节点太多就跳过，别卡住主线程。 */
+/* 每个节点挂着哪些边（下标）：局部判交用，避免每次微调都全量 O(E²) */
+function edgeIndexByNode(){
+  const m = new Map();
+  state.edges.forEach((e, i) => {
+    if (!m.has(e.source)) m.set(e.source, []);
+    if (!m.has(e.target)) m.set(e.target, []);
+    m.get(e.source).push(i);
+    m.get(e.target).push(i);
+  });
+  return m;
+}
+function edgeEndsAt(i){
+  const e = state.edges[i];
+  const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
+  return a && b ? [a, b] : null;
+}
+/* 只数「和这些节点相连的边」参与的交叉。改动一个节点时，其余边的相对关系没变，
+   所以这个局部值的变化就等于全局交叉数的变化 —— 靠它才能在同样时间里试几百次。 */
+function crossingsAround(ids, idx){
+  const mine = new Set();
+  for (const id of ids) for (const i of (idx.get(id) || [])) mine.add(i);
+  let c = 0;
+  const list = [...mine];
+  for (const i of list){
+    const pa = edgeEndsAt(i);
+    if (!pa) continue;
+    for (let j = 0; j < state.edges.length; j++){
+      if (mine.has(j)) continue;
+      const pb = edgeEndsAt(j);
+      if (!pb) continue;
+      if (pa[0] === pb[0] || pa[0] === pb[1] || pa[1] === pb[0] || pa[1] === pb[1]) continue;
+      if (segCross(pa[0], pa[1], pb[0], pb[1])) c++;
+    }
+  }
+  for (let x = 0; x < list.length; x++){
+    const pa = edgeEndsAt(list[x]);
+    if (!pa) continue;
+    for (let y = x + 1; y < list.length; y++){
+      const pb = edgeEndsAt(list[y]);
+      if (!pb) continue;
+      if (pa[0] === pb[0] || pa[0] === pb[1] || pa[1] === pb[0] || pa[1] === pb[1]) continue;
+      if (segCross(pa[0], pa[1], pb[0], pb[1])) c++;
+    }
+  }
+  return c;
+}
+
+/* 孩子绕着父节点怎么排才不乱：按「它们各自其他邻居的平均方位」排序再铺到圆环上。
+   一个人名下几个号码，若各自都通到不同的地址，号码的方位就该跟那些地址对齐；
+   否则每条边都要横穿别人的扇形 —— 交叉基本都是这么来的。 */
+function orderChildrenByNeighbors(){
+  const idx = edgeIndexByNode();
+  for (const p of state.nodes.values()){
+    const kids = [];
+    for (const i of (idx.get(p.id) || [])){
+      const e = state.edges[i];
+      const oid = e.source === p.id ? e.target : e.source;
+      if (oid === p.id) continue;
+      const k = state.nodes.get(oid);
+      if (k && (k.level||0) > (p.level||0) && shown(k)) kids.push(k);
+    }
+    if (kids.length < 2) continue;
+    const want = k => {
+      let sx = 0, sy = 0, n = 0;
+      for (const i of (idx.get(k.id) || [])){
+        const e = state.edges[i];
+        const oid = e.source === k.id ? e.target : e.source;
+        if (oid === p.id) continue;
+        const m = state.nodes.get(oid);
+        if (!m || !shown(m)) continue;
+        sx += m.x; sy += m.y; n++;
+      }
+      return n ? Math.atan2(sy/n - p.y, sx/n - p.x) : Math.atan2(k.y - p.y, k.x - p.x);
+    };
+    const arr = kids.map(k => ({k, a: want(k)})).sort((u, v) => u.a - v.a);
+    const base = arr[0].a;
+    arr.forEach((o, i) => {
+      const slot = ringSlot(i);
+      const a = base + (slot.i + 0.5) / slot.cap * Math.PI * 2;
+      o.k.homeR = slot.r;
+      o.k.x = p.x + Math.cos(a) * slot.r;
+      o.k.y = p.y + Math.sin(a) * slot.r;
+      o.k.vx = o.k.vy = 0;
+    });
+  }
+}
+
+/* 交叉消除：绕着父节点转一点，或者跟同父的兄弟换个位置，
+   只接受让交叉变少的走法。局部计数让每次尝试都很便宜，可以多试几百次。 */
 function reduceCrossings(iters){
-  const movable = [...state.nodes.values()].filter(n => (n.level||0) > 0);
-  if (movable.length < 3 || state.nodes.size > 200 || state.edges.length > 360) return 0;
-  let best = edgeCrossings();
-  if (best === 0) return 0;
-  const tries = iters || 120;
-  for (let k=0;k<tries && best>0;k++){
+  const movable = [...state.nodes.values()].filter(n => (n.level||0) > 0 && shown(n));
+  if (movable.length < 3 || state.nodes.size > 260 || state.edges.length > 520) return 0;
+  const idx = edgeIndexByNode();
+  let cur = edgeCrossings();
+  if (cur === 0) return 0;
+  const tries = iters || 240;
+  for (let k = 0; k < tries && cur > 0; k++){
     const n = movable[(Math.random()*movable.length)|0];
     const p = parentOfNode(n);
     if (!p) continue;
-    const ang = Math.atan2(n.y-p.y, n.x-p.x);
-    const rad = Math.hypot(n.x-p.x, n.y-p.y);
-    const dir = Math.random() < 0.5 ? -1 : 1;
-    const step = dir * (0.2 + Math.random()*0.55);
-    const ox = n.x, oy = n.y;
-    n.x = p.x + Math.cos(ang+step)*rad;
-    n.y = p.y + Math.sin(ang+step)*rad;
-    const now = edgeCrossings();
-    if (now < best) best = now;
-    else { n.x = ox; n.y = oy; }
+    if (Math.random() < 0.7){
+      // 旋转：半径不变，只挪角度
+      const before = crossingsAround([n.id], idx);
+      const ang = Math.atan2(n.y - p.y, n.x - p.x);
+      const rad = Math.hypot(n.x - p.x, n.y - p.y) || 1;
+      const step = (Math.random() < 0.5 ? -1 : 1) * (0.08 + Math.random()*0.5);
+      const ox = n.x, oy = n.y;
+      n.x = p.x + Math.cos(ang + step) * rad;
+      n.y = p.y + Math.sin(ang + step) * rad;
+      const after = crossingsAround([n.id], idx);
+      if (after < before) cur += after - before;
+      else { n.x = ox; n.y = oy; }
+    } else {
+      // 换位：同一个父节点下两个兄弟互换位置，一次消掉两条扇形边互相横穿
+      const sibs = [];
+      for (const i of (idx.get(p.id) || [])){
+        const e = state.edges[i];
+        const oid = e.source === p.id ? e.target : e.source;
+        const m = state.nodes.get(oid);
+        if (m && m !== n && (m.level||0) === (n.level||0) && shown(m)) sibs.push(m);
+      }
+      if (!sibs.length) continue;
+      const m = sibs[(Math.random()*sibs.length)|0];
+      const before = crossingsAround([n.id, m.id], idx);
+      const nx = n.x, ny = n.y, mx = m.x, my = m.y;
+      n.x = mx; n.y = my; m.x = nx; m.y = ny;
+      const after = crossingsAround([n.id, m.id], idx);
+      if (after < before) cur += after - before;
+      else { n.x = nx; n.y = ny; m.x = mx; m.y = my; }
+    }
   }
-  return best;
+  return Math.max(0, cur);
 }
 
 /* ---------- 力导向 ---------- */
@@ -624,6 +762,22 @@ function runSim(ticks){
   fitView();
   simLeft = Math.max(simLeft, left);
   if (!animating) loop();
+}
+
+/* 一次完整的自动布局：力学收敛 → 按邻居方位重排孩子 → 再收敛 → 消除交叉 → 取景。
+   分两步收敛是因为重排会把孩子挪到它们该在的方位上，力学需要再松一次才不会互相压住；
+   最后才消交叉，避免在前面几步里做了又被推回去。 */
+function layout(){
+  autoFit = false;
+  // 只跑同步段（≤170 次）：runSim 超出部分会排到 rAF 里继续算，
+  // 那样后面的重排和消交叉会被随后的力学又推乱，交叉就白消了。
+  runSim(170);
+  orderChildrenByNeighbors();
+  runSim(120);
+  reduceCrossings(700);
+  state.gen++;
+  fitView();
+  draw();
 }
 
 let animating = false;
@@ -793,6 +947,7 @@ function pick3(px, py){
 function draw3D(){
   ensureSphere();
   ctx.clearRect(0, 0, W, H);
+  _flowRingSeen = new Set();
   drawSphereGrid();
 
   const hoverNode = state.hover && state.nodes.get(state.hover) || null;
@@ -828,7 +983,7 @@ function draw3D(){
     ctx.strokeStyle = stroke; ctx.lineWidth = lw;
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
 
-    // 确定性钻探（手机号/身份证 → 唯一标识）在三维里同样带箭头和流动虚线
+    // 确定性钻探（手机号/身份证 → 唯一标识）在三维里同样带箭头和流动光粒
     if (fe){
       const pa = P.get(fe.from.id), pb = P.get(fe.to.id);
       if (pa && pb){
@@ -836,6 +991,13 @@ function draw3D(){
                      {x: pb.x, y: pb.y, hits: fe.to.hits || 1, kind: fe.to.kind}, w, hot);
       }
     }
+  }
+
+  // 源节点光环：光粒从这里出发，三维里同样有
+  if (flowOn && state.seedId && P.has(state.seedId)){
+    const s = state.nodes.get(state.seedId), sp = P.get(state.seedId);
+    if (s && sp) drawFlowSource(sp.x, sp.y, radius(s) * Math.min(1.5, sp.sc),
+                                (KIND[s.kind]||{}).color || '#7fd4ff');
   }
 
   const ordered = nodes.slice().sort((a, b) => P.get(a.id).z - P.get(b.id).z);
@@ -938,6 +1100,72 @@ function saveViewPrefs(){
 }
 function kindParam(){
   return [...state.kinds].join(',');
+}
+
+/* ---------- 查询历史：本机 localStorage + 自绘下拉（宽度与输入框对齐） ----------
+   每次非空查询记一条（去重、最新在前，最多 50 条）；输入框聚焦/输入时把命中的历史
+   铺在输入框正下方（left/right 贴齐，所以宽度和输入框完全一致），点一条即回填并重查。
+   刷新页面时若地址栏没有 ?q=，输入框默认填上最近一次的查询词（只回填，不自动查询）。
+   历史只存在当前浏览器，不上传服务器；「清除历史」按钮一键清空。
+   隐私模式下 localStorage 不可用时静默降级。 */
+const HIST_KEY = 'pii.qhist';
+const HIST_MAX = 50;
+function loadHist(){
+  try{
+    const v = JSON.parse(localStorage.getItem(HIST_KEY) || '[]');
+    if (Array.isArray(v)) return v.filter(x => typeof x === 'string' && x.trim());
+  }catch(e){}
+  return [];
+}
+function saveHist(list){
+  try{ localStorage.setItem(HIST_KEY, JSON.stringify(list.slice(0, HIST_MAX))); }catch(e){}
+}
+function pushHist(kw){
+  const k = cleanQuery(kw);
+  if (!k) return;
+  const list = loadHist().filter(x => x !== k);
+  list.unshift(k);
+  saveHist(list);
+  renderHist();
+  hideHist();          // 已经查完就别再把下拉顶在输入框下面
+}
+function clearHist(){
+  saveHist([]);
+  renderHist();
+  hideHist();
+  flash('已清除查询历史');
+}
+/* 渲染下拉内容（按当前输入过滤），返回可见条数；同时同步清除按钮可用状态 */
+function renderHist(){
+  const el = document.getElementById('qhist');
+  const list = loadHist();
+  const btn = document.getElementById('histClear');
+  if (btn) btn.disabled = list.length === 0;
+  if (!el) return 0;
+  const cur = cleanQuery(document.getElementById('q').value);
+  // 与输入框完全一致的那条不再列出来，否则下拉里只剩一行和输入框重复的内容
+  const items = list.filter(t => t !== cur && (!cur || t.includes(cur)));
+  el.innerHTML = items.map(t =>
+    `<div class="qi" data-v="${esc(t)}" title="${esc(t)}">${esc(t)}</div>`).join('');
+  el.querySelectorAll('.qi').forEach(it=>{
+    it.onmousedown = e => e.preventDefault();     // 别让输入框先失焦，否则下拉先被关掉
+    it.onclick = ()=>{
+      document.getElementById('q').value = it.dataset.v;
+      hideHist();
+      doSearch(it.dataset.v);
+    };
+  });
+  if (!items.length) el.hidden = true;
+  return items.length;
+}
+function showHist(){
+  const el = document.getElementById('qhist');
+  if (!el) return;
+  if (renderHist() > 0) el.hidden = false;
+}
+function hideHist(){
+  const el = document.getElementById('qhist');
+  if (el) el.hidden = true;
 }
 
 /* ---------- 形态校验：节点得"像那么回事"才画 ---------- */
@@ -1154,6 +1382,8 @@ function tint(c, a){
 const DETERMINISTIC = new Set(['phone', 'idcard']);   // 能当「确定性钻探」起点的节点
 const FLOW_KINDS = new Set(['idcard', 'phone', 'address']);
 const FLOW_COLOR = { idcard: '#d07bff', phone: '#ff8a8a', address: '#6fd3ff' };
+// 每帧清一次：同一个目标节点只画一圈"抵达光"，多条边指向它时不叠加
+let _flowRingSeen = new Set();
 
 // 只有"查的是手机号 / 身份证"这种唯一标识时才有钻探方向可讲
 /* 从根往外数「第几层」，只在画出来的节点上走。
@@ -1182,9 +1412,9 @@ function flowDepths(){
   return d;
 }
 
-/* 一条边画不画成「确定性钻探」：起点（离根近的那头）必须是手机号或身份证，
+/* 一条边画不画成「确定性钻探」：起点（离根近的那头）是查询主节点，或者是手机号/身份证，
    终点必须是唯一性节点（身份证 / 手机 / 门牌地址）。
-   于是手机号 → 身份证 → 别处的手机号 → …… 每一段都带箭头，第 1 层带，第 N 层也带。 */
+   于是「主节点 → 手机号 → 身份证 → 别处的手机号 → ……」每一段都带光粒，第 1 层带，第 N 层也带。 */
 function flowEdgeEnds(e){
   const fd = flowDepths();
   if (!fd || fd.size < 2) return null;
@@ -1193,12 +1423,12 @@ function flowEdgeEnds(e){
   const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
   if (!a || !b) return null;
   const from = da < db ? a : b, to = da < db ? b : a;
-  if (!DETERMINISTIC.has(from.kind) || !FLOW_KINDS.has(to.kind)) return null;
+  if (!DETERMINISTIC.has(from.kind) && from.id !== state.seedId) return null;
+  if (!FLOW_KINDS.has(to.kind)) return null;
   return {from, to};
 }
 
 function flowEdgeOn(){
-  if (state.seedKind !== 'phone' && state.seedKind !== 'idcard') return false;
   if (!state.seedId || !state.nodes.has(state.seedId)) return false;
   for (const e of state.edges) if (flowEdgeEnds(e)) return true;
   return false;
@@ -1206,12 +1436,23 @@ function flowEdgeOn(){
 
 function drawFlowEdge(a, b, w, hot){
   const c = FLOW_COLOR[b.kind] || '#57c7ff';
-  const r = radius(b) + 4;
+  const ra = radius(a) + 3, rb = radius(b) + 4;
   const dx = b.x - a.x, dy = b.y - a.y;
   const len = Math.hypot(dx, dy) || 1;
   const ux = dx/len, uy = dy/len;
-  // 箭头落在目标圆的边上
-  const tx = b.x - ux*r, ty = b.y - uy*r;
+  const x0 = a.x + ux*ra, y0 = a.y + uy*ra;
+  const tx = b.x - ux*rb, ty = b.y - uy*rb;
+  const seg = Math.hypot(tx-x0, ty-y0) || 1;
+
+  // 轨道：起点亮、接近终点变淡的渐变实线，给光粒当"跑道"，比虚线安静也更耐看
+  const lg = ctx.createLinearGradient(x0, y0, tx, ty);
+  lg.addColorStop(0, tint(c, hot ? 0.40 : 0.25));
+  lg.addColorStop(1, tint(c, hot ? 0.13 : 0.07));
+  ctx.strokeStyle = lg;
+  ctx.lineWidth = Math.max(1.3, w * (hot ? 1.6 : 1.15));
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(tx, ty); ctx.stroke();
+
+  // 箭头：落在目标圆的边上，说明"钻探往这个方向走"
   const size = 8;
   ctx.beginPath();
   ctx.moveTo(tx, ty);
@@ -1221,17 +1462,71 @@ function drawFlowEdge(a, b, w, hot){
   ctx.fillStyle = tint(c, hot ? 1 : 0.92);
   ctx.fill();
 
-  // 流动虚线：从根往外跑，lineDashOffset 递减 = 视觉上往外流
-  ctx.save();
-  ctx.setLineDash([7, 11]);
-  ctx.lineDashOffset = -state.flow;
-  ctx.strokeStyle = tint(c, hot ? 0.95 : 0.62);
-  ctx.lineWidth = Math.max(1.2, w * (hot ? 1.5 : 1.1));
+  // 光粒：一串小光点从起点奔向终点，中段最亮、到边界前淡出，像被"吸"过去。
+  // 位置由时间算（performance.now），不依赖 state.flow 的取模，所以不会周期性地跳一下。
+  const gap = 56;
+  const n = Math.max(2, Math.min(7, Math.round(seg / gap)));
+  const clock = performance.now() / 1000;
+  const speed = 82;                                   // px/s
+  for (let i = 0; i < n; i++){
+    const d = (clock * speed + i * (seg / n)) % seg;   // 距起点的像素
+    const t = d / seg;
+    const fade = Math.sin(Math.PI * Math.min(1, t * 1.12));   // 两端淡、中段亮
+    const alpha = fade * (hot ? 0.95 : 0.72);
+    const rr = 1.9 + 1.3 * (1 - Math.abs(t - 0.5) * 2);
+    // 尾迹：沿来路铺三颗越来越淡的小点，像拖尾的彗星，而不是孤零零一个圆
+    for (let k = 1; k <= 3; k++){
+      const td = d - k * 8;
+      if (td < 3) break;
+      ctx.beginPath();
+      ctx.arc(x0 + ux*td, y0 + uy*td, rr * (1 - k*0.2), 0, 7);
+      ctx.fillStyle = tint(c, alpha * (0.16 / k));
+      ctx.fill();
+    }
+    const px = x0 + ux*d, py = y0 + uy*d;
+    // 外晕 + 本体 + 高光核心：三层小圆，比 shadowBlur 便宜得多
+    ctx.beginPath(); ctx.arc(px, py, rr*2.7, 0, 7);
+    ctx.fillStyle = tint(c, alpha*0.16); ctx.fill();
+    ctx.beginPath(); ctx.arc(px, py, rr, 0, 7);
+    ctx.fillStyle = tint(c, alpha); ctx.fill();
+    ctx.beginPath(); ctx.arc(px, py, rr*0.45, 0, 7);
+    ctx.fillStyle = tint('#ffffff', alpha*0.9); ctx.fill();
+  }
+
+  // 粒子抵达的那一端跟着"呼吸"一圈：每条边每帧只画一次，重复的入口不叠加
+  if (b.id && !_flowRingSeen.has(b.id)){
+    _flowRingSeen.add(b.id);
+    const t2 = (performance.now() / 900) % 1;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, radius(b) + 3 + t2*9, 0, 7);
+    ctx.strokeStyle = tint(c, 0.26 * (1 - t2));
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+}
+
+/* 查询主节点像"泉眼"：三圈错相外扩的涟漪 + 一圈旋转亮弧 + 中心呼吸光 */
+function drawFlowSource(x, y, r, c){
+  const clock = performance.now() / 1000;
+  for (let i = 0; i < 3; i++){
+    const p = (clock * 0.55 + i / 3) % 1;
+    ctx.beginPath();
+    ctx.arc(x, y, r + 3 + p * 34, 0, 7);
+    ctx.strokeStyle = tint(c, 0.34 * (1 - p) * (1 - p));
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
+  const a0 = clock * 1.7;
   ctx.beginPath();
-  ctx.moveTo(a.x + ux*(radius(a)+3), a.y + uy*(radius(a)+3));
-  ctx.lineTo(tx, ty);
+  ctx.arc(x, y, r + 9, a0, a0 + 0.85);
+  ctx.strokeStyle = tint(c, 0.72);
+  ctx.lineWidth = 2.4;
   ctx.stroke();
-  ctx.restore();
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r * 2.2);
+  g.addColorStop(0, tint(c, 0.16 + 0.10 * Math.sin(clock * 2.6)));
+  g.addColorStop(1, tint(c, 0));
+  ctx.beginPath(); ctx.arc(x, y, r * 2.2, 0, 7);
+  ctx.fillStyle = g; ctx.fill();
 }
 
 // 悬停高亮：节点背后的柔光，不像圆圈那么硬，密集区也能一眼挑出 1 层邻居
@@ -1253,6 +1548,7 @@ function shapeSVG(kind, color, size){
 function draw(){
   if (state.mode === '3d') return draw3D();
   ctx.clearRect(0,0,W,H);
+  _flowRingSeen = new Set();
   ctx.save();
   ctx.translate(state.view.x, state.view.y);
   ctx.scale(state.view.k, state.view.k);
@@ -1280,10 +1576,15 @@ function draw(){
     ctx.strokeStyle = stroke; ctx.lineWidth = lw;
     ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
 
-    // 从根节点指向"唯一标识"（身份证 / 手机 / 门牌地址）的线：箭头说明钻探方向，
-    // 虚线流动说明"这里还牵着更多东西"。只有查的是手机号或身份证时才开，避免满屏乱动。
-    // 边的 source/target 是按 id 存的，不一定从根出发，这里按"谁是根"再定方向。
+    // 从查询主节点 / 唯一标识指向"唯一标识"（身份证 / 手机 / 门牌地址）的线：箭头说明钻探方向，
+    // 光粒说明"这里还牵着更多东西"。边的 source/target 是按 id 存的，不一定是根，这里按"谁离根近"再定方向。
     if (fe) drawFlowEdge(fe.from, fe.to, w, hot);
+  }
+
+  // 源节点光环：一圈圈外扩，表示光粒从这里出发
+  if (flowOn && state.seedId){
+    const s = state.nodes.get(state.seedId);
+    if (s) drawFlowSource(s.x, s.y, radius(s), (KIND[s.kind]||{}).color || '#7fd4ff');
   }
 
   // 节点：先画完所有形状，再统一画标签和角标，避免后面的节点盖住前面的文字
@@ -1428,8 +1729,13 @@ function fmt(n){
 }
 
 /* ---------- 数据合并 ---------- */
-function mergeGraph(g){
+// rootId：这次合并的根节点（展开时传被展开的节点）。子图里的 level 是「相对根的深度」，
+// 展开第 1 层节点时它的孩子要落到第 2 层，而不是跟着子图重新从 0 开始数。
+function mergeGraph(g, rootId){
   state.gen++;
+  const rootOld = rootId ? state.nodes.get(rootId) : null;
+  const base = rootOld ? (rootOld.level || 0) : 0;
+  const lvlOf = n => (n.level || 0) + base;
   const parentOf = new Map();
   for (const e of g.edges){
     if (state.nodes.has(e.source) && !state.nodes.has(e.target)) parentOf.set(e.target, e.source);
@@ -1466,7 +1772,7 @@ function mergeGraph(g){
       old.hits = n.hits; old.deg = n.deg; old.degByKind = n.deg_by_kind;
       old.childrenShown = Math.max(old.childrenShown||0, n.children_shown||0);
       old.hasMore = n.has_more;
-      old.level = Math.min(old.level ?? 99, n.level);
+      old.level = Math.min(old.level ?? 99, lvlOf(n));
       old.expanded = old.expanded || !!n.children_shown;
     } else {
       const pid = parentOf.get(n.id);
@@ -1488,7 +1794,7 @@ function mergeGraph(g){
       }
       state.nodes.set(n.id, {
         id:n.id, kind:n.kind, label:n.label, hits:n.hits, deg:n.deg,
-        degByKind:n.deg_by_kind, level:n.level, childrenShown:n.children_shown||0,
+        degByKind:n.deg_by_kind, level:lvlOf(n), childrenShown:n.children_shown||0,
         hasMore:n.has_more, expanded:false, match:n.match||'exact',
         homeR: rad,                       // 力学里这条父子边该拉多长
         x: bx + Math.cos(ang)*rad, y: by + Math.sin(ang)*rad, vx:0, vy:0
@@ -1570,12 +1876,15 @@ function cleanQuery(v){
 async function doSearch(raw){
   const kw = cleanQuery(raw);
   if (!kw) return;
+  const seq = ++state.qseq;      // 新查询：上一轮没跑完的自动下钻会据此停手
   const box = document.getElementById('q');
   if (box && box.value !== kw) box.value = kw;   // 输入框里也清掉，让人看到实际查的是什么
   state.lastQuery = kw;
+  pushHist(kw);
   clearGraph();
   const kp = kindParam();
   const g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
+  if (seq !== state.qseq) return;      // 请求途中又查了别的：这包结果作废，别混进新图
   if (!g.nodes.length){ clearGraph(); toastEmpty(kw); return; }
   mergeGraph(g);
   if (![...state.nodes.values()].some(shown)){
@@ -1601,13 +1910,11 @@ async function doSearch(raw){
     const roots = g.nodes.filter(n => n.level === 0).length;
     flash(`没有「${kw}」的精确命中，下面是${seed.match==='prefix'?'前缀相近':'包含'}它的 ${roots} 个`);
   }
-  autoFit = true;
-  runSim(200);
-  reduceCrossings(150);
-  state.gen++;
-  fitView();
-  draw();
+  layout();
   loadDetail(seed.id);
+
+  // 首屏先给用户看，再在后台顺着唯一号码一层层下钻（异步，不阻塞查询结果）
+  scheduleDrill(seq);
 }
 
 function toastEmpty(kw, why){
@@ -1618,23 +1925,79 @@ function toastEmpty(kw, why){
     : `<b>没有命中「${kw}」</b>换个写法试试：姓名用全名，电话用 11 位，身份证 18 位`;
 }
 
-async function expand(id){
+/* quiet=true 是自动下钻用的：只拉数据并入图，不做动画和取景，
+   由调用方在所有节点都拉完之后统一跑一次力学，避免每层都抖一遍。
+   guardSeq：发起时的查询序号。请求期间用户又查了别的，这包数据就直接丢弃，
+   免得上一轮的邻居混进新查询的图里。 */
+async function expand(id, quiet, guardSeq){
   const n = state.nodes.get(id);
   if (!n) return;
-  if ((n.level ?? 0) >= MAX_LEVEL) { flash('已到第 3 层，不再展开'); return; }
-  if (n.expanded && !n.hasMore) { flash('该节点已展开完毕'); return; }
+  if (state.inflight.has(id)) return;                 // 同一个节点正在请求中，不再重复发
+  if ((n.level ?? 0) >= MAX_LEVEL) { if (!quiet) flash('已到第 3 层，不再展开'); return; }
+  if (n.expanded && !n.hasMore) { if (!quiet) flash('该节点已展开完毕'); return; }
   n.expanded = true;
-  const kp = kindParam();
-  const g = await api(`/api/graph?seed=${id}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
-  mergeGraph(g);
+  state.inflight.add(id);
+  let g;
+  try {
+    const kp = kindParam();
+    g = await api(`/api/graph?seed=${id}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
+  } finally {
+    state.inflight.delete(id);
+  }
+  if (guardSeq !== undefined && guardSeq !== state.qseq) return;
+  // mergeGraph 本身是幂等的：节点按 id 覆盖、边按「小|大」去重，
+  // 所以即使两轮下钻交错返回，也不会出现重复节点或重复连线。
+  mergeGraph(g, id);
   const self = state.nodes.get(id);
   if (self) { self.hasMore = false; }
-  autoFit = true;
-  runSim(180);
-  reduceCrossings(120);   // 新长出来的一层先散开，再把能挪的都挪到少交叉的位置
-  state.gen++;
-  fitView();
-  draw();
+  if (quiet) return;
+  layout();
+  scheduleDrill(++state.qseq);      // 手动展开后也继续接力，行为与查询一致
+}
+
+/* 自动下钻调度：同一时刻只允许一轮在跑。
+   查询、手动展开、下钻本身都可能触发它，用 state.drilling 把并发的重复请求挡在门外；
+   节点粒度再用 state.inflight 兜一层。跑完统一重排一次，中途不抖。 */
+function scheduleDrill(seq){
+  if (state.drilling){ state.drillPending = seq; return; }   // 跑完收尾时会接着跑新的一轮
+  state.drilling = true;
+  autoDrill(seq)
+    .then(n => {
+      state.drilling = false;
+      if (n && seq === state.qseq) layout();
+      const next = state.drillPending;
+      state.drillPending = 0;
+      if (next && next === state.qseq) scheduleDrill(next);
+    })
+    .catch(err => {
+      state.drilling = false;
+      console.warn('自动下钻中断：', err);
+    });
+}
+
+/* 查询 / 展开之后自动顺着手机号 / 身份证下钻，可以一层层接力（依次类推）。
+   规则：只钻形态过关、记录数不超过 DRILL_HITS_MAX 的号码（更大的多半是单位号或占位值），
+   总量受 DRILL_MAX 与 DRILL_NODE_CAP 双层限制，避免图被几十万个节点拉爆。
+   seq 是查询序号，中途又发起了新查询就直接停手，别把上一轮的图混进来。 */
+async function autoDrill(seq){
+  let done = 0;
+  for (let round = 0; round < MAX_LEVEL; round++){
+    if (seq !== state.qseq || done >= DRILL_MAX || state.nodes.size > DRILL_NODE_CAP) break;
+    const cands = [...state.nodes.values()]
+      .filter(n => (n.level||0) >= 1 && (n.level||0) < MAX_LEVEL && DRILL_KINDS.has(n.kind)
+                   && !n.expanded && visible(n) && (n.hits||1) <= DRILL_HITS_MAX)
+      .sort((a, b) => (a.level||0) - (b.level||0) || (a.hits||1) - (b.hits||1))
+      .slice(0, DRILL_MAX - done);
+    if (!cands.length) break;
+    for (const c of cands){
+      if (seq !== state.qseq || done >= DRILL_MAX || state.nodes.size > DRILL_NODE_CAP) return done;
+      const cur = state.nodes.get(c.id);
+      if (!cur || cur.expanded) continue;
+      await expand(c.id, true, seq);
+      done++;
+    }
+  }
+  return done;
 }
 
 /* 已经拉过数据的节点：再点一次把"只连着它"的子节点收起来（别的邻居还连着别人，不动） */
@@ -2266,6 +2629,11 @@ document.addEventListener('click', ev=>{
   if (ev.target.closest('#kindsPop') || ev.target.closest('#kindsBtn')) return;
   openKinds(false);
 });
+/* 历史下拉：点到输入框外面就收起 */
+document.addEventListener('click', ev=>{
+  if (ev.target.closest('.qwrap')) return;
+  hideHist();
+});
 /* ---------- 连按两次 Ctrl 清空 ----------
    清画布、清命中面板、清输入框，地址栏里的 ?q= 也一起去掉。
    判定为"轻点两下"而不是"按住 Ctrl"：每次按下到松开 <350ms、期间没按别的键、
@@ -2593,6 +2961,8 @@ async function startApp(){
   renderKinds();
   document.getElementById('kindsBtn').onclick = (ev)=>{ ev.stopPropagation(); openKinds(); };
   document.getElementById('kindsX').onclick = ()=> openKinds(false);
+  document.getElementById('histClear').onclick = ()=> clearHist();
+  renderHist();
   renderLegend();
   renderUserbox();
   resize();
@@ -2603,7 +2973,15 @@ async function startApp(){
   }
 
   document.getElementById('go').onclick = ()=> doSearch(document.getElementById('q').value);
-  document.getElementById('q').addEventListener('keydown', e=>{ if (e.key==='Enter') doSearch(e.target.value); });
+  const qBox = document.getElementById('q');
+  qBox.addEventListener('focus', showHist);
+  qBox.addEventListener('click', showHist);
+  qBox.addEventListener('input', showHist);
+  qBox.addEventListener('blur', hideHist);
+  qBox.addEventListener('keydown', e=>{
+    if (e.key === 'Escape'){ hideHist(); return; }
+    if (e.key === 'Enter'){ hideHist(); doSearch(e.target.value); }
+  });
   document.getElementById('fit').onclick = fitView;
   document.getElementById('mode3d').onclick = ()=> setMode3D(state.mode !== '3d');
   document.getElementById('tglLeft').onclick = ()=> togglePanel('left');
@@ -2636,6 +3014,10 @@ async function startApp(){
       const kid = [...state.nodes.values()].find(n => n.level === 1 && n.kind === kind && !n.expanded);
       if (kid) { await expand(kid.id); await new Promise(r => setTimeout(r, 350)); }
     }
+  } else {
+    // 没有 ?q= 时，默认把上次的查询词填回输入框（只回填、不自动查询，避免一进来就发请求）
+    const last = loadHist()[0];
+    if (last) document.getElementById('q').value = last;
   }
 }
 
