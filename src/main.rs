@@ -201,6 +201,11 @@ enum Cmd {
         /// 并行搬运线程数（网络卷 → 本地盘，默认 4）。SMB 单流约 10 MB/s，多流可跑满链路
         #[arg(long, default_value_t = 4)]
         copy_threads: usize,
+        /// 号段收紧（默认 off）：on 时再按"已分配号段表"丢掉 154/164/194 这类预留号段。
+        /// 默认只按结构判定（11 位、1 开头、第二位 3–9），因为号段一直在增，
+        /// 拿过期的表当过滤器会把新放号的真人误杀
+        #[arg(long, default_value = "off")]
+        phone_segments: String,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -604,6 +609,7 @@ fn main() -> Result<()> {
             orig,
             strict,
             copy_threads,
+            phone_segments,
         } => {
             let t0 = std::time::Instant::now();
             let st = seg_db::build(&seg_db::BuildOpts {
@@ -625,6 +631,7 @@ fn main() -> Result<()> {
                 orig,
                 strict: !matches!(strict.as_str(), "off" | "false" | "0" | "no"),
                 copy_threads,
+                phone_segments: matches!(phone_segments.as_str(), "on" | "true" | "1" | "yes"),
             })?;
             println!("段已生成：{}（当前代 {}）", db.display(), seg_db::current_stamp(&db));
             println!(

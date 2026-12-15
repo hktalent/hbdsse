@@ -921,14 +921,16 @@ are the recommended values.
   - ID cards: 18 digits must pass the GB 11643 check digit, have a real birthday and a real province
     code; 15-digit legacy numbers are expanded and checked the same way; 14–22 digit "dirty" numbers
     (truncated, concatenated or float-rounded during export) are never stored;
-  - phones: an 11-digit number starting with 1 must use an allocated prefix (`154`, `160`, `163`,
-    `168`, `194` are not allocated). Those 11-digit strings in real dumps are usually order numbers,
-    and admitting them chains unrelated people together.
+  - phones: **structural check only** — 11 digits, leading 1, second digit `3–9`. The prefix table
+    is deliberately *not* used by default: prefixes keep being allocated (China Broadnet only got 192
+    in 2022 and was granted 1610 in 2026-01; `154`/`164`/`194` are reserved and can be activated at
+    any time), so an ageing table used as a hard filter would silently drop real people on new
+    prefixes. Add `--phone-segments on` (default `off`) to also drop reserved prefixes.
 
   Whatever got dropped is reported once at the end of the build:
 
   ```
-  strict validation dropped: 12345 ID cards (bad check digit/birthday/province) · 67890 phones (unallocated prefix)
+  strict validation dropped: 12345 ID cards (bad check digit/birthday/province) · 678 phones (malformed)
   ```
 
   Fields are dropped, not rows: a legal name or address on the same line is kept.

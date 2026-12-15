@@ -621,6 +621,9 @@ pub struct BuildOpts {
     pub strict: bool,
     /// 并行搬运线程数（网络卷 → 本地盘）。单流在 SMB 上只有 10 MB/s，多流能到 3–6 倍
     pub copy_threads: usize,
+    /// 号段收紧（默认关）：开了才按"已分配号段表"丢 154/164/194 这类预留号段的号码。
+    /// 默认只做结构判定，因为号段一直在增（2026-01 广电 1610），表会过期
+    pub phone_segments: bool,
 }
 
 pub struct BuildStats {
@@ -2272,9 +2275,16 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                             ok
                         }
                         1 => {
+                            // 默认只做结构判定（11 位、1 开头、第二位 3–9）：154/160/163/168/194
+                            // 这些预留号段一律放行，因为号段表会过期，新放号的真人不能当脏号丢。
+                            // 只有显式 --phone-segments on 才按已分配表收紧。
                             let k = &e.key;
                             let ok = if k.len() == 11 && k.starts_with('1') {
-                                crate::normalize::mobile_strict_ok(k)
+                                if opts.phone_segments {
+                                    crate::normalize::mobile_segment_ok(k)
+                                } else {
+                                    crate::normalize::mobile_strict_ok(k)
+                                }
                             } else {
                                 true
                             };
@@ -2450,9 +2460,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         let phk = prog.phone_drop.load(Ordering::Relaxed);
         if idk > 0 || phk > 0 {
             eprintln!(
-                "  严格校验丢弃：身份证 {} 个（校验位/生日/省码不过）· 手机号 {} 个（号段未分配）",
+                "  严格校验丢弃：身份证 {} 个（校验位/生日/省码不过）· 手机号 {} 个（结构不合法{}）",
                 fmt_num(idk),
-                fmt_num(phk)
+                fmt_num(phk),
+                if opts.phone_segments { "或号段未分配" } else { "" }
             );
         }
     }
@@ -3753,10 +3764,12 @@ mod tests {
         let good_id = "510104195503078218";
         let bad_id = "510104195503078219"; // 只差校验位
         let good_ph = "13900000001";
-        let bad_ph = "15400000001"; // 154 未分配
+        // 154 是工信部预留号段，但号段表会过期（2026-01 广电刚拿到 1610），
+        // 所以默认按结构放行；只有 --phone-segments on 才收紧
+        let spare_ph = "15400000001";
         fs::write(
             &f1,
-            format!("示例强|{good_id}|{good_ph}|示例市示例区示例路1号\n示例弱|{bad_id}|{bad_ph}|示例市示例区示例路2号\n"),
+            format!("示例强|{good_id}|{good_ph}|示例市示例区示例路1号\n示例弱|{bad_id}|{spare_ph}|示例市示例区示例路2号\n"),
         )
         .unwrap();
         fs::write(&f2, format!("示例丙|{good_id}|{good_ph}|示例市示例区示例路3号\n")).unwrap();
@@ -3780,6 +3793,7 @@ mod tests {
             orig: false,
             strict: true,
             copy_threads: 4,
+            phone_segments: false,
         })
         .unwrap();
         // 行本身不删（姓名、地址还是真的），只把非法的字段丢掉
@@ -3789,10 +3803,40 @@ mod tests {
         assert_eq!(seg.postings_of(good_ref).unwrap().len(), 2, "合法身份证应挂在两行上");
         assert!(seg.find_exact(Kind::IdCard, bad_id).unwrap().is_none(), "校验位不对的身份证不该入库");
         assert!(seg.find_exact(Kind::Phone, good_ph).unwrap().is_some());
-        assert!(seg.find_exact(Kind::Phone, bad_ph).unwrap().is_none(), "未分配号段不该入库");
+        assert!(
+            seg.find_exact(Kind::Phone, spare_ph).unwrap().is_some(),
+            "预留号段结构合法，默认要留下（号段表会过期，不能当硬过滤器）"
+        );
         assert!(seg.find_exact(Kind::Name, "示例弱").unwrap().is_some(), "姓名本身合法，要留下");
         // 默认不写来源表：省 16% 空间
         assert!(!db.join(current_stamp(&db)).join("orig.dat").exists());
+
+        // 显式收紧时才按号段表丢：同一个文件、同一份数据
+        let db2 = d.join("db_seg");
+        build(&BuildOpts {
+            dir: db2.clone(),
+            inputs: vec![d.join("a.txt"), d.join("b.txt")],
+            format: crate::parse::Format::Auto,
+            pattern: None,
+            chunk: 1 << 20,
+            threads: 2,
+            stage: crate::stage::StageMode::Off,
+            stage_dir: None,
+            precheck: false,
+            job_cache: true,
+            job_cache_gb: 16.0,
+            rescan: false,
+            mem_gb: 1.0,
+            ref_run_rows: 0,
+            orig: false,
+            strict: true,
+            copy_threads: 2,
+            phone_segments: true,
+        })
+        .unwrap();
+        let seg2 = SegDb::open(&db2).unwrap();
+        assert!(seg2.find_exact(Kind::Phone, spare_ph).unwrap().is_none(), "收紧后预留号段要丢");
+        assert!(seg2.find_exact(Kind::Phone, good_ph).unwrap().is_some());
     }
 
     #[test]
@@ -3851,6 +3895,7 @@ mod tests {
             orig: false,
             strict: false,
             copy_threads: 1,
+            phone_segments: false,
         })
         .unwrap();
         SegDb::open(&db).unwrap()
@@ -3922,6 +3967,7 @@ mod tests {
             orig: false,
             strict: false,
             copy_threads: 1,
+            phone_segments: false,
         })
         .unwrap();
         assert_eq!(st.records, 2600);
