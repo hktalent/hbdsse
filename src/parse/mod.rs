@@ -21,7 +21,7 @@ pub mod sheet;
 use crate::model::{Entity, Kind, RawRow, FLAG_AGENT, FLAG_FAMILY, FLAG_ID_BAD};
 use crate::normalize::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Field {
     Name,
     Family,

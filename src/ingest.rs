@@ -378,26 +378,51 @@ fn fmt_num(n: u64) -> String {
 
 pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
+    let t0 = std::time::Instant::now();
+    let mut last = std::time::Instant::now();
     for p in inputs {
         if p.is_dir() {
-            walk(p, &mut out)?;
+            walk(p, &mut out, t0, &mut last)?;
         } else if p.is_file() {
             out.push(p.clone());
         }
     }
     out.sort();
+    if !out.is_empty() {
+        eprintln!(
+            "  ✓ 扫描完成：{} 个候选文件 · 用时 {}",
+            out.len(),
+            crate::seg::fmt_dur(t0.elapsed().as_secs_f64())
+        );
+    }
     Ok(out)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+/// 目录很深、文件很多时，遍历本身就要几分钟。每 2 秒报一次「已经找到多少」，
+/// 让人知道它没卡死，而不是盯着一个静止的屏幕猜。
+fn walk(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    t0: std::time::Instant,
+    last: &mut std::time::Instant,
+) -> Result<()> {
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let p = e.path();
         if p.is_dir() {
-            walk(&p, out)?;
+            walk(&p, out, t0, last)?;
         } else if p.is_file() {
             if supported(&p) {
                 out.push(p);
+                if last.elapsed().as_secs_f64() >= 2.0 {
+                    *last = std::time::Instant::now();
+                    eprintln!(
+                        "  扫描：已找到 {} 个文件 · 用时 {} · {}",
+                        out.len(),
+                        crate::seg::fmt_dur(t0.elapsed().as_secs_f64()),
+                        dir.display()
+                    );
+                }
             }
         }
     }

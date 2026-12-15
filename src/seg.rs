@@ -416,16 +416,17 @@ fn fnv1a(h: &mut u64, bytes: &[u8]) {
 }
 
 /// 输入集合 + 解析规则 + 切段方式的指纹。任何一项变了，断点全部作废。
-fn build_sig(files: &[PathBuf], opts: &BuildOpts, threads: usize) -> u64 {
+/// `metas[i]` = `files[i]` 的 (大小, mtime)，调用方已经 stat 过（一次），这里不再碰磁盘。
+fn build_sig(files: &[PathBuf], metas: &[(u64, u64)], opts: &BuildOpts, threads: usize) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     fnv1a(&mut h, b"pii-graph-job-v1");
     fnv1a(&mut h, &crate::parse::PARSE_VERSION.to_le_bytes());
     fnv1a(&mut h, format!("{:?}|{}|{}", opts.format, (threads > 1) as u8, opts.pattern.clone().unwrap_or_default()).as_bytes());
-    for f in files {
+    for (i, f) in files.iter().enumerate() {
         fnv1a(&mut h, f.to_string_lossy().as_bytes());
-        if let Ok(md) = fs::metadata(f) {
-            fnv1a(&mut h, &md.len().to_le_bytes());
-            fnv1a(&mut h, &mtime_of(&md).to_le_bytes());
+        if let Some(&(len, mtime)) = metas.get(i) {
+            fnv1a(&mut h, &len.to_le_bytes());
+            fnv1a(&mut h, &mtime.to_le_bytes());
         }
     }
     h
@@ -578,6 +579,8 @@ pub struct BuildOpts {
     pub job_cache: bool,
     /// 断点缓存上限（GB）。超了就不再写新分段，只保证前缀连续
     pub job_cache_gb: f64,
+    /// 忽略上次的目录扫描结果，重新遍历、重新预检、重新算大小（默认 false：断点直接接着跑）
+    pub rescan: bool,
 }
 
 pub struct BuildStats {
@@ -683,7 +686,8 @@ fn handle(
 
 /// 一个文件解析方式的定案。按文件定一次，所有线程/所有段共用，
 /// 保证并行解析与单线程解析得到完全相同的实体。
-#[derive(Clone)]
+/// 要能写进断点缓存（扫描结果落盘），所以带 serde。
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Plan {
     Labeled,
     Delimited(u8, Vec<crate::parse::Field>),
@@ -1254,7 +1258,7 @@ fn fmt_speed(bps: f64) -> String {
 }
 
 /// 时长：9s / 3m12s / 2h05m
-fn fmt_dur(secs: f64) -> String {
+pub(crate) fn fmt_dur(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     if s < 60 {
         format!("{s}s")
@@ -1276,147 +1280,26 @@ fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
-    let t_all = std::time::Instant::now();
-    fs::create_dir_all(&opts.dir)?;
-    // 每次 build 写进一代新的子目录，全部写完后才原子替换 CURRENT。
-    // 好处：serve 可以在同一个 --db 上一直跑，不会读到写了一半的文件。
-    let fresh_stamp = format!(
-        "gen-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
-    fs::create_dir_all(&opts.dir)?;
+/// 一次分段任务：某个输入文件里的一段字节区间（`whole` = 整个文件交给一个线程）。
+struct Job {
+    ord: usize,
+    /// 属于第几个输入文件（暂存槽位按它索引）
+    file: usize,
+    path: PathBuf,
+    start: u64,
+    end: u64,
+    whole: bool,
+    plan: Option<Plan>,
+}
 
-    let mut files = crate::ingest::collect_files(&opts.inputs)?;
-    // ---- 预检：先看前 500 KB，判不出姓名/电话/身份证/地址的文件直接放弃。
-    // 关键是它发生在 stage::plan 之前 —— 无用的文件连本地盘都不会拷。
-    if opts.precheck {
-        let total = files.len();
-        let mut skipped: Vec<(PathBuf, u64, String)> = Vec::new();
-        let mut kept: Vec<PathBuf> = Vec::with_capacity(total);
-        for p in files.drain(..) {
-            let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                precheck(&p, opts.format, &opts.pattern)
-            }));
-            match verdict {
-                Ok(Ok(v)) if v.usable => kept.push(p),
-                Ok(Ok(v)) => skipped.push((p, size, v.why)),
-                Ok(Err(e)) => skipped.push((p, size, format!("预检失败：{e}"))),
-                Err(pt) => skipped.push((
-                    p,
-                    size,
-                    format!("预检 panic，已跳过（请反馈该文件）：{}", panic_text(&pt)),
-                )),
-            }
-        }
-        files = kept;
-        for (p, size, why) in &skipped {
-            eprintln!(
-                "  预检跳过 {}（{}）：{}",
-                p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
-                crate::stage::human_bytes(*size),
-                why
-            );
-        }
-        if !skipped.is_empty() {
-            let bytes: u64 = skipped.iter().map(|x| x.1).sum();
-            eprintln!(
-                "  预检：跳过 {} / {} 个文件（{} 不读、不拷贝），保留 {} 个",
-                skipped.len(),
-                total,
-                crate::stage::human_bytes(bytes),
-                files.len()
-            );
-        }
-        if files.is_empty() {
-            anyhow::bail!("预检后没有可处理的文件（全部无法识别；用 --precheck off 强制处理）");
-        }
-    }
-    // 网络卷（SMB/AFP/外置）上的文件先顺序拷到本地盘：随机小读过网络会被 RTT 拖死。
-    // 守卫是 Staged 的 Drop —— build 中途报错也会把暂存目录删掉。
-    // 逐文件判定要不要搬到本地盘；真正的拷贝放在解析流水线里（拷贝与解析重叠）
-    let mut to_stage = crate::stage::plan(&files, opts.stage);
-    let stage_dir = if to_stage.iter().any(|b| *b) {
-        Some(crate::stage::StageDir::new(opts.stage_dir.as_deref())?)
-    } else {
-        None
-    };
-    let threads = if opts.threads == 0 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8)
-    } else {
-        opts.threads.max(1)
-    };
-    // ---- 断点：算出这轮输入的指纹，能接着上次跑就复用那一代
-    let sig = build_sig(&files, opts, threads);
-    let (stamp, out) = pick_gen(&opts.dir, &fresh_stamp, sig);
-    fs::create_dir_all(&out)?;
-    let spool = out.join("spool");
-    let jobs_dir = out.join("jobs");
-    let resumed_gen = stamp != fresh_stamp;
-    // 复用旧代时，上一次留下的 run 文件属于作废的半成品（数据以 job 文件为准）
-    if resumed_gen {
-        // 只清 spool：上一次的 run 文件是半成品，数据以 job 文件为准
-        let _ = fs::remove_dir_all(&spool);
-    }
-    fs::create_dir_all(&spool)?;
-    fs::create_dir_all(&jobs_dir)?;
-    fs::write(
-        out.join("build.json"),
-        serde_json::to_vec(&json!({"sig": format!("{:016x}", sig), "parser": crate::parse::PARSE_VERSION}))?,
-    )?;
-    if resumed_gen {
-        println!("断点续跑：复用上一代目录 {}（已完成的解析分段直接回放）", stamp);
-    }
-
-    let mut chunk: Vec<Ent> = Vec::with_capacity(opts.chunk);
-    let mut runs: Vec<PathBuf> = Vec::new();
-    let mut recno: u32 = 0;
-    // 每条记录的来源：高 32 位文件序号、低 32 位行号。写进 orig.dat，
-    // audit 直接告诉你「这条关联来自哪个文件的第几行」。
-    let mut orig: Vec<u64> = Vec::with_capacity(1 << 20);
-    let mut multi_name: u64 = 0;
-    let mut multi_id: u64 = 0;
-    let mut bytes_in = 0u64;
-    let t_begin = std::time::Instant::now();
-
-    let mut spent_sort = std::time::Duration::ZERO;
-    let mut flush_chunk = |chunk: &mut Vec<Ent>, runs: &mut Vec<PathBuf>| -> Result<()> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        let t = std::time::Instant::now();
-        let sorted = sort_parallel(std::mem::take(chunk), threads);
-        let p = spool.join(format!("run-{:05}.bin", runs.len()));
-        write_run(&p, &sorted)?;
-        runs.push(p);
-        chunk.clear();
-        spent_sort += t.elapsed();
-        Ok(())
-    };
-
-    // ---- 并行解析：文本文件按 16 MB 切段，各线程独立解析，主线程按段序发记录号
+/// 按文件大小切段。`sizes` 必须和 `files` 一一对应 —— 走断点时它来自缓存，
+/// 不再对网络卷上的每个文件 stat 一遍。
+fn build_jobs(files: &[PathBuf], sizes: &[u64], threads: usize, opts: &BuildOpts) -> (Vec<Job>, u64) {
     const TASK_BYTES: u64 = 16 << 20;
-    struct Job {
-        ord: usize,
-        /// 属于第几个输入文件（暂存槽位按它索引）
-        file: usize,
-        path: PathBuf,
-        start: u64,
-        end: u64,
-        whole: bool,
-        plan: Option<Plan>,
-    }
-
     let mut jobs: Vec<Job> = Vec::new();
+    let mut bytes_in = 0u64;
     for (fi, path) in files.iter().enumerate() {
-        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let size = sizes.get(fi).copied().unwrap_or(0);
         bytes_in += size;
         let ext_sql = path
             .extension()
@@ -1460,6 +1343,362 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             });
         }
     }
+    (jobs, bytes_in)
+}
+
+// ---------- 扫描结果缓存：中断后重跑不再重新遍历目录 / 预检 / 算大小 ----------
+
+const PLAN_CACHE_VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CacheJob {
+    file: usize,
+    start: u64,
+    end: u64,
+    whole: bool,
+    plan: Option<Plan>,
+}
+
+/// 一次 build 的「扫描 + 预检 + 切段」结果。原来每次重跑都要重新递归遍历输入目录、
+/// 逐个文件读前 500 KB 做预检、再 stat 一遍算大小 —— 在网络卷上是几分钟到几十分钟，
+/// 而这些东西上一个进程已经算过一遍了。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PlanCache {
+    v: u32,
+    /// 输入指纹（同时写在 <gen>/build.json 里，两边一致才敢用）
+    sig: String,
+    /// 属于哪一代
+    stamp: String,
+    files: Vec<String>,
+    sizes: Vec<u64>,
+    /// 每个文件是否需要先拷到本地盘
+    stage: Vec<bool>,
+    jobs: Vec<CacheJob>,
+}
+
+/// 缓存的键只看「跟切段有关、又不花 I/O 的输入」：解析器版本、格式/正则、输入路径、
+/// 是否多线程、暂存策略。文件本身的清单和大小在缓存里。
+fn plan_cache_key(opts: &BuildOpts, threads: usize) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    fnv1a(&mut h, b"pii-graph-plan-v1");
+    fnv1a(&mut h, &crate::parse::PARSE_VERSION.to_le_bytes());
+    fnv1a(
+        &mut h,
+        format!(
+            "{:?}|{}|{}|{:?}",
+            opts.format,
+            (threads > 1) as u8,
+            opts.pattern.clone().unwrap_or_default(),
+            opts.stage
+        )
+        .as_bytes(),
+    );
+    for p in &opts.inputs {
+        fnv1a(&mut h, p.to_string_lossy().as_bytes());
+        fnv1a(&mut h, b"\n");
+    }
+    h
+}
+
+fn save_json_atomic<T: serde::Serialize>(path: &Path, v: &T) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serde_json::to_vec(v)?)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// 直接沿用上次扫描结果需要的东西
+struct Resume {
+    files: Vec<PathBuf>,
+    sizes: Vec<u64>,
+    stage: Vec<bool>,
+    jobs: Vec<Job>,
+    sig: u64,
+    stamp: String,
+}
+
+/// 判断能不能跳过扫描和预检：那一代还在、还没建完（没有 manifest.json）、
+/// build.json 里的指纹和缓存一致、段号和文件数对得上。全都满足才返回。
+fn try_resume(opts: &BuildOpts, key: u64) -> Option<Resume> {
+    let path = opts.dir.join(format!("plan-{key:016x}.json"));
+    let pc: PlanCache = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    if pc.v != PLAN_CACHE_VERSION || pc.jobs.is_empty() {
+        return None;
+    }
+    if pc.files.len() != pc.sizes.len() || pc.files.len() != pc.stage.len() {
+        return None;
+    }
+    let gen = opts.dir.join(&pc.stamp);
+    if !gen.is_dir() || gen.join("manifest.json").exists() {
+        return None; // 那一代没了，或者已经建完了
+    }
+    let bj: serde_json::Value = serde_json::from_slice(&fs::read(gen.join("build.json")).ok()?).ok()?;
+    if bj.get("sig").and_then(|x| x.as_str()) != Some(pc.sig.as_str()) {
+        return None;
+    }
+    let sig = u64::from_str_radix(&pc.sig, 16).ok()?;
+    let files: Vec<PathBuf> = pc.files.iter().map(PathBuf::from).collect();
+    let mut jobs: Vec<Job> = Vec::with_capacity(pc.jobs.len());
+    for (ord, cj) in pc.jobs.iter().enumerate() {
+        let p = files.get(cj.file)?.clone();
+        if cj.end < cj.start {
+            return None;
+        }
+        jobs.push(Job {
+            ord,
+            file: cj.file,
+            path: p,
+            start: cj.start,
+            end: cj.end,
+            whole: cj.whole,
+            plan: cj.plan.clone(),
+        });
+    }
+    Some(Resume {
+        files,
+        sizes: pc.sizes,
+        stage: pc.stage,
+        jobs,
+        sig,
+        stamp: pc.stamp,
+    })
+}
+
+pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
+    let t_all = std::time::Instant::now();
+    fs::create_dir_all(&opts.dir)?;
+    // 每次 build 写进一代新的子目录，全部写完后才原子替换 CURRENT。
+    // 好处：serve 可以在同一个 --db 上一直跑，不会读到写了一半的文件。
+    let fresh_stamp = format!(
+        "gen-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    fs::create_dir_all(&opts.dir)?;
+
+    let threads = if opts.threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+    } else {
+        opts.threads.max(1)
+    };
+
+    // ---- 断点：先看有没有「上次扫描+预检+切段」的结果。
+    // 有就直接用：不递归遍历输入目录、不读每个文件的前 500 KB、不 stat 一遍算大小。
+    // 网络卷上这几步要几分钟到几十分钟，而结果上一个进程已经算好了。
+    let pkey = plan_cache_key(opts, threads);
+    let plan_cache = opts.dir.join(format!("plan-{pkey:016x}.json"));
+    let resumed = if opts.rescan {
+        let _ = fs::remove_file(&plan_cache);
+        None
+    } else {
+        try_resume(opts, pkey)
+    };
+
+    let (files, sizes, mut to_stage, jobs, bytes_in, sig, stamp, out, resumed_gen) = match resumed {
+        Some(r) => {
+            // 清单一来自缓存，就先核一遍「这些文件还是当初那么大吗」。
+            // 只 stat、不读内容：1181 个文件在 SMB 上是秒级，而目录遍历+逐个读 500 KB 是分钟级。
+            // 大小对不上说明源变了，按旧大小切出来的边界会把行错位到别人的记录里，必须先停。
+            let t_v = std::time::Instant::now();
+            let mut bad: Option<String> = None;
+            for (i, p) in r.files.iter().enumerate() {
+                let now = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                if now != r.sizes[i] {
+                    bad = Some(format!(
+                        "{}：缓存里 {} 字节 → 现在 {} 字节",
+                        p.display(),
+                        r.sizes[i],
+                        now
+                    ));
+                    break;
+                }
+            }
+            let vs = t_v.elapsed().as_secs_f64();
+            if vs >= 2.0 {
+                eprintln!("  校验源文件：{} 个 · 用时 {}", r.files.len(), fmt_dur(vs));
+            }
+            if let Some(msg) = bad {
+                anyhow::bail!("源文件在两次构建之间变了，断点不敢用：{msg}\n加 --rescan 重新扫描目录后再建");
+            }
+            let bytes: u64 = r.sizes.iter().sum();
+            println!(
+                "  跳过扫描与预检：沿用上次的清单（{} 个文件 · {} · {} 段 · 断点缓存 {}）",
+                r.files.len(),
+                crate::stage::human_bytes(bytes),
+                r.jobs.len(),
+                r.stamp
+            );
+            let out = opts.dir.join(&r.stamp);
+            (r.files, r.sizes, r.stage, r.jobs, bytes, r.sig, r.stamp, out, true)
+        }
+        None => {
+            let mut files = crate::ingest::collect_files(&opts.inputs)?;
+            // 大小 / mtime 只 stat 一次，预检、切段、指纹、统计全都用这一份
+            let t_meta = std::time::Instant::now();
+            let mut metas: Vec<(u64, u64)> = Vec::with_capacity(files.len());
+            for (i, p) in files.iter().enumerate() {
+                metas.push(match fs::metadata(p) {
+                    Ok(m) => (m.len(), mtime_of(&m) as u64),
+                    Err(_) => (0, 0),
+                });
+                if (i + 1) % 200 == 0 || i + 1 == files.len() {
+                    eprintln!(
+                        "  取大小：{}/{} · 用时 {}",
+                        i + 1,
+                        files.len(),
+                        fmt_dur(t_meta.elapsed().as_secs_f64())
+                    );
+                }
+            }
+            // ---- 预检：先看前 500 KB，判不出姓名/电话/身份证/地址的文件直接放弃。
+            // 关键是它发生在 stage::plan 之前 —— 无用的文件连本地盘都不会拷。
+            if opts.precheck {
+                let total = files.len();
+                let t_chk = std::time::Instant::now();
+                let mut skipped: Vec<(PathBuf, u64, String)> = Vec::new();
+                let mut kept: Vec<PathBuf> = Vec::with_capacity(total);
+                let mut kept_m: Vec<(u64, u64)> = Vec::with_capacity(total);
+                for (i, p) in files.drain(..).enumerate() {
+                    let meta = metas.get(i).copied().unwrap_or((0, 0));
+                    let size = meta.0;
+                    let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        precheck(&p, opts.format, &opts.pattern)
+                    }));
+                    match verdict {
+                        Ok(Ok(v)) if v.usable => {
+                            kept.push(p);
+                            kept_m.push(meta);
+                        }
+                        Ok(Ok(v)) => skipped.push((p, size, v.why)),
+                        Ok(Err(e)) => skipped.push((p, size, format!("预检失败：{e}"))),
+                        Err(pt) => skipped.push((
+                            p,
+                            size,
+                            format!("预检 panic，已跳过（请反馈该文件）：{}", panic_text(&pt)),
+                        )),
+                    }
+                    if (i + 1) % 50 == 0 || i + 1 == total {
+                        eprintln!(
+                            "  预检：{}/{} · 保留 {} · 跳过 {} · 用时 {}",
+                            i + 1,
+                            total,
+                            kept.len(),
+                            skipped.len(),
+                            fmt_dur(t_chk.elapsed().as_secs_f64())
+                        );
+                    }
+                }
+                files = kept;
+                metas = kept_m;
+                for (p, size, why) in &skipped {
+                    eprintln!(
+                        "  预检跳过 {}（{}）：{}",
+                        p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
+                        crate::stage::human_bytes(*size),
+                        why
+                    );
+                }
+                if !skipped.is_empty() {
+                    let bytes: u64 = skipped.iter().map(|x| x.1).sum();
+                    eprintln!(
+                        "  预检：跳过 {} / {} 个文件（{} 不读、不拷贝），保留 {} 个",
+                        skipped.len(),
+                        total,
+                        crate::stage::human_bytes(bytes),
+                        files.len()
+                    );
+                }
+                if files.is_empty() {
+                    anyhow::bail!("预检后没有可处理的文件（全部无法识别；用 --precheck off 强制处理）");
+                }
+            }
+            let sizes: Vec<u64> = metas.iter().map(|x| x.0).collect();
+            let to_stage = crate::stage::plan(&files, opts.stage);
+            let sig = build_sig(&files, &metas, opts, threads);
+            let (stamp, out) = pick_gen(&opts.dir, &fresh_stamp, sig);
+            let resumed_gen = stamp != fresh_stamp;
+            let (jobs, bytes_in) = build_jobs(&files, &sizes, threads, opts);
+            if jobs.is_empty() {
+                anyhow::bail!("没有可解析的段（输入为空？）");
+            }
+            // 扫描结果立刻落盘：下一次中断后重跑就不用再扫了
+            let cache = PlanCache {
+                v: PLAN_CACHE_VERSION,
+                sig: format!("{sig:016x}"),
+                stamp: stamp.clone(),
+                files: files.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+                sizes: sizes.clone(),
+                stage: to_stage.clone(),
+                jobs: jobs
+                    .iter()
+                    .map(|j| CacheJob {
+                        file: j.file,
+                        start: j.start,
+                        end: j.end,
+                        whole: j.whole,
+                        plan: j.plan.clone(),
+                    })
+                    .collect(),
+            };
+            if let Err(e) = save_json_atomic(&plan_cache, &cache) {
+                eprintln!("  提示：扫描结果缓存写失败（不影响本次构建）：{e}");
+            }
+            (files, sizes, to_stage, jobs, bytes_in, sig, stamp, out, resumed_gen)
+        }
+    };
+    let stage_dir = if to_stage.iter().any(|b| *b) {
+        Some(crate::stage::StageDir::new(opts.stage_dir.as_deref())?)
+    } else {
+        None
+    };
+    fs::create_dir_all(&out)?;
+    let spool = out.join("spool");
+    let jobs_dir = out.join("jobs");
+    // 复用旧代时，上一次留下的 run 文件属于作废的半成品（数据以 job 文件为准）
+    if resumed_gen {
+        let _ = fs::remove_dir_all(&spool);
+    }
+    fs::create_dir_all(&spool)?;
+    fs::create_dir_all(&jobs_dir)?;
+    fs::write(
+        out.join("build.json"),
+        serde_json::to_vec(&json!({"sig": format!("{:016x}", sig), "parser": crate::parse::PARSE_VERSION}))?,
+    )?;
+    if resumed_gen {
+        println!("断点续跑：复用上一代目录 {}（已完成的解析分段直接回放）", stamp);
+    }
+
+    let mut chunk: Vec<Ent> = Vec::with_capacity(opts.chunk);
+    let mut runs: Vec<PathBuf> = Vec::new();
+    let mut recno: u32 = 0;
+    // 每条记录的来源：高 32 位文件序号、低 32 位行号。写进 orig.dat，
+    // audit 直接告诉你「这条关联来自哪个文件的第几行」。
+    let mut orig: Vec<u64> = Vec::with_capacity(1 << 20);
+    let mut multi_name: u64 = 0;
+    let mut multi_id: u64 = 0;
+    let t_begin = std::time::Instant::now();
+
+    let mut spent_sort = std::time::Duration::ZERO;
+    let mut flush_chunk = |chunk: &mut Vec<Ent>, runs: &mut Vec<PathBuf>| -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let t = std::time::Instant::now();
+        let sorted = sort_parallel(std::mem::take(chunk), threads);
+        let p = spool.join(format!("run-{:05}.bin", runs.len()));
+        write_run(&p, &sorted)?;
+        runs.push(p);
+        chunk.clear();
+        spent_sort += t.elapsed();
+        Ok(())
+    };
+
+    // ---- 并行解析：各线程独立解析各段，主线程按段序发记录号
     // ---- 哪些分段上次已经解析完了（job 文件在，且指纹一致）
     let mut done_jobs: Vec<bool> = Vec::with_capacity(jobs.len());
     let mut cache_bytes: u64 = 0;
@@ -1477,7 +1716,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     eprintln!(
         "  开始：{} 个文件 · {} · {} 线程{}",
         files.len(),
-        crate::stage::human_bytes(files.iter().map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum()),
+        crate::stage::human_bytes(sizes.iter().sum::<u64>()),
         threads,
         if to_stage.iter().any(|b| *b) { " · 网络卷先拷到本地盘" } else { "" }
     );
@@ -1686,6 +1925,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         .collect();
     let gate = Gate { m: std::sync::Mutex::new(0), cv: std::sync::Condvar::new() };
     let stage_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    // 走断点时目录扫描和大小都来自缓存；真去解析之前顺手核一下这个文件还是不是那个大小，
+    // 变了就立刻停 —— 段边界是按旧大小切的，硬解会把字节错位成别人的数据。
+    let src_changed: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let stage_mb: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let next = AtomicUsize::new(0);
@@ -1776,9 +2018,15 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             let remain_ref = &remain;
             let gate_ref = &gate;
             let prog_ref = prog.clone();
+            let sizes_ref = &sizes;
+            let changed_ref = &src_changed;
             scope.spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i >= jobs_ref.len() {
+                    break;
+                }
+                // 已经发现源文件变了：后面不用再读，反正这轮结果会被丢掉
+                if changed_ref.lock().unwrap().is_some() {
                     break;
                 }
                 let job = &jobs_ref[i];
@@ -1805,6 +2053,19 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     }
                 }
                 let read_bytes = AtomicU64::new(0);
+                if !replayed {
+                    // 真要去解析了才核对大小（回放段压根不碰源文件）
+                    if let (Some(&want), Ok(m)) = (sizes_ref.get(job.file), fs::metadata(path)) {
+                        if want != 0 && m.len() != want {
+                            *changed_ref.lock().unwrap() = Some(format!(
+                                "{}：缓存里 {} 字节 → 现在 {} 字节",
+                                job.path.display(),
+                                want,
+                                m.len()
+                            ));
+                        }
+                    }
+                }
                 if !replayed {
                     // 解析器在几十 TB 的脏数据上难免碰到没覆盖的边界（切片越界、编码异常）。
                     // 一个字节的错误不能带走整轮 build：接住 panic，清掉这条分段里半成品，
@@ -1932,6 +2193,11 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         }
         Ok(())
     })?;
+    // 走断点时目录清单和大小来自缓存：真解析之前已经核过每个文件的大小，
+    // 一旦对不上就说明源变了 —— 段边界按旧大小切的，继续下去只会把字节错位，宁可停。
+    if let Some(msg) = src_changed.lock().unwrap().clone() {
+        anyhow::bail!("源文件在两次构建之间变了，断点不敢用：{msg}\n加 --rescan 重新扫描目录后再建");
+    }
     prog.phase.store(1, Ordering::Relaxed);
     let read_s = t_begin.elapsed().as_secs_f64().max(1e-3);
     eprintln!(
@@ -2158,6 +2424,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
     let _ = fs::remove_dir_all(&spool);
     let _ = fs::remove_dir_all(&jobs_dir);
+    let _ = fs::remove_file(&plan_cache);
     for r in runs {
         let _ = fs::remove_file(r);
     }
@@ -3201,6 +3468,7 @@ mod tests {
             precheck: false,
             job_cache: true,
             job_cache_gb: 16.0,
+            rescan: false,
         })
         .unwrap();
         SegDb::open(&db).unwrap()
@@ -3266,6 +3534,7 @@ mod tests {
             precheck: false,
             job_cache: true,
             job_cache_gb: 16.0,
+            rescan: false,
         })
         .unwrap();
         assert_eq!(st.records, 2600);

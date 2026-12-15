@@ -183,6 +183,9 @@ enum Cmd {
         /// 断点缓存上限（GB），超了只保留前缀
         #[arg(long, default_value_t = 16.0)]
         job_cache_gb: f64,
+        /// 重新遍历输入目录并重做预检（默认断点直接沿用上次的清单，不再扫描/算大小）
+        #[arg(long)]
+        rescan: bool,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -581,6 +584,7 @@ fn main() -> Result<()> {
             reset,
             job_cache,
             job_cache_gb,
+            rescan,
         } => {
             let t0 = std::time::Instant::now();
             let st = seg_db::build(&seg_db::BuildOpts {
@@ -596,6 +600,7 @@ fn main() -> Result<()> {
                 precheck: !matches!(precheck.as_str(), "off" | "false" | "0" | "no"),
                 job_cache,
                 job_cache_gb,
+                rescan,
             })?;
             println!("段已生成：{}（当前代 {}）", db.display(), seg_db::current_stamp(&db));
             println!(

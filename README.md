@@ -831,6 +831,43 @@ matches, so a killed build **continues instead of restarting**:
 - On success the cache is deleted; the generation is sealed and `CURRENT` switches atomically.
 - `--job-cache false` turns it off entirely (nothing on disk, no resume).
 
+#### Scan cache: a rerun does not walk the tree again
+
+Replaying finished tasks still needs to know *which* files to parse and how to cut them up. Doing
+that from scratch means recursively walking the input tree, reading the first 500 KB of every file
+to pre-check it, and stat-ing everything — minutes to tens of minutes on a network volume, and it
+was the reason a resumed build looked stuck at "computing sizes".
+
+The scan result (file list, sizes, mtimes, task plan) is now saved to `<db>/plan-<key>.json`
+immediately after the first scan. The next run prints
+
+```
+  跳过扫描与预检：沿用上次的清单（1181 个文件 · 44.3 GB · 1181 段 · 断点缓存 gen-…）
+```
+
+and goes straight to the parser — no directory walk, no pre-check, no size pass. The cache is
+keyed by `PARSE_VERSION` + format + pattern + the input paths in order, so it never crosses
+different inputs; it is deleted after a successful build, and `try_resume` additionally requires
+that the cached generation still exists and still has no `manifest.json`.
+
+One guard comes with it: on resume the cached file list is stat-ed once (stat only, no content read
+— seconds for a thousand files, versus the minutes a full walk plus pre-check costs) and every size
+must still match; the same comparison is repeated right before a task is actually parsed. A
+mismatch stops the build with A mismatch aborts before anything is written (`源文件在两次构建之间变了，断点不敢用 … 加 --rescan 重新扫描目录后再建`) — replaying a byte
+range cut against an old size would silently shift rows into somebody else's record.
+
+`--rescan` throws the scan cache away and walks the tree from scratch (use it after the input
+changed, or if you want the pre-check re-run).
+
+Scanning and pre-checking report progress while they run, so a slow volume is visible instead of
+silent:
+
+```
+  ✓ 扫描完成：1181 个候选文件 · 用时 1m12s
+  取大小：1000/1181 · 用时 8s
+  预检：1000/1181 · 保留 998 · 跳过 2 · 用时 3m04s
+```
+
 Verified with `kill -9` twice on a 338 MB / 3.2 M-row set (24 tasks): 8 tasks cached after the
 first kill, 11 after the second, and the finished run reported exactly `3 200 008` records with the
 same entity counts and edge count as a clean build.
