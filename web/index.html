@@ -476,18 +476,6 @@ addEventListener('resize', resize);
 document.getElementById('app').addEventListener('transitionend', resize);
 new ResizeObserver(resize).observe(document.getElementById('stage'));
 
-/* 找一圈里最大的空角度（新节点往最空的地方放，交叉最少） */
-function widestGap(angles){
-  if (!angles.length) return Math.random()*Math.PI*2;
-  const a = angles.slice().sort((x,y)=>x-y);
-  let best = a[0] + Math.PI, gap = -1;
-  for (let i=0;i<a.length;i++){
-    const lo = a[i], hi = (i+1 < a.length ? a[i+1] : a[0] + Math.PI*2);
-    if (hi - lo > gap){ gap = hi - lo; best = lo + gap/2; }
-  }
-  return best;
-}
-
 /* ---------- 交叉消除：拉完一层后，把"绕着父节点转一点就能少交叉"的节点挪一挪 ---------- */
 function segCross(a1, a2, b1, b2){
   const d = (o, p, q) => (p.x-o.x)*(q.y-o.y) - (p.y-o.y)*(q.x-o.x);
@@ -548,6 +536,25 @@ function reduceCrossings(iters){
 }
 
 /* ---------- 力导向 ---------- */
+
+/* 子节点一多，父子之间的连线就该主动变长，否则新拉出来的子节点只能叠在旧节点身上。
+   规则：同一圈上相邻两个子节点之间至少留 MIN_GAP 的弧（世界坐标，够放下图标 + 两行标签），
+   一圈装不下就往外再开一圈，而不是把半径无限制拉长 —— 半径拉到天上，
+   一按"适配"把整张图缩进窗口，屏幕上照样挤成一团，还白白浪费了可视区域。 */
+const MIN_GAP = 82;     // 同圈相邻子节点的最小弧长
+const RING0   = 118;    // 第一圈半径（父节点到子节点）
+const RING_MAX = 12;    // 最多往外铺几圈，防病态数据
+
+/* 第 idx 个子节点（从 0 开始）落在第几圈、该圈半径与容量 */
+function ringSlot(idx){
+  let r = RING0, i = Math.max(0, idx|0), ring = 0;
+  for (;;){
+    const cap = Math.max(6, Math.floor(2*Math.PI*r / MIN_GAP));
+    if (i < cap || ring >= RING_MAX) return {r, i, cap};
+    i -= cap; r += MIN_GAP; ring++;
+  }
+}
+
 function tick(n){
   // 只让"真的画出来"的节点参与力学：被挡掉的座机、孤立地址不该继续占着版面
   const nodes = [...state.nodes.values()].filter(shown);
@@ -568,14 +575,17 @@ function tick(n){
       b.vx += fx; b.vy += fy;
     }
   }
-  // 弹簧
+  // 弹簧：目标长度不再固定——父节点孩子多，这一圈就被拉长，新出来的孩子才有地方站
   for (const e of state.edges){
     if (!act.has(e.source) || !act.has(e.target)) continue;
     const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
     if (!a || !b) continue;
     let dx = b.x-a.x, dy = b.y-a.y;
     const d = Math.sqrt(dx*dx+dy*dy) || 0.01;
-    const target = 110 + 40*Math.min(3, Math.log2(1+(e.weight||1)));
+    // 深的那头是子节点，它记着自己该待的圈半径（homeR）；子节点多，这条边就更长
+    const deep = (a.level||0) >= (b.level||0) ? a : b;
+    const base = 110 + 40*Math.min(3, Math.log2(1+(e.weight||1)));
+    const target = Math.max(base, deep.homeR || 0);
     const f = (d - target) * 0.012;
     const fx = dx/d*f, fy = dy/d*f;
     a.vx += fx; a.vy += fy;
@@ -1420,13 +1430,37 @@ function fmt(n){
 /* ---------- 数据合并 ---------- */
 function mergeGraph(g){
   state.gen++;
-  const placedAngles = new Map();   // 本轮新节点已占用的角度（按父节点分组）
   const parentOf = new Map();
   for (const e of g.edges){
     if (state.nodes.has(e.source) && !state.nodes.has(e.target)) parentOf.set(e.target, e.source);
     else if (state.nodes.has(e.target) && !state.nodes.has(e.source)) parentOf.set(e.source, e.target);
   }
-  for (const n of g.nodes){
+  // 落位：每个父节点下面已经有几个孩子，就从第几个槽位往后排。
+  // 槽位决定"第几圈 + 圈上的角度"，一圈满了自动往外开圈，所以孩子再多也不会挤在一条线上。
+  const childSeen = new Map();      // parent id → 本轮已经处理过的孩子数
+  const baseSlots = new Map();      // parent id → 已存在孩子的数量（新孩子接着往后排）
+  const kidAngle  = new Map();      // parent id → 这一圈起始角度（父节点之间错开，不排成一条直线）
+  const slotsOf = pid => {
+    if (!baseSlots.has(pid)){
+      const p = state.nodes.get(pid);
+      const lv = p ? (p.level||0) : 0;
+      let cnt = 0;
+      for (const e of state.edges){
+        const other = e.source === pid ? e.target : (e.target === pid ? e.source : null);
+        if (other === null) continue;
+        const m = state.nodes.get(other);
+        if (m && (m.level||0) > lv) cnt++;
+      }
+      baseSlots.set(pid, cnt);
+      kidAngle.set(pid, Math.random() * Math.PI * 2);
+    }
+    return baseSlots.get(pid);
+  };
+  // 初次查询时整张图都是新的：没有"已存在的端点"可当父节点，
+  // 就统一挂到 level 0 的种子下面，同样按圈排，避免首屏一圈全叠在一起
+  const hub = g.nodes.find(n => (n.level||0) === 0) || null;
+  const order = hub ? [...g.nodes].sort((a, b) => (a.level||0) - (b.level||0)) : g.nodes;
+  for (const n of order){
     const old = state.nodes.get(n.id);
     if (old){
       old.hits = n.hits; old.deg = n.deg; old.degByKind = n.deg_by_kind;
@@ -1435,33 +1469,28 @@ function mergeGraph(g){
       old.level = Math.min(old.level ?? 99, n.level);
       old.expanded = old.expanded || !!n.children_shown;
     } else {
-      // 落位：优先塞进父节点周围最大的角度空隙里，兄弟节点一左一右散开，
-      // 比纯随机角度少很多交叉线（剩下的交给力导向 + 交叉消除去收）
       const pid = parentOf.get(n.id);
-      const p = pid ? state.nodes.get(pid) : null;
+      let p = pid ? state.nodes.get(pid) : null;
+      if (!p && hub && hub.id !== n.id && (n.level||0) > 0) p = state.nodes.get(hub.id) || null;
       const bx = p ? p.x : W/2, by = p ? p.y : H/2;
-      let ang;
+      let ang, rad = 0;
       if (p){
-        const taken = [];
-        for (const e of state.edges){
-          const other = e.source === p.id ? e.target : (e.target === p.id ? e.source : null);
-          if (other === null) continue;
-          const m = state.nodes.get(other);
-          if (m) taken.push(Math.atan2(m.y - p.y, m.x - p.x));
-        }
-        for (const a of (placedAngles.get(p.id) || [])) taken.push(a);
-        ang = widestGap(taken);
-        const arr = placedAngles.get(p.id) || [];
-        arr.push(ang);
-        placedAngles.set(p.id, arr);
+        const i = slotsOf(p.id) + (childSeen.get(p.id) || 0);
+        childSeen.set(p.id, (childSeen.get(p.id) || 0) + 1);
+        const slot = ringSlot(i);
+        rad = slot.r * (0.97 + Math.random()*0.06);
+        // 圈上均分，再按父节点各自错开一个角度；一圈里稍微加点抖动，避免机器感
+        ang = kidAngle.get(p.id) + (slot.i + 0.5) / slot.cap * Math.PI * 2 + (Math.random()-0.5)*0.10;
       } else {
+        // 种子（没有父节点的那一个）就放正中间
         ang = Math.random()*Math.PI*2;
+        rad = (hub && hub.id === n.id) ? 0 : 100 + Math.random()*40;
       }
-      const rad = 95 + Math.random()*40;
       state.nodes.set(n.id, {
         id:n.id, kind:n.kind, label:n.label, hits:n.hits, deg:n.deg,
         degByKind:n.deg_by_kind, level:n.level, childrenShown:n.children_shown||0,
         hasMore:n.has_more, expanded:false, match:n.match||'exact',
+        homeR: rad,                       // 力学里这条父子边该拉多长
         x: bx + Math.cos(ang)*rad, y: by + Math.sin(ang)*rad, vx:0, vy:0
       });
     }

@@ -614,7 +614,7 @@ physical device, not globally.
 | drag empty space / wheel / double-click | pan / zoom / focus |
 | top **`🌐 3D`** button (or press `3`) | turns the same picture into a **three-dimensional sphere**: the seed stays at the centre, its 1-hop neighbours are spread on the inner shell and deeper hops move outward, all drawn in perspective. Drag rotates the ball (yaw left/right, pitch clamped to ±77°), the wheel zooms (35 %–400 %), `适配` / double-click resets the angle. Clicking, `Ctrl+click`, `Alt+click`, 1-hop hover highlighting and the flowing drill-down arrows all behave exactly as in 2D |
 | **tap `Ctrl` twice** | clear everything: canvas, hit list, search box and the `?q=` in the address bar. A tap means down→up under 350 ms with no other key or mouse button in between, and the two taps must be under 450 ms apart — so holding `Ctrl`, `Ctrl+C` and `Ctrl+click` (copy) never clear by accident |
-| expand a level | new children are seeded into the largest free angular gap around their parent, then laid out with the force simulation plus a crossing-reduction pass, so the fan of edges stays readable instead of tangling |
+| expand a level | new children are seated on **concentric rings around their parent**: a ring takes as many nodes as fit at an 82 px arc, the next ring opens further out when it is full, and the parent→child link therefore stretches with the child count instead of stacking 40 children on one circle. The force simulation (whose spring rest length is each child's ring radius) and a crossing-reduction pass then settle the fan |
 | `Ctrl/⌘ + click` a node (or a neighbour row in the detail panel) | copy that node's full text to the clipboard — handy for pasting an ID into another tool |
 | node icon | one shape per kind: person = name, card = ID number, mobile = phone, house = address, envelope = postcode, briefcase = case handler; the glyph is near-white with the kind colour on its key detail, so the tinted disc does the colour coding. Icon size and the `+N` badge carry the hit count |
 | ID badge `♂` / `♀` | gender decoded from the ID number (17th digit odd = male, even = female; 15-digit numbers use the last digit), shown as a blue/pink badge on the top-left of the icon and repeated in the hover tip and detail panel |
@@ -646,6 +646,20 @@ cannot fill the canvas with fake people:
 Hovering an ID node shows **where the holder is from** (decoded from the first six digits, province /
 city / district), the birth date, the age and whether the checksum digit matches; the right-hand panel
 shows the same rows. Toggling `± 位数` turns these checks off if you want to see the raw junk as well.
+
+#### Longer links when a node has many children
+
+A node with a wide fan-out (an address shared by 60 people, a name reused by dozens of records) used to
+have every child dropped at the same 110 px spring length, so the whole fan collapsed into a blob. Now the
+parent→child distance is a function of how many children there are: each ring takes
+`max(6, ⌊2πr / 82⌋)` nodes, and once a ring is full the next one opens 82 px further out. The link length
+is therefore *derived*, not fixed, and the spring inside the simulation uses exactly that radius as its rest
+length (`node.homeR`), so the force pass can no longer pull the fan back into a pile.
+
+The alternative — one ring whose radius grows linearly with the child count — was tried and rejected: 40
+children need `82·40/2π ≈ 522 px`, and at 70 children the ring is wider than any window, so «适配视图»
+has to zoom to 35 % and the nodes end up 18 px apart on screen anyway. Concentric rings keep the same
+arc spacing while staying 2–3× more compact, which keeps the auto-fit near 100 %.
 
 #### Click again to fold a node
 
