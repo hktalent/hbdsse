@@ -275,6 +275,53 @@ pub fn id_geo_birth_ok(id: &str) -> bool {
     birth_ok(y, m, d)
 }
 
+/// 手机号段（工信部已分配的前三位，2024 年前后有变化的都按"已分配"算）。
+/// 表外的不算手机：这类 11 位数字多半是订单号/流水号/系统内部编码，
+/// 一旦当成手机号入图，会把毫不相干的人连成一片。
+pub fn mobile_prefix_ok(p3: u16) -> bool {
+    matches!(
+        p3,
+        130..=139
+            | 145..=149
+            | 150..=153
+            | 155..=159
+            | 162
+            | 165..=167
+            | 170..=179
+            | 180..=189
+            | 190..=193
+            | 195..=199
+    )
+}
+
+/// 严格手机判定：11 位、1 开头、号段已分配。
+pub fn mobile_strict_ok(d: &str) -> bool {
+    let b = d.as_bytes();
+    if b.len() != 11 || b[0] != b'1' || !b.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // 号段是前三位：139xxxxxxx → 139
+    let p3 = (b[0] - b'0') as u16 * 100 + (b[1] - b'0') as u16 * 10 + (b[2] - b'0') as u16;
+    mobile_prefix_ok(p3)
+}
+
+/// 严格身份证判定：必须是 18 位且校验位正确、生日真实、省码存在；
+/// 15 位老号折算后同样要求生日/省码合理（老号本身没有校验位）。
+/// 14–22 位的"脏号"一律不认 —— 它们既不是有效证件号，也不足以唯一定位一个人。
+pub fn id_strict_ok(id: &str) -> bool {
+    if id.len() == 18 {
+        return id_checksum_ok(id) && id_geo_birth_ok(id);
+    }
+    if id.len() == 15 && id.bytes().all(|c| c.is_ascii_digit()) {
+        let mut full = String::with_capacity(18);
+        full.push_str(&id[0..6]);
+        full.push_str("19");
+        full.push_str(&id[6..15]);
+        return id_geo_birth_ok(&full);
+    }
+    false
+}
+
 pub fn norm_id(s: &str) -> Option<(String, bool)> {
     let t = norm_text(s);
     if numeric_artifact(&t) {
@@ -452,6 +499,37 @@ mod tests {
         assert_eq!(norm_phone("+86 138-0013-8000").unwrap(), ("13800138000".into(), true));
         assert_eq!(norm_phone("028-8888 6666").unwrap(), ("02888886666".into(), false));
         assert!(norm_phone("12345").is_none());
+    }
+
+    #[test]
+    fn mobile_prefix_gate() {
+        // 已分配号段
+        for p in [130u16, 138, 145, 149, 150, 153, 155, 159, 162, 165, 166, 167, 170, 173, 178, 180, 185, 189, 190, 193, 195, 199] {
+            assert!(mobile_prefix_ok(p), "{p} 是已分配号段");
+        }
+        // 未分配：154/160/161/163/164/168/169/194
+        for p in [154u16, 160, 161, 163, 164, 168, 169, 194] {
+            assert!(!mobile_prefix_ok(p), "{p} 不该算手机号段");
+        }
+        assert!(mobile_strict_ok("13900000001"));
+        assert!(mobile_strict_ok("19912345678"));
+        assert!(!mobile_strict_ok("15400000001"), "154 未分配");
+        assert!(!mobile_strict_ok("1390000000"), "10 位不是手机号");
+        assert!(!mobile_strict_ok("23900000001"), "不是 1 开头");
+    }
+
+    #[test]
+    fn strict_id_gate() {
+        // 校验位算出来的合法号
+        assert!(id_strict_ok("510104195503078218"));
+        // 只改校验位 → 不过
+        assert!(!id_strict_ok("510104195503078219"));
+        // 14–22 位的脏号一律不认
+        assert!(!id_strict_ok("51010419550307"));
+        assert!(!id_strict_ok("5101041955030782188"));
+        // 15 位老号：折成 18 位后生日/省码要合理
+        assert!(id_strict_ok("510104550307821"));
+        assert!(!id_strict_ok("990104550307821"), "不存在的省码");
     }
 
     #[test]

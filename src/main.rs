@@ -190,6 +190,17 @@ enum Cmd {
         /// 超过就自动把这段结果落盘、腾出内存，避免把整机内存吃穿后 abort
         #[arg(long, default_value_t = 0.0)]
         mem_gb: f64,
+        /// 写 orig.dat（每条记录的来源文件+行号，占库容约 16%）。默认不写，
+        /// 只有要 `audit` 追到原文行时才需要
+        #[arg(long)]
+        orig: bool,
+        /// 严格校验（默认开）：校验位不对的身份证、非 14–22 位脏号、号段未分配的手机号
+        /// 解析出来就丢掉，不落库。想全量保留（含脏号）用 --strict off
+        #[arg(long, default_value = "on")]
+        strict: String,
+        /// 并行搬运线程数（网络卷 → 本地盘，默认 4）。SMB 单流约 10 MB/s，多流可跑满链路
+        #[arg(long, default_value_t = 4)]
+        copy_threads: usize,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -590,6 +601,9 @@ fn main() -> Result<()> {
             job_cache_gb,
             rescan,
             mem_gb,
+            orig,
+            strict,
+            copy_threads,
         } => {
             let t0 = std::time::Instant::now();
             let st = seg_db::build(&seg_db::BuildOpts {
@@ -608,6 +622,9 @@ fn main() -> Result<()> {
                 rescan,
                 mem_gb,
                 ref_run_rows: 0,
+                orig,
+                strict: !matches!(strict.as_str(), "off" | "false" | "0" | "no"),
+                copy_threads,
             })?;
             println!("段已生成：{}（当前代 {}）", db.display(), seg_db::current_stamp(&db));
             println!(

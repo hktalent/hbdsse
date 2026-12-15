@@ -614,6 +614,13 @@ pub struct BuildOpts {
     pub rescan: bool,
     /// refs 每批多少条落一次盘（0 = 按内存上限自动）。只给测试用，正常别动
     pub ref_run_rows: usize,
+    /// 写 orig.dat（每条记录 8 字节的来源文件序号+行号）。默认不写：终端用户不看来源，
+    /// 而它占库容 16%。要 `audit` 追到原文行时才开
+    pub orig: bool,
+    /// 严格校验：校验位不过的身份证、号段没分配的手机号，解析出来就丢掉，不落库
+    pub strict: bool,
+    /// 并行搬运线程数（网络卷 → 本地盘）。单流在 SMB 上只有 10 MB/s，多流能到 3–6 倍
+    pub copy_threads: usize,
 }
 
 pub struct BuildStats {
@@ -1722,8 +1729,12 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let mut recno: u32 = 0;
     // 每条记录的来源：高 32 位文件序号、低 32 位行号。写进 orig.dat，
     // audit 直接告诉你「这条关联来自哪个文件的第几行」。
-    // 磁盘直写：28 亿条记录 × 8 字节 = 22 GB，不能堆在内存里等最后再写
-    let mut orig_w = BufWriter::with_capacity(1 << 20, File::create(out.join("orig.dat"))?);
+    // 来源表按需才写：终端用户不看"这条来自哪个文件第几行"，而它占库容 16%
+    let mut orig_w: Option<BufWriter<File>> = if opts.orig {
+        Some(BufWriter::with_capacity(1 << 20, File::create(out.join("orig.dat"))?))
+    } else {
+        None
+    };
     let mut orig_n: u64 = 0;
     let mut multi_name: u64 = 0;
     let mut multi_id: u64 = 0;
@@ -1860,6 +1871,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         queue_bytes: AtomicU64,
         /// 其中已经落盘、等合并端按需读回的段数
         spilled_segs: AtomicUsize,
+        /// 严格校验丢掉的实体数（身份证 / 手机号）
+        id_drop: AtomicU64,
+        phone_drop: AtomicU64,
         /// 0 = 拷贝+解析，1 = 合并写段
         phase: AtomicUsize,
         stop: AtomicBool,
@@ -1883,6 +1897,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         queue_segs: AtomicUsize::new(0),
         queue_bytes: AtomicU64::new(0),
         spilled_segs: AtomicUsize::new(0),
+        id_drop: AtomicU64::new(0),
+        phone_drop: AtomicU64::new(0),
         phase: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
     });
@@ -2055,6 +2071,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let job_cache_limit: u64 = (opts.job_cache_gb.max(1.0) * 1e9) as u64;
     let cache_used = std::sync::atomic::AtomicU64::new(cache_bytes);
     let cache_used_ref = &cache_used;
+    // 搬运游标放在 scope 外面：它要活到所有搬运线程结束
+    let copy_next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| -> Result<()> {
         // 搬运线程：按输入顺序提前拷 AHEAD 个文件
         let slots_ref = &slots;
@@ -2065,8 +2083,23 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         let err_ref = &stage_err;
         let mb_ref = &stage_mb;
         let prog_opt = Some(prog.clone());
-        scope.spawn(move || {
-            for fi in 0..files_ref.len() {
+        // 多个搬运线程共用同一个游标：网络卷单流只有 10 MB/s，多流并发才能把链路跑满
+        let copy_next_ref = &copy_next;
+        let copy_threads = opts.copy_threads.max(1);
+        for _ in 0..copy_threads {
+        let slots_ref = slots_ref;
+        let gate_ref = gate_ref;
+        let todo_ref = todo_ref;
+        let files_ref = files_ref;
+        let err_ref = err_ref;
+        let mb_ref = mb_ref;
+        let prog_opt = prog_opt.clone();
+        scope.spawn(move || loop {
+            let fi = copy_next_ref.fetch_add(1, Ordering::SeqCst);
+            if fi >= files_ref.len() {
+                break;
+            }
+            {
                 if !todo_ref[fi] {
                     slots_ref[fi].set(None);
                     continue;
@@ -2124,6 +2157,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 }
             }
         });
+        }
 
         let files_ref_len = files.len();
         for _ in 0..threads.max(1) {
@@ -2222,6 +2256,43 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         }
                     }
                 }
+                // ---- 严格校验：不合法的不落库。
+                // 身份证：18 位必须校验位正确（GB 11643）、生日真实、省码存在；14–22 位的
+                // "脏号"（导出时被截断/拼接的）既不是有效证件号也不足以唯一定位一个人，一律丢。
+                // 手机号：11 位 1 开头的必须是已分配号段，否则多半是订单号/流水号。
+                if opts.strict && !ents.is_empty() {
+                    let mut id_drop = 0u64;
+                    let mut ph_drop = 0u64;
+                    ents.retain(|e| match e.kind {
+                        2 => {
+                            let ok = crate::normalize::id_strict_ok(&e.key);
+                            if !ok {
+                                id_drop += 1;
+                            }
+                            ok
+                        }
+                        1 => {
+                            let k = &e.key;
+                            let ok = if k.len() == 11 && k.starts_with('1') {
+                                crate::normalize::mobile_strict_ok(k)
+                            } else {
+                                true
+                            };
+                            if !ok {
+                                ph_drop += 1;
+                            }
+                            ok
+                        }
+                        _ => true,
+                    });
+                    if id_drop > 0 {
+                        prog_ref.id_drop.fetch_add(id_drop, Ordering::Relaxed);
+                    }
+                    if ph_drop > 0 {
+                        prog_ref.phone_drop.fetch_add(ph_drop, Ordering::Relaxed);
+                    }
+                }
+
                 // 进度：这个分段已经读+解析完。流式读的字节数在读取时已经报过，这里只补差额。
                 // 回放的分段在 Prog 初始化时就已经算进去了，再补一次会出现「10/9 段 (114.5%)」。
                 if !replayed {
@@ -2328,8 +2399,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         }
                         nn = 0;
                         ni = 0;
-                        orig_w.write_all(&e.meta.to_le_bytes())?;
-                        orig_n += 1;
+                        if let Some(w) = orig_w.as_mut() {
+                            w.write_all(&e.meta.to_le_bytes())?;
+                            orig_n += 1;
+                        }
                         last = e.rec as u64;
                     }
                     match e.kind {
@@ -2372,6 +2445,17 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         fmt_dur(read_s),
         fmt_speed(bytes_in as f64 / read_s)
     );
+    if opts.strict {
+        let idk = prog.id_drop.load(Ordering::Relaxed);
+        let phk = prog.phone_drop.load(Ordering::Relaxed);
+        if idk > 0 || phk > 0 {
+            eprintln!(
+                "  严格校验丢弃：身份证 {} 个（校验位/生日/省码不过）· 手机号 {} 个（号段未分配）",
+                fmt_num(idk),
+                fmt_num(phk)
+            );
+        }
+    }
     flush_chunk(&mut chunk, &mut runs)?;
     eprintln!("  合并写段：{} 个 run · 请稍候…", runs.len());
     if runs.is_empty() {
@@ -2625,8 +2709,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
 
     // ---- 记录来源表：已经在解析合并时逐条直写（每条 8 字节 = 文件序号<<32 | 行号）
-    orig_w.flush()?;
-    if orig_n != nrec {
+    if let Some(mut w) = orig_w.take() {
+        w.flush()?;
+    }
+    if opts.orig && orig_n != nrec {
         eprintln!("  ⚠️  来源表 {} 条记录，记录表 {} 条（来源信息可能不完整）", orig_n, nrec);
     }
 
@@ -3658,6 +3744,58 @@ mod tests {
     }
 
     #[test]
+    fn strict_mode_drops_bad_ids_and_unallocated_phones() {
+        // 严格校验：脏身份证/未分配号段的手机号不落库；同时默认不写 orig.dat。
+        // 合法号码是算出来的（GB 11643 校验位），不是随手编的。
+        let d = tmp("strict");
+        let f1 = d.join("a.txt");
+        let f2 = d.join("b.txt");
+        let good_id = "510104195503078218";
+        let bad_id = "510104195503078219"; // 只差校验位
+        let good_ph = "13900000001";
+        let bad_ph = "15400000001"; // 154 未分配
+        fs::write(
+            &f1,
+            format!("示例强|{good_id}|{good_ph}|示例市示例区示例路1号\n示例弱|{bad_id}|{bad_ph}|示例市示例区示例路2号\n"),
+        )
+        .unwrap();
+        fs::write(&f2, format!("示例丙|{good_id}|{good_ph}|示例市示例区示例路3号\n")).unwrap();
+
+        let db = d.join("db");
+        let st = build(&BuildOpts {
+            dir: db.clone(),
+            inputs: vec![f1, f2],
+            format: crate::parse::Format::Auto,
+            pattern: None,
+            chunk: 1 << 20,
+            threads: 2,
+            stage: crate::stage::StageMode::Off,
+            stage_dir: None,
+            precheck: false,
+            job_cache: true,
+            job_cache_gb: 16.0,
+            rescan: false,
+            mem_gb: 1.0,
+            ref_run_rows: 0,
+            orig: false,
+            strict: true,
+            copy_threads: 4,
+        })
+        .unwrap();
+        // 行本身不删（姓名、地址还是真的），只把非法的字段丢掉
+        assert_eq!(st.records, 3, "行数不变，脏的只是那两个字段");
+        let seg = SegDb::open(&db).unwrap();
+        let (good_ref, _) = seg.find_exact(Kind::IdCard, good_id).unwrap().unwrap();
+        assert_eq!(seg.postings_of(good_ref).unwrap().len(), 2, "合法身份证应挂在两行上");
+        assert!(seg.find_exact(Kind::IdCard, bad_id).unwrap().is_none(), "校验位不对的身份证不该入库");
+        assert!(seg.find_exact(Kind::Phone, good_ph).unwrap().is_some());
+        assert!(seg.find_exact(Kind::Phone, bad_ph).unwrap().is_none(), "未分配号段不该入库");
+        assert!(seg.find_exact(Kind::Name, "示例弱").unwrap().is_some(), "姓名本身合法，要留下");
+        // 默认不写来源表：省 16% 空间
+        assert!(!db.join(current_stamp(&db)).join("orig.dat").exists());
+    }
+
+    #[test]
     fn addr_digits_survive_into_entities() {
         let d = tmp("addr");
         let p = d.join("y.txt");
@@ -3708,6 +3846,11 @@ mod tests {
             rescan: false,
             mem_gb: 1.0,
             ref_run_rows: 0,
+            // 测试数据用的是"看着像身份证"的合成字面量（校验位大多不过），
+            // 所以单测里关掉严格校验；严格校验本身另有专门的用例
+            orig: false,
+            strict: false,
+            copy_threads: 1,
         })
         .unwrap();
         SegDb::open(&db).unwrap()
@@ -3776,6 +3919,9 @@ mod tests {
             rescan: false,
             mem_gb: 0.000001,
             ref_run_rows: 512,
+            orig: false,
+            strict: false,
+            copy_threads: 1,
         })
         .unwrap();
         assert_eq!(st.records, 2600);

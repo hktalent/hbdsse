@@ -909,6 +909,38 @@ The merge side had two more cliffs of the same kind, both now disk-backed:
 
 Small databases are unchanged: below one batch of records, everything still happens in memory.
 
+#### No source table (default), strict validation (default), parallel copying
+
+All three exist to get a smaller database, a cleaner graph and a faster network volume. The defaults
+are the recommended values.
+
+- **`orig.dat` is off by default.** It stores "this record came from file N, line L" — 8 bytes per
+  record, measured at **16.0%** of the database (1156.6 MB for a 44.3 GB input). End users look at
+  people and relationships, not at source lines, so it is off unless you pass `--orig` for `audit`.
+- **`--strict on` (default) drops illegal values during parsing**, instead of hiding them in the UI:
+  - ID cards: 18 digits must pass the GB 11643 check digit, have a real birthday and a real province
+    code; 15-digit legacy numbers are expanded and checked the same way; 14–22 digit "dirty" numbers
+    (truncated, concatenated or float-rounded during export) are never stored;
+  - phones: an 11-digit number starting with 1 must use an allocated prefix (`154`, `160`, `163`,
+    `168`, `194` are not allocated). Those 11-digit strings in real dumps are usually order numbers,
+    and admitting them chains unrelated people together.
+
+  Whatever got dropped is reported once at the end of the build:
+
+  ```
+  strict validation dropped: 12345 ID cards (bad check digit/birthday/province) · 67890 phones (unallocated prefix)
+  ```
+
+  Fields are dropped, not rows: a legal name or address on the same line is kept.
+  Use `--strict off` to keep the raw material, dirty numbers included.
+- **`--copy-threads 4` (default) copies in parallel.** A single stream off an SMB volume measured
+  **10 MB/s**, i.e. 22 hours just to copy 813 GB; several streams saturate the link.
+  `--copy-threads 1` restores the old behaviour.
+
+Existing generations are not rewritten in place (segments are immutable; deleting entities from one
+means rewriting the whole generation), so cleaning up what is already stored happens on the next full
+`build` with strict validation on — then delete the old `gen-*` directory.
+
 #### Scan cache: a rerun does not walk the tree again
 
 Replaying finished tasks still needs to know *which* files to parse and how to cut them up. Doing
@@ -983,8 +1015,9 @@ verdict:
 - every record has exactly one person, but records disagree with each other → the source data
   really does hand that number to different people; no dedup rule can decide which one is true
 
-Every record is tagged with its origin (`orig.dat`, 8 bytes per record), so you can jump straight to
-the source line — that is what turns "the association is wrong" into an answerable question.
+Build with `--orig` and every record is tagged with its origin (8 bytes per record), so you can jump
+straight to the source line — that is what turns "the association is wrong" into an answerable
+question. (The table is not written by default; see the section above.)
 
 Sample output:
 
