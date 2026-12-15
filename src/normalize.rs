@@ -515,6 +515,10 @@ mod tests {
     fn region_and_unit_codes_are_not_person_fields() {
         // 行政区划码：14 位、尾巴一串 0，不能当身份证
         assert!(norm_id("51010000000000").is_none());
+        // 18 位但出生段全是 0（老库里混进来的占位号）不是人：前端的身份证过滤也靠这条口径
+        assert!(norm_id("510104000000000128").is_none());
+        assert!(norm_id("000000000000000000").is_none());
+        assert!(norm_id("510104000001010128").is_none());
         // 单位/地区编码：10 位纯数字，既不是手机也不是座机
         assert!(norm_phone("1000002961").is_none());
         // 400/800 客服号仍然认

@@ -674,12 +674,16 @@ function idChecksumOk(s){
   return code[sum % 11] === s[17].toUpperCase();
 }
 
-/* 18 位身份证：地区码存在、生日真实、年龄 0~100 岁才算数。
-   老库里混进的 51010000000000 这类占位值全被这里挡掉。 */
+/* 身份证的结构是否说得通：生日真实、年龄 0~100 岁。
+   出生段全是 0（51010400000000012X 这类占位值）在这里必然出局 ——
+   new Date(0, ...) 的年份是 1900，跟解析出来的 0 对不上。
+   老库里混进的 51010000000000、000000000000000000 这些号全被挡掉。
+   只认 18 位：节点标签是 15 位老号时，与「身份证整串显示」的画法对不上，历来不画。 */
 function idInfo(label){
   const s = String(label || '');
   if (!/^[0-9]{17}[0-9Xx]$/.test(s)) return null;
   const y = +s.slice(6,10), m = +s.slice(10,12), d = +s.slice(12,14);
+  if (y < 1900) return null;                 // 0000 / 00YY 这类出生年
   const dt = new Date(y, m-1, d);
   if (dt.getFullYear() !== y || dt.getMonth() !== m-1 || dt.getDate() !== d) return null;
   const now = new Date();
@@ -775,11 +779,13 @@ function visible(n){
   // 这条不受「± 位数」影响——座机规整后也是 11 位，用位数分不开，只能按号段判。
   // 例外：直接搜这个号码本身时仍然显示，否则等于查不到。
   if (n.kind === 'phone') return n.level === 0 || phoneKind(l) === 'mobile';
+  // 身份证是硬规则：生日说不通（出生段全 0、整串占位）就不是一个"人"，不是显示偏好问题。
+  // 不受「± 位数」影响，连种子也不放行 —— 旧解析规则入库的占位号在图上就是噪声。
+  if (n.kind === 'idcard') return !!idInfo(l);
   if (n.level === 0) return true;   // 其余类型的种子节点永远显示
   if (!state.kinds.has(n.kind)) return false;
   if (!state.strict) return true;
   switch (n.kind){
-    case 'idcard':  return !!idInfo(l);
     case 'postal':  return /^[1-8][0-9]{5}$/.test(l) && !/^(\d)\1{5}$/.test(l);
     case 'address': return l.length >= 4;
     default:        return true;
@@ -1119,7 +1125,7 @@ function labelLines(n, fontPx){
 function shortLabel(n){
   const t = n.label || '';
   // 身份证是定长 18 位，截断后只剩前 12 位、认不出是谁，所以整串显示；其余按 12 字收口
-  const lim = n.kind === 'idcard' ? 18 : 12;
+  const lim = n.kind === 'idcard' ? 18 : 12;   // 身份证 18 位整串；15 位老号本来就短
   const shown = t.length > lim ? t.slice(0,lim)+'…' : t;
   return `${shown}·${fmt(n.hits)}`;
 }
@@ -1263,8 +1269,14 @@ async function doSearch(raw){
   if (!g.nodes.length){ clearGraph(); toastEmpty(kw); return; }
   mergeGraph(g);
   if (![...state.nodes.values()].some(shown)){
+    const s0 = g.nodes.find(n => n.level === 0) || g.nodes[0] || {};
+    const why = s0.kind === 'idcard'
+      ? '这个号码的出生日期不成立（出生段全 0、或者月日不存在），按规则不当成一个人显示；换真实身份证或手机号再查'
+      : s0.kind === 'phone'
+      ? '这个号码不是手机号（座机、服务号按规则不进图）；换 11 位手机号再查'
+      : '姓名里带数字的节点按规则不显示；用 TA 的身份证或手机号查，就能看到关联信息';
     clearGraph();
-    toastEmpty(kw, '姓名里带数字的节点按规则不显示；用 TA 的身份证或手机号查，就能看到关联信息');
+    toastEmpty(kw, why);
     return;
   }
   const seed = g.nodes.find(n => n.level === 0) || g.nodes[0];

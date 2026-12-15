@@ -658,6 +658,12 @@ Postcode and case handler stay off, and the `± 位数` button additionally drop
 are not 18 characters — in real libraries those are mostly row serials and placeholder numbers such as
 `51010000000000`, not identities.
 
+The ID rule is **hard** and independent of `± 位数`: an 18-character number whose birth segment is all
+zeros (`51010400000000012X`, `000000000000000000`), whose month/day is 0, or that would put someone in
+the future or past 100 is never painted — neither as a neighbour nor as the seed you searched for.
+It is a placeholder, not a person. `± 位数` only tightens things further (checksum), so turning it off
+does not bring those back.
+
 Phones are stricter than "11 digits": only numbers that match a real mobile prefix (`1[3-9]` + 9 digits)
 are drawn. Landlines, 400/800 service numbers and unit codes that happen to normalise to 11 digits are
 kept in the graph data but never painted — digit count alone cannot tell them apart, the prefix can. A
