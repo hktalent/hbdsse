@@ -37,6 +37,49 @@ pub fn pread_exact(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// 物理内存（字节）；拿不到就返回 0。用来给「同时在内存里的解析结果」设上限 ——
+/// 32 GB 的机器上 16 个线程各抱着一两百 MB 待合并的段，几十分钟就能把内存吃干净，
+/// 到时候 malloc 会以一句莫名其妙的 "pointer being freed was not allocated" 直接 abort。
+pub fn ram_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(o) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
+            return String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0);
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb: u64 = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    return kb * 1024;
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0
+    }
+}
+
+/// 物理内存 GB（浮点，便于打印）；拿不到时按 8 GB 保守估计。
+pub fn ram_gb() -> f64 {
+    let b = ram_bytes();
+    if b == 0 {
+        8.0
+    } else {
+        b as f64 / (1024.0 * 1024.0 * 1024.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

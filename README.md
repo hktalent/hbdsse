@@ -876,6 +876,39 @@ matches, so a killed build **continues instead of restarting**:
 - On success the cache is deleted; the generation is sealed and `CURRENT` switches atomically.
 - `--job-cache false` turns it off entirely (nothing on disk, no resume).
 
+#### Memory ceiling for the parse → merge queue
+
+Parsed tasks are handed to the merge thread in task order. Before this bound existed the queue was
+unbounded: one slow task made every later task pile up behind it, sixteen workers kept parsing
+ahead, and after two hours a 32 GB machine had 28 GB of live parsed entities plus a nearly full
+swap file. The allocator then failed inside `vm_map_enter` and aborted with the misleading
+`malloc: *** error for object ...: pointer being freed was not allocated` — a crash with no bug in
+the query/join code and no corrupted database.
+
+Now the in-memory backlog is capped by `--mem-gb` (default `0` = auto = physical RAM / 8, clamped
+to 1–8 GB). When the cap is reached the finished task is written to its resume file
+(`<db>/<gen>/jobs/`, same format as the resume cache) and only a 16-byte "spilled" marker travels in
+memory; the merge thread reads it back when that task's turn comes. Nothing blocks, so the ordered
+merge can never deadlock against a full queue, and the progress line reports the backlog:
+
+```
+· 待合并 14 段 3.4 GB（落盘 9）
+```
+
+`--mem-gb 0.5` on a small laptop, `--mem-gb 8` on a big one. Threads above twice the core count are
+now called out at startup, because extra threads do not parse faster, they only multiply the number
+of tasks held in memory at once.
+
+The merge side had two more cliffs of the same kind, both now disk-backed:
+
+- the record table used to be one `Vec::with_capacity(recno * 6)` — a 280 M-record database reserved
+  10 GB up front, a 2.8 G-record one tried to reserve 200 GB and aborted on the spot. It is now
+  filled in sorted batches (`spool/ref-*.bin`, 12 bytes per entry) and written out as a k-way merge;
+- the per-record source table (`orig.dat`) used to be buffered in RAM until the very end (8 bytes ×
+  records = 22 GB at 2.8 G records). It is now written as records are produced.
+
+Small databases are unchanged: below one batch of records, everything still happens in memory.
+
 #### Scan cache: a rerun does not walk the tree again
 
 Replaying finished tasks still needs to know *which* files to parse and how to cut them up. Doing

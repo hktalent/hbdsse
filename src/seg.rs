@@ -560,6 +560,35 @@ struct Ref {
     idx: u32,
 }
 
+/// refs 分批落盘后的读侧：每条 12 字节（rec u32 / kind u8 / idx u32 / 3 字节填充），
+/// 批内已按记录号排好，所以多路归并一次就能按记录号顺序吐出来。
+struct RunRefReader {
+    r: BufReader<File>,
+}
+
+impl RunRefReader {
+    fn new(p: &Path) -> Result<Self> {
+        Ok(RunRefReader { r: BufReader::with_capacity(1 << 18, File::open(p)?) })
+    }
+
+    fn next(&mut self) -> Result<Option<Ref>> {
+        let mut b = [0u8; 12];
+        let mut got = 0usize;
+        while got < 12 {
+            match self.r.read(&mut b[got..])? {
+                0 if got == 0 => return Ok(None),
+                0 => anyhow::bail!("refs 批次文件被截断"),
+                n => got += n,
+            }
+        }
+        Ok(Some(Ref {
+            rec: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            kind: b[4],
+            idx: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        }))
+    }
+}
+
 pub struct BuildOpts {
     pub dir: PathBuf,
     pub inputs: Vec<PathBuf>,
@@ -579,8 +608,12 @@ pub struct BuildOpts {
     pub job_cache: bool,
     /// 断点缓存上限（GB）。超了就不再写新分段，只保证前缀连续
     pub job_cache_gb: f64,
+    /// 「已经解析好、还没合并进段」的结果最多占多少内存（GB）；0 = 按物理内存自动（RAM/8，夹在 1–8 GB）
+    pub mem_gb: f64,
     /// 忽略上次的目录扫描结果，重新遍历、重新预检、重新算大小（默认 false：断点直接接着跑）
     pub rescan: bool,
+    /// refs 每批多少条落一次盘（0 = 按内存上限自动）。只给测试用，正常别动
+    pub ref_run_rows: usize,
 }
 
 pub struct BuildStats {
@@ -1487,6 +1520,17 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         opts.threads.max(1)
     };
 
+    // 线程数超过核数没坏处但也没好处，却会把「同时在内存里的段」成倍放大 —— 提醒一句
+    if let Ok(par) = std::thread::available_parallelism() {
+        if threads > par.get() * 2 {
+            eprintln!(
+                "  提示：--threads {} 远大于 CPU 核数 {}，解析不会更快，只会同时占更多内存（可用 --mem-gb 限制）",
+                threads,
+                par.get()
+            );
+        }
+    }
+
     // ---- 断点：先看有没有「上次扫描+预检+切段」的结果。
     // 有就直接用：不递归遍历输入目录、不读每个文件的前 500 KB、不 stat 一遍算大小。
     // 网络卷上这几步要几分钟到几十分钟，而结果上一个进程已经算好了。
@@ -1678,7 +1722,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let mut recno: u32 = 0;
     // 每条记录的来源：高 32 位文件序号、低 32 位行号。写进 orig.dat，
     // audit 直接告诉你「这条关联来自哪个文件的第几行」。
-    let mut orig: Vec<u64> = Vec::with_capacity(1 << 20);
+    // 磁盘直写：28 亿条记录 × 8 字节 = 22 GB，不能堆在内存里等最后再写
+    let mut orig_w = BufWriter::with_capacity(1 << 20, File::create(out.join("orig.dat"))?);
+    let mut orig_n: u64 = 0;
     let mut multi_name: u64 = 0;
     let mut multi_id: u64 = 0;
     let t_begin = std::time::Instant::now();
@@ -1809,6 +1855,11 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         copy_files: AtomicUsize,
         copy_bytes: AtomicU64,
         files_done: AtomicUsize,
+        /// 解析好但还没合并进段的结果：多少段、占多少字节（内存压力的直接读数）
+        queue_segs: AtomicUsize,
+        queue_bytes: AtomicU64,
+        /// 其中已经落盘、等合并端按需读回的段数
+        spilled_segs: AtomicUsize,
         /// 0 = 拷贝+解析，1 = 合并写段
         phase: AtomicUsize,
         stop: AtomicBool,
@@ -1829,6 +1880,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         copy_files: AtomicUsize::new(0),
         copy_bytes: AtomicU64::new(0),
         files_done: AtomicUsize::new(0),
+        queue_segs: AtomicUsize::new(0),
+        queue_bytes: AtomicU64::new(0),
+        spilled_segs: AtomicUsize::new(0),
         phase: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
     });
@@ -1913,6 +1967,17 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     parse_part.push_str(&format!(" · 剩余约 {}", fmt_dur(eta)));
                 }
             }
+            // 内存账：还有多少段等着合并、占多少内存、其中多少已经落盘绕过内存
+            let qs = p.queue_segs.load(Ordering::Relaxed);
+            if qs > 0 {
+                let qb = p.queue_bytes.load(Ordering::Relaxed);
+                let sp = p.spilled_segs.load(Ordering::Relaxed);
+                let mut s = format!(" · 待合并 {} 段 {}", qs, crate::stage::human_bytes(qb));
+                if sp > 0 {
+                    s.push_str(&format!("（落盘 {sp}）"));
+                }
+                parse_part.push_str(&s);
+            }
             parts.push(parse_part);
             eprintln!("  {}", parts.join(" · "));
         }
@@ -1931,7 +1996,57 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let stage_mb: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let next = AtomicUsize::new(0);
-    let (tx, rx) = mpsc::channel::<(usize, Vec<Ent>, usize, Option<String>)>();
+
+    // ---- 「解析好、还没合并」的结果占多少内存，必须有上限。
+    // 之前是无界队列 + 合并端按段号顺序消费：只要有一段解析慢，后面的段全部堆在队列
+    // 和 pending 里等它，16 个线程一路往前囤，实测堆到 28 GB，32 GB 的机器连 swap 一起
+    // 打满，随后 malloc 报 "pointer being freed was not allocated" 直接 abort。
+    // 现在的策略：账满就把这段的解析结果落到断点文件（本来就是同一份格式），内存里只传
+    // 一个 16 字节的占位，合并端需要时再读回来。全程不阻塞、不会和「等某一段才能前进」
+    // 的合并顺序互相卡死。
+    let mem_limit: u64 = {
+        let gb = if opts.mem_gb > 0.0 {
+            opts.mem_gb
+        } else {
+            (crate::sys::ram_gb() / 8.0).clamp(1.0, 8.0)
+        };
+        (gb * 1e9) as u64
+    };
+    struct ByteGate {
+        m: std::sync::Mutex<u64>,
+        limit: u64,
+        peak: std::sync::atomic::AtomicU64,
+    }
+    impl ByteGate {
+        /// 装得下就记账并返回 true；装不下返回 false，让调用方改走落盘。
+        fn try_hold(&self, n: u64) -> bool {
+            let mut g = self.m.lock().unwrap();
+            if *g > 0 && *g + n > self.limit {
+                return false;
+            }
+            *g += n;
+            self.peak.fetch_max(*g, Ordering::Relaxed);
+            true
+        }
+        /// 落盘也失败时只能硬扛（宁可内存涨也不能丢数据）
+        fn add(&self, n: u64) {
+            let mut g = self.m.lock().unwrap();
+            *g += n;
+            self.peak.fetch_max(*g, Ordering::Relaxed);
+        }
+        fn release(&self, n: u64) {
+            let mut g = self.m.lock().unwrap();
+            *g = g.saturating_sub(n);
+        }
+    }
+    let mem_gate = ByteGate {
+        m: std::sync::Mutex::new(0),
+        limit: mem_limit,
+        peak: std::sync::atomic::AtomicU64::new(0),
+    };
+    let mem_gate_ref = &mem_gate;
+
+    let (tx, rx) = mpsc::channel::<(usize, Vec<Ent>, usize, Option<String>, u64, bool)>();
     let jobs_ref = &jobs;
     let done_ref = &done_jobs;
     let jobs_dir_ref = &jobs_dir;
@@ -2136,7 +2251,36 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         crate::stage::human_bytes(sz)
                     );
                 }
-                if tx.send((job.ord, ents, rows, err)).is_err() {
+                // 实际占用 = 容量 × 结构体 + 每个键的堆开销
+                let mut bytes = ents.capacity() as u64 * std::mem::size_of::<Ent>() as u64
+                    + ents.len() as u64 * 32;
+                // 内存账满了：把这段的结果写进断点文件（格式一样，续跑还能用），
+                // 内存里只留一个「已落盘」标记，合并端按顺序需要时再读回来。
+                let mut spilled = false;
+                if bytes > 0 && !mem_gate_ref.try_hold(bytes) {
+                    // 断点文件已经存在（回放段/已经缓存过）就不用再写一遍
+                    let ok = fs::metadata(&jf).is_ok() || write_job(&jf, &ents, rows).is_ok();
+                    if err.is_none() && ok {
+                        cache_used_ref.fetch_add(
+                            fs::metadata(&jf).map(|m| m.len()).unwrap_or(0),
+                            Ordering::Relaxed,
+                        );
+                        ents = Vec::new();
+                        ents.shrink_to_fit();
+                        bytes = 0;
+                        spilled = true;
+                    } else {
+                        // 落盘也失败（磁盘满/只读）：只能硬扛，不能丢数据
+                        mem_gate_ref.add(bytes);
+                    }
+                }
+                prog_ref.queue_segs.fetch_add(1, Ordering::Relaxed);
+                if bytes > 0 {
+                    prog_ref.queue_bytes.fetch_add(bytes, Ordering::Relaxed);
+                } else if spilled {
+                    prog_ref.spilled_segs.fetch_add(1, Ordering::Relaxed);
+                }
+                if tx.send((job.ord, ents, rows, err, bytes, spilled)).is_err() {
                     break;
                 }
             });
@@ -2144,18 +2288,29 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         drop(tx);
 
         // 按段号顺序合并：段内记录号是局部的，这里统一加偏移，全局顺序与单线程完全一致
-        let mut pending: BTreeMap<usize, (Vec<Ent>, usize)> = BTreeMap::new();
+        let mut pending: BTreeMap<usize, (Vec<Ent>, usize, u64, bool)> = BTreeMap::new();
         let mut want = 0usize;
         while want < jobs_ref.len() {
-            let (ord, ents, rows, err) = match rx.recv() {
+            let (ord, ents, rows, err, bytes, spilled) = match rx.recv() {
                 Ok(v) => v,
                 Err(_) => break,
             };
             if let Some(e) = err {
                 eprintln!("跳过 {}: {e}", jobs_ref[ord].path.display());
             }
-            pending.insert(ord, (ents, rows));
-            while let Some((mut ents, rows)) = pending.remove(&want) {
+            pending.insert(ord, (ents, rows, bytes, spilled));
+            while let Some((mut ents, mut rows, bytes, spilled)) = pending.remove(&want) {
+                // 内存账满时这段是落盘的：现在轮到它了，读回来（顺序消费，读一次就够）
+                if spilled {
+                    let jf = job_file(&jobs_dir_ref, sig, jobs_ref[want].ord);
+                    match read_job(&jf) {
+                        Ok((r, e)) => {
+                            rows = r;
+                            ents = e;
+                        }
+                        Err(e) => eprintln!("  读回落盘段失败 {}: {e}", jf.display()),
+                    }
+                }
                 let file_bits = (jobs_ref[want].file as u64) << 32;
                 let mut last: u64 = u64::MAX;
                 let mut nn = 0u32;
@@ -2173,7 +2328,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         }
                         nn = 0;
                         ni = 0;
-                        orig.push(e.meta);
+                        orig_w.write_all(&e.meta.to_le_bytes())?;
+                        orig_n += 1;
                         last = e.rec as u64;
                     }
                     match e.kind {
@@ -2189,6 +2345,15 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 }
                 prog.recs.store(recno as u64, Ordering::Relaxed);
                 want += 1;
+                // 这段已经进 chunk：内存账还回去（落盘的本来就只占一个标记）
+                mem_gate_ref.release(bytes);
+                prog.queue_segs.fetch_sub(1, Ordering::Relaxed);
+                if bytes > 0 {
+                    prog.queue_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                }
+                if spilled {
+                    prog.spilled_segs.fetch_sub(1, Ordering::Relaxed);
+                }
             }
         }
         Ok(())
@@ -2232,7 +2397,34 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             out.join(format!("post-{}.dat", k.as_str())),
         )?));
     }
-    let mut refs: Vec<Ref> = Vec::with_capacity(recno as usize * 6);
+    // refs 是「哪个实体出现在哪条记录」，条数 = 实体出现次数，几十亿条。
+    // 原来一次性 with_capacity(recno*6) 全塞内存，大库直接在这里第二条崩溃。
+    // 现在攒够一批就按记录号排好写进 spool，最后多路归并，内存只跟批次大小有关。
+    let ref_run_cap: usize = if opts.ref_run_rows > 0 {
+        opts.ref_run_rows
+    } else {
+        (mem_limit / 12 / 4).clamp(1 << 20, 48 << 20) as usize
+    };
+    let mut refs: Vec<Ref> = Vec::new();
+    let mut ref_runs: Vec<PathBuf> = Vec::new();
+    let mut flush_refs = |refs: &mut Vec<Ref>, ref_runs: &mut Vec<PathBuf>| -> Result<()> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        refs.sort_unstable_by_key(|r| r.rec);
+        let p = spool.join(format!("ref-{:05}.bin", ref_runs.len()));
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(&p)?);
+        for r in refs.iter() {
+            w.write_all(&r.rec.to_le_bytes())?;
+            w.write_all(&[r.kind])?;
+            w.write_all(&[0u8; 3])?;
+            w.write_all(&r.idx.to_le_bytes())?;
+        }
+        w.flush()?;
+        ref_runs.push(p);
+        refs.clear();
+        Ok(())
+    };
     let mut per_kind = [0u64; KIND_COUNT];
 
     let mut heap: BinaryHeap<Reverse<HeapItem>> = BinaryHeap::new();
@@ -2291,6 +2483,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             post_n += 1;
             let idx = per_kind[cur_kind as usize];
             refs.push(Ref { rec: it.rec, kind: it.kind, idx: idx as u32 });
+            if refs.len() >= ref_run_cap {
+                flush_refs(&mut refs, &mut ref_runs)?;
+            }
         }
         // 注意：refs 里同一个 (rec,kind,key) 只应出现一次，重复键在 post 层已去重
         if let Some(e) = readers[it.src].next()? {
@@ -2325,34 +2520,89 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
 
     // ---- 记录表
-    refs.sort_unstable_by_key(|r| r.rec);
+    // 小库：refs 还在内存里，直接排序写；大库：分批落过盘，多路归并着写。
+    let mut src_refs: Vec<Ref> = {
+        if ref_runs.is_empty() {
+            refs.sort_unstable_by_key(|r| r.rec);
+            std::mem::take(&mut refs)
+        } else {
+            flush_refs(&mut refs, &mut ref_runs)?;
+            Vec::new()
+        }
+    };
+    let _ = &mut src_refs;
+    let mut ref_readers: Vec<RunRefReader> = Vec::new();
+    let mut ref_heap: BinaryHeap<Reverse<(u32, u8, u32, usize)>> = BinaryHeap::new();
+    for (i, p) in ref_runs.iter().enumerate() {
+        let mut r = RunRefReader::new(p)?;
+        if let Some(x) = r.next()? {
+            ref_heap.push(Reverse((x.rec, x.kind, x.idx, i)));
+        }
+        ref_readers.push(r);
+    }
+    let mut ref_i = 0usize;
+    // 取下一批「按记录号最小」的 ref：先清空内存批，再取归并堆
+    macro_rules! take_ref {
+        () => {{
+            if ref_i < src_refs.len() {
+                let v = src_refs[ref_i];
+                ref_i += 1;
+                Some(v)
+            } else if let Some(Reverse((rec, kind, idx, i))) = ref_heap.pop() {
+                if let Some(x) = ref_readers[i].next()? {
+                    ref_heap.push(Reverse((x.rec, x.kind, x.idx, i)));
+                }
+                Some(Ref { rec, kind, idx })
+            } else {
+                None
+            }
+        }};
+    }
     let mut rf = BufWriter::with_capacity(1 << 22, File::create(out.join("refs.dat"))?);
     let mut ri = BufWriter::with_capacity(1 << 16, File::create(out.join("refs.idx"))?);
     let mut off = 0u64;
     let mut edges = 0u64;
-    let mut i = 0usize;
     let mut nrec = 0u64;
     // 记录号也存增量：这样即便记录号有空档（某条记录一个实体都没落下），
     // 读的时候也能凭记录号精确定位，不会再"按组号当记录号"错位。
     let mut prev_rec_w: u32 = 0;
     let mut max_rec: u32 = 0;
-    while i < refs.len() {
-        let rec = refs[i].rec;
-        let mut j = i;
-        while j < refs.len() && refs[j].rec == rec {
-            j += 1;
+    let mut group: Vec<Ref> = Vec::new();
+    let mut look: Option<Ref> = None;
+    loop {
+        let first = match look.take() {
+            Some(v) => Some(v),
+            None => take_ref!(),
+        };
+        let first = match first {
+            Some(v) => v,
+            None => break,
+        };
+        let rec = first.rec;
+        group.clear();
+        group.push(first);
+        loop {
+            match take_ref!() {
+                Some(n) if n.rec == rec => group.push(n),
+                other => {
+                    look = other;
+                    break;
+                }
+            }
         }
-        let n = j - i;
+        let n = group.len();
         if nrec % REF_CKPT as u64 == 0 {
             ri.write_all(&off.to_le_bytes())?;
             ri.write_all(&(rec as u64).to_le_bytes())?;
         }
-        let mut buf = Vec::with_capacity(12 + n * 6);
+        // 头里的条数是 u8：超过 255 个实体就只写前 255 个，否则读侧会对不上、整条记录串位
+        let nw = n.min(255);
+        let mut buf = Vec::with_capacity(12 + nw * 6);
         put_vu(&mut buf, rec.saturating_sub(prev_rec_w) as u64);
         prev_rec_w = rec;
         max_rec = max_rec.max(rec);
-        buf.push(n.min(255) as u8);
-        for r in &refs[i..j] {
+        buf.push(nw as u8);
+        for r in group.iter().take(nw) {
             buf.push(r.kind);
             put_vu(&mut buf, r.idx as u64);
         }
@@ -2361,10 +2611,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         let n64 = n as u64;
         edges += n64 * (n64 - 1) / 2;
         nrec += 1;
-        i = j;
     }
     rf.flush()?;
     ri.flush()?;
+    src_refs.clear();
     if nrec > 0 && (max_rec as u64) + 1 != nrec {
         eprintln!(
             "  ⚠️  记录号不连续：最大记录号 {}，记录数 {}（差 {}）",
@@ -2374,23 +2624,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         );
     }
 
-    // ---- 记录来源表：每条记录 8 字节（文件序号<<32 | 行号）
-    {
-        let mut of = BufWriter::with_capacity(1 << 22, File::create(out.join("orig.dat"))?);
-        let n = (nrec as usize).min(orig.len());
-        let mut buf: Vec<u8> = Vec::with_capacity(8 << 20);
-        for v in orig.iter().take(n) {
-            buf.extend_from_slice(&v.to_le_bytes());
-            if buf.len() >= (8 << 20) {
-                of.write_all(&buf)?;
-                buf.clear();
-            }
-        }
-        of.write_all(&buf)?;
-        of.flush()?;
-        if n as u64 != nrec {
-            eprintln!("  ⚠️  来源表 {} 条记录，记录表 {} 条（来源信息可能不完整）", n, nrec);
-        }
+    // ---- 记录来源表：已经在解析合并时逐条直写（每条 8 字节 = 文件序号<<32 | 行号）
+    orig_w.flush()?;
+    if orig_n != nrec {
+        eprintln!("  ⚠️  来源表 {} 条记录，记录表 {} 条（来源信息可能不完整）", orig_n, nrec);
     }
 
     let manifest = json!({
@@ -3469,6 +3706,8 @@ mod tests {
             job_cache: true,
             job_cache_gb: 16.0,
             rescan: false,
+            mem_gb: 1.0,
+            ref_run_rows: 0,
         })
         .unwrap();
         SegDb::open(&db).unwrap()
@@ -3535,6 +3774,8 @@ mod tests {
             job_cache: true,
             job_cache_gb: 16.0,
             rescan: false,
+            mem_gb: 0.000001,
+            ref_run_rows: 512,
         })
         .unwrap();
         assert_eq!(st.records, 2600);

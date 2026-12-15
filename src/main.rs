@@ -186,6 +186,10 @@ enum Cmd {
         /// 重新遍历输入目录并重做预检（默认断点直接沿用上次的清单，不再扫描/算大小）
         #[arg(long)]
         rescan: bool,
+        /// 「解析好、还没合并」的结果最多占多少内存（GB）；0 = 按物理内存自动（RAM/8，夹在 1–8 GB）。
+        /// 超过就自动把这段结果落盘、腾出内存，避免把整机内存吃穿后 abort
+        #[arg(long, default_value_t = 0.0)]
+        mem_gb: f64,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -585,6 +589,7 @@ fn main() -> Result<()> {
             job_cache,
             job_cache_gb,
             rescan,
+            mem_gb,
         } => {
             let t0 = std::time::Instant::now();
             let st = seg_db::build(&seg_db::BuildOpts {
@@ -601,6 +606,8 @@ fn main() -> Result<()> {
                 job_cache,
                 job_cache_gb,
                 rescan,
+                mem_gb,
+                ref_run_rows: 0,
             })?;
             println!("段已生成：{}（当前代 {}）", db.display(), seg_db::current_stamp(&db));
             println!(
