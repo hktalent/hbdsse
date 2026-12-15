@@ -187,6 +187,7 @@
     <input id="q" autocomplete="yes" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
     <button id="go">查询</button>
     <button id="fit">适配</button>
+    <button id="mode3d" class="tgl" title="切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放">🌐 3D</button>
     <button id="tglLeft" class="tgl" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
     <button id="tglRight" class="tgl" title="显示/隐藏右栏：节点详情（快捷键 ]）">详情 ◨</button>
     <div class="kwrap">
@@ -219,7 +220,8 @@
       带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点；<b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> 是身份证的性别<br>
       单击节点展开下一层，最多 3 层<br>
       <b>Ctrl / ⌘ + 单击</b> 复制节点文本 · <b>Alt + 单击</b> 从视图移除<br>
-      拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦
+      拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦<br>
+      <b>🌐 3D</b>（快捷键 <b>3</b>）切换三维球形视图：拖动旋转、滚轮缩放，点击行为不变
     </div>
   </aside>
 
@@ -446,6 +448,11 @@ const state = {
   drag: null,
   panning: null,
   hover: null,
+  // 三维球形视图：mode='3d' 时用球面坐标；yaw/pitch 是旋转角，zoom 是滚轮缩放
+  mode: '2d',
+  r3: { yaw: 0.55, pitch: -0.30, zoom: 1 },
+  rot: null,          // 3D 里正在拖动旋转
+  sphereGen: -1,      // 球面摆位对应的图版本，图变了就重摆
 };
 
 /* ---------- 画布 ---------- */
@@ -614,17 +621,289 @@ function loop(){
   if (animating) return;
   animating = true;
   const step = () => {
-    if (simLeft > 0){ tick(6); simLeft -= 1; }
+    if (state.mode === '3d'){ draw(); }   // 三维没有力导向要算，只重画（流动虚线要靠它）
+    else if (simLeft > 0){ tick(6); simLeft -= 1; }
     else if (state.drag){ tick(2); }      // 拖动时邻居按弹簧慢慢跟过来
     if (flowEdgeOn()) state.flow = (state.flow + 1.5) % 360;   // 虚线往外流
-    draw();
-    if (simLeft > 0 || state.drag || state.panning || flowEdgeOn()){ requestAnimationFrame(step); }
+    if (state.mode !== '3d') draw();
+    if ((state.mode === '3d' && flowEdgeOn()) || simLeft > 0 || state.drag || state.panning || flowEdgeOn()){ requestAnimationFrame(step); }
     else {
       if (autoFit){ autoFit = false; fitView(); }
       animating = false;
     }
   };
   requestAnimationFrame(step);
+}
+
+/* ---------- 三维球形视图 ----------
+   不是另一套数据：还是同一张图，只是把位置摆到球面上（查询的种子在球心，
+   邻居按层级往外铺），透视投影之后用同一批图标、标签、流动线画出来。
+   拖动旋转、滚轮缩放，点击 / Ctrl+点击 / Alt+点击 / 右键菜单的行为与二维完全一致。 */
+const SHELL = [0.0, 0.72, 0.94, 1.0];        // 层级 → 半径（单位球）
+function shellOf(n){ return SHELL[Math.min(SHELL.length-1, (n.level||0))]; }
+
+/* 确定性伪随机：同一张图每次进来分布一致，方便前后对比 */
+let _r3seed = 0x9e3779b9;
+function r3rand(){ _r3seed = (_r3seed * 1664525 + 1013904223) >>> 0; return _r3seed / 4294967296; }
+
+/* 摆位：先按黄金角均匀铺在球面上，再让相连的节点互相靠拢 */
+function ensureSphere(force){
+  if (!force && state.sphereGen === state.gen) return;
+  state.sphereGen = state.gen;
+  const ns = [...state.nodes.values()].filter(shown);
+  const ga = Math.PI * (3 - Math.sqrt(5));
+  ns.forEach((n, i) => {
+    if (n.s3) return;                        // 已在球上的节点不跳位置
+    const y = 1 - ((i + 0.5) / Math.max(1, ns.length)) * 2;
+    const r = Math.sqrt(Math.max(0, 1 - y*y));
+    const th = ga * i;
+    n.s3 = { x: Math.cos(th)*r, y, z: Math.sin(th)*r };
+  });
+  relaxSphere(ns);
+}
+
+/* 边当弹簧、随机采样当斥力，每轮之后重新归一化 ——
+   归一化本身保证球不会塌成一团，斥力只负责把无关的部分推开。 */
+function relaxSphere(ns){
+  if (ns.length < 2) return;
+  const idx = new Map(ns.map((n,i)=>[n.id,i]));
+  const adj = ns.map(()=>[]);
+  for (const e of state.edges){
+    const i = idx.get(e.source), j = idx.get(e.target);
+    if (i === undefined || j === undefined) continue;
+    adj[i].push(j); adj[j].push(i);
+  }
+  const iters = ns.length > 2500 ? 60 : 160;
+  const samples = Math.min(ns.length - 1, ns.length > 1200 ? 6 : 20);
+  const fx = new Float64Array(ns.length), fy = new Float64Array(ns.length), fz = new Float64Array(ns.length);
+  for (let it = 0; it < iters; it++){
+    fx.fill(0); fy.fill(0); fz.fill(0);
+    for (let i = 0; i < ns.length; i++){
+      const a = ns[i].s3;
+      for (const j of adj[i]){
+        const b = ns[j].s3;
+        fx[i] += (b.x-a.x)*0.020; fy[i] += (b.y-a.y)*0.020; fz[i] += (b.z-a.z)*0.020;
+      }
+      // 斥力：隔着球的对面几乎没有作用，近处要够硬 —— 上限 0.5，避免两个几乎重合的点把力放大到爆
+      for (let k = 0; k < samples; k++){
+        const j = (r3rand()*ns.length)|0;
+        if (j === i) continue;
+        const b = ns[j].s3;
+        const dx = a.x-b.x, dy = a.y-b.y, dz = a.z-b.z;
+        const d2 = dx*dx + dy*dy + dz*dz + 1e-4;
+        const f = Math.min(0.5, 0.050 / d2);
+        fx[i] += dx*f; fy[i] += dy*f; fz[i] += dz*f;
+      }
+      // 切向微扰：纯径向力会让点在球面上原地不动，加一点抖动才能散开
+      fx[i] += (r3rand() - 0.5) * 0.02;
+      fy[i] += (r3rand() - 0.5) * 0.02;
+      fz[i] += (r3rand() - 0.5) * 0.02;
+    }
+    for (let i = 0; i < ns.length; i++){
+      const v = ns[i].s3;
+      const x = v.x + fx[i], y = v.y + fy[i], z = v.z + fz[i];
+      const d = Math.hypot(x, y, z) || 1;
+      v.x = x/d; v.y = y/d; v.z = z/d;
+    }
+  }
+}
+
+/* 三维 → 屏幕：绕 Y 转（左右拖）→ 绕 X 转（上下拖）→ 透视缩放 */
+function rot3(x, y, z){
+  const {yaw, pitch} = state.r3;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const x1 =  x*cy + z*sy;
+  const z1 = -x*sy + z*cy;
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const y1 = y*cp - z1*sp;
+  const z2 = y*sp + z1*cp;
+  return {x: x1, y: y1, z: z2};
+}
+
+function proj3(n){
+  const d = n.s3 || {x:0, y:0, z:1};
+  const sh = shellOf(n);
+  const v = rot3(d.x*sh, d.y*sh, d.z*sh);
+  const R = Math.min(W, H) * 0.40 * state.r3.zoom;
+  const f = 2.8, sc = Math.max(0.62, f / Math.max(0.45, f - v.z));
+  return {x: W/2 + v.x*R*sc, y: H/2 - v.y*R*sc, z: v.z, sc};
+}
+
+/* 球面网格：纬线 + 经线，只做观感，不参与命中判定 */
+function drawSphereGrid(){
+  const R = Math.min(W, H) * 0.40 * state.r3.zoom;
+  const f = 2.8;
+  const put = (x, y, z) => {
+    const v = rot3(x, y, z);
+    const sc = Math.max(0.62, f / Math.max(0.45, f - v.z));
+    return {x: W/2 + v.x*R*sc, y: H/2 - v.y*R*sc};
+  };
+  ctx.save();
+  ctx.lineWidth = 1;
+  for (const lat of [-60, -30, 0, 30, 60]){
+    const la = lat*Math.PI/180, r = Math.cos(la), yy = Math.sin(la);
+    ctx.beginPath();
+    for (let a = 0; a <= 64; a++){
+      const th = a/64*Math.PI*2;
+      const p = put(Math.cos(th)*r, yy, Math.sin(th)*r);
+      a ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y);
+    }
+    ctx.strokeStyle = `rgba(120,160,210,${lat === 0 ? 0.20 : 0.11})`;
+    ctx.stroke();
+  }
+  for (let k = 0; k < 6; k++){
+    const ph = k/6*Math.PI;
+    ctx.beginPath();
+    for (let a = 0; a <= 48; a++){
+      const th = a/48*Math.PI*2;
+      const x = Math.cos(th)*Math.cos(ph), y = Math.sin(th), z = Math.cos(th)*Math.sin(ph);
+      const p = put(x, y, z);
+      a ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y);
+    }
+    ctx.strokeStyle = 'rgba(120,160,210,.09)';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* 命中判定用投影后的屏幕坐标，和肉眼看到的一致 */
+function pick3(px, py){
+  ensureSphere();
+  let best = null, bd = 1e9;
+  for (const n of state.nodes.values()){
+    if (!shown(n)) continue;
+    const p = proj3(n);
+    const r = Math.max(6, radius(n) * Math.min(1.5, p.sc));
+    const d = Math.hypot(p.x - px, p.y - py);
+    if (d < r + 7 && d < bd){ bd = d; best = n; }
+  }
+  return best;
+}
+
+function draw3D(){
+  ensureSphere();
+  ctx.clearRect(0, 0, W, H);
+  drawSphereGrid();
+
+  const hoverNode = state.hover && state.nodes.get(state.hover) || null;
+  const hl = hoverNode ? neighborsOf(hoverNode.id) : null;
+  const hlColor = hoverNode ? ((KIND[hoverNode.kind]||{}).color || '#9ec1e8') : '#9ec1e8';
+
+  const P = new Map(), nodes = [];
+  for (const n of state.nodes.values()){
+    if (!shown(n)) continue;
+    P.set(n.id, proj3(n));
+    nodes.push(n);
+  }
+
+  const flowOn = flowEdgeOn();
+  const es = [];
+  for (const e of state.edges){
+    const a = P.get(e.source), b = P.get(e.target);
+    if (!a || !b) continue;
+    es.push([e, a, b, (a.z + b.z) / 2]);
+  }
+  es.sort((p, q) => p[3] - q[3]);        // 后面的先画
+
+  for (const [e, a, b, zm] of es){
+    const hot = hl && hl.has(e.source) && hl.has(e.target);
+    const w = Math.min(3, 0.6 + Math.log2(1+(e.weight||1))*0.45);
+    const deep = (zm + 1) / 2;                       // 0 远 1 近
+    const fe = flowOn ? flowEdgeEnds(e) : null;
+    let stroke, lw;
+    if (hot){ stroke = tint(hlColor, 0.30 + 0.55*deep); lw = w * 1.7; }
+    else if (hl){ stroke = e.family ? `rgba(255,209,102,${0.05 + 0.10*deep})` : `rgba(120,150,190,${0.04 + 0.08*deep})`; lw = w * 0.9; }
+    else if (fe){ stroke = e.family ? 'rgba(255,209,102,.10)' : 'rgba(120,150,190,.09)'; lw = w * 0.8; }
+    else { stroke = e.family ? `rgba(255,209,102,${0.12 + 0.28*deep})` : `rgba(120,150,190,${0.08 + 0.18*deep})`; lw = w; }
+    ctx.strokeStyle = stroke; ctx.lineWidth = lw;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+
+    // 确定性钻探（手机号/身份证 → 唯一标识）在三维里同样带箭头和流动虚线
+    if (fe){
+      const pa = P.get(fe.from.id), pb = P.get(fe.to.id);
+      if (pa && pb){
+        drawFlowEdge({x: pa.x, y: pa.y, hits: fe.from.hits || 1},
+                     {x: pb.x, y: pb.y, hits: fe.to.hits || 1, kind: fe.to.kind}, w, hot);
+      }
+    }
+  }
+
+  const ordered = nodes.slice().sort((a, b) => P.get(a.id).z - P.get(b.id).z);
+  if (hl && hl.size <= 80){
+    for (const n of ordered){
+      if (!hl.has(n.id)) continue;
+      const p = P.get(n.id);
+      drawHalo(p.x, p.y, radius(n) * Math.min(1.5, p.sc), (KIND[n.kind]||{}).color || '#888', n.id === hoverNode.id);
+    }
+  }
+  for (const n of ordered){
+    const p = P.get(n.id);
+    const deep = (p.z + 1) / 2;
+    const r = radius(n) * Math.min(1.5, p.sc);
+    const glow = !hl ? 0 : (n.id === hoverNode.id ? 2 : (hl.has(n.id) ? 1 : 0));
+    drawIcon(n.kind, p.x, p.y, r, state.selected === n.id, glow, !!hl && !glow,
+             n.kind === 'idcard' ? idSex(n.label) : null, 0.45 + 0.55*deep);
+  }
+
+  // 标签：近侧、种子、选中和悬停的才画，否则整颗球糊成一片文字
+  const boxes = [];
+  const byNear = nodes.slice().sort((a, b) => P.get(b.id).z - P.get(a.id).z);
+  for (const n of byNear){
+    const p = P.get(n.id);
+    const sel = state.selected === n.id;
+    const must = sel || state.hover === n.id || n.id === state.seedId;
+    if (!must && p.z < -0.02) continue;
+    const r = radius(n) * Math.min(1.5, p.sc);
+    ctx.font = (sel ? '600 ' : '') + '11px -apple-system,PingFang SC,sans-serif';
+    const lines = labelLines(n, 11);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    const tw = Math.max.apply(null, lines.map(t => ctx.measureText(t).width));
+    const lh = 13, th = lines.length * lh - 2;
+    let x0 = p.x - tw/2 - 3;
+    x0 = Math.max(6, Math.min(W - tw - 12, x0));
+    const box = [x0, p.y + r*1.05 + 3, tw + 6, th + 2];
+    if (!must && boxes.some(b => !(box[0] > b[0]+b[2] || box[0]+box[2] < b[0] || box[1] > b[1]+b[3] || box[1]+box[3] < b[1]))) continue;
+    boxes.push(box);
+    const deep = (p.z + 1) / 2;
+    const dimLabel = hl && !hl.has(n.id);
+    ctx.fillStyle = `rgba(8,12,18,${0.35 + 0.37*deep})`;
+    ctx.fillRect(box[0], box[1], box[2], box[3]);
+    ctx.fillStyle = sel ? '#ffffff' : '#dbe7f3';
+    ctx.globalAlpha = dimLabel ? 0.45 : 0.55 + 0.45*deep;
+    lines.forEach((t, i) => ctx.fillText(t, box[0] + 3 + tw/2, box[1] + 1 + i*lh));
+    ctx.globalAlpha = 1;
+  }
+
+  // 可展开角标：只给近侧和种子画，远侧那颗球上的角标本来就看不清，只会糊成一片黄点
+  for (const n of ordered){
+    const p = P.get(n.id);
+    const hidden = Math.max(0, (n.deg||0) - (n.childrenShown||0));
+    const nearSide = p.z > -0.10 || n.id === state.seedId || state.selected === n.id;
+    if (nearSide && n.hasMore && (n.level||0) < MAX_LEVEL && hidden >= 2){
+      const r = radius(n) * Math.min(1.5, p.sc);
+      const bx = p.x + r*1.05, by = p.y - r*1.05;
+      ctx.beginPath(); ctx.arc(bx, by, 8, 0, 7);
+      ctx.fillStyle = 'rgba(255,209,102,.92)'; ctx.fill();
+      ctx.fillStyle = '#20160a'; ctx.font = '600 9px sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(hidden > 999 ? '999+' : String(hidden), bx, by + 0.5);
+    }
+  }
+
+  document.getElementById('zoomhud').textContent =
+    `节点 ${nodes.length} · 边 ${es.length} · 三维球 · ${Math.round(state.r3.zoom*100)}%`;
+}
+
+function setMode3D(on){
+  state.mode = on ? '3d' : '2d';
+  state.rot = null;
+  const b = document.getElementById('mode3d');
+  if (b) b.classList.toggle('on', on);
+  closeCtx();
+  if (on) ensureSphere();
+  draw();
+  if (!on) fitView();
+  flash(on ? '三维球形视图：拖动旋转、滚轮缩放，点击行为与二维一致' : '已回到二维视图');
 }
 
 /* ---------- 绘制 ---------- */
@@ -798,12 +1077,13 @@ const EMOJI_FONT = '"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji","Emo
 // 图标的半高（用于标签避让、+N 角标、点击命中）
 function extentOf(kind, r){ return r * 0.98; }
 
-function drawIcon(kind, x, y, r, sel, glow, dim, sex){
+function drawIcon(kind, x, y, r, sel, glow, dim, sex, depth){
   const c = (KIND[kind]||{}).color || '#888';
+  const D = depth === undefined ? 1 : depth;   // 三维视图里按前后调不透明度
   // 直径跟着记录数走，外面留一圈很淡的同色底，密集时也能看出体量差异
   const size = r * 1.62;
   ctx.beginPath(); ctx.arc(x, y, size*0.62, 0, 7);
-  ctx.fillStyle = c; ctx.globalAlpha = sel ? 0.26 : 0.13; ctx.fill(); ctx.globalAlpha = 1;
+  ctx.fillStyle = c; ctx.globalAlpha = (sel ? 0.26 : 0.13) * D; ctx.fill(); ctx.globalAlpha = 1;
   if (sel){
     ctx.beginPath(); ctx.arc(x, y, size*0.62, 0, 7);
     ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.stroke();
@@ -819,7 +1099,7 @@ function drawIcon(kind, x, y, r, sel, glow, dim, sex){
     ctx.stroke();
     ctx.restore();
   }
-  if (dim) ctx.globalAlpha = 0.30;
+  if (dim || D < 1) ctx.globalAlpha = (dim ? 0.30 : 1) * D;
   drawIconArt(kind, x, y, size*1.2);
   ctx.globalAlpha = 1;
   // 身份证右上角挂一个 ♂ / ♀，一眼看出男女（和右下角的 +N 角标错开）
@@ -961,6 +1241,7 @@ function shapeSVG(kind, color, size){
 }
 
 function draw(){
+  if (state.mode === '3d') return draw3D();
   ctx.clearRect(0,0,W,H);
   ctx.save();
   ctx.translate(state.view.x, state.view.y);
@@ -1488,6 +1769,7 @@ function toWorld(px, py){
   return {x:(px - state.view.x)/state.view.k, y:(py - state.view.y)/state.view.k};
 }
 function pick(px, py){
+  if (state.mode === '3d') return pick3(px, py);
   const p = toWorld(px, py);
   let best = null, bd = 1e9;
   for (const n of state.nodes.values()){
@@ -1502,6 +1784,15 @@ function pick(px, py){
 cv.addEventListener('mousedown', ev=>{
   const r = cv.getBoundingClientRect();
   const mx = ev.clientX-r.left, my = ev.clientY-r.top;
+  if (state.mode === '3d'){
+    // 三维里拖的是球本身：按下的位置是不是节点，决定松手后是"选中"还是"只转了一下"
+    const n = pick3(mx, my);
+    state.rot = {x: mx, y: my, yaw: state.r3.yaw, pitch: state.r3.pitch, moved: false, id: n ? n.id : null};
+    state.hover = n ? n.id : null;
+    cv.style.cursor = n ? 'pointer' : 'grabbing';
+    draw();
+    return;
+  }
   const n = pick(mx,my);
   if (n){
     // 拖动：只把被拖的节点钉在光标上，邻居交给弹簧去"拽"——
@@ -1524,6 +1815,31 @@ cv.addEventListener('mousemove', ev=>{
   const r = cv.getBoundingClientRect();
   const mx = ev.clientX-r.left, my = ev.clientY-r.top;
   const tip = document.getElementById('tip');
+  if (state.mode === '3d'){
+    if (state.rot){
+      const dx = mx - state.rot.x, dy = my - state.rot.y;
+      if (!state.rot.moved && Math.hypot(dx, dy) > 3){ state.rot.moved = true; tip.style.display = 'none'; }
+      if (state.rot.moved){
+        state.r3.yaw = state.rot.yaw + dx * 0.008;
+        state.r3.pitch = Math.max(-1.35, Math.min(1.35, state.rot.pitch - dy * 0.008));
+        draw();
+      }
+      return;
+    }
+    const nb = pick3(mx, my);
+    const nextHover = nb ? nb.id : null;
+    if (state.hover !== nextHover){ state.hover = nextHover; draw(); }
+    cv.style.cursor = nb ? 'pointer' : 'grab';
+    if (nb && Date.now() - lastClickAt > 600){
+      tip.style.display = 'block';
+      tip.style.left = Math.min(mx+14, W-300)+'px';
+      tip.style.top = (my+14)+'px';
+      const dk = Object.entries(KIND).find(([k]) => k === nb.kind);
+      tip.innerHTML = `<b style="color:${dk?dk[1].color:'#fff'}">${esc(nb.label)}</b><br>
+        命中 ${fmt(nb.hits)} · 关联 ${fmt(nb.deg)}${nb.hasMore?' · <span style="color:#ffd166">可展开</span>':''}${shapeNote(nb)}`;
+    } else tip.style.display = 'none';
+    return;
+  }
   if (state.drag){
     const n = state.nodes.get(state.drag.id);
     if (n){
@@ -1564,6 +1880,17 @@ cv.addEventListener('mouseleave', ()=>{
 });
 
 addEventListener('mouseup', ev=>{
+  if (state.mode === '3d' && state.rot){
+    const rt = state.rot;
+    state.rot = null;
+    cv.style.cursor = 'grab';
+    if (!rt.moved && rt.id){
+      if (ev.altKey) deleteNode(rt.id);
+      else if (ev.ctrlKey || ev.metaKey) copyNode(state.nodes.get(rt.id));
+      else selectNode(rt.id);
+    }
+    return;
+  }
   if (state.drag){
     const moved = state.drag.moved;
     const id = state.drag.id;
@@ -1817,6 +2144,7 @@ cv.addEventListener('contextmenu', ev=>{
 });
 
 cv.addEventListener('dblclick', ev=>{
+  if (state.mode === '3d') return;      // 三维的视野由拖动/滚轮控制，双击不抢
   const r = cv.getBoundingClientRect();
   const n = pick(ev.clientX-r.left, ev.clientY-r.top);
   if (n){ fitNode(n); }
@@ -1826,6 +2154,12 @@ cv.addEventListener('wheel', ev=>{
   ev.preventDefault();
   const r = cv.getBoundingClientRect();
   const mx = ev.clientX-r.left, my = ev.clientY-r.top;
+  if (state.mode === '3d'){
+    // 三维里滚轮就是缩放这颗球：0.35×（整颗塞进屏）到 4×（钻到球里看细节）
+    state.r3.zoom = Math.max(0.35, Math.min(4, state.r3.zoom * (ev.deltaY < 0 ? 1.12 : 0.89)));
+    draw();
+    return;
+  }
   const before = toWorld(mx,my);
   const k = Math.min(3, Math.max(0.15, state.view.k * (ev.deltaY < 0 ? 1.1 : 0.9)));
   state.view.k = k;
@@ -1836,6 +2170,11 @@ cv.addEventListener('wheel', ev=>{
 }, {passive:false});
 
 function fitView(){
+  if (state.mode === '3d'){
+    state.r3 = { yaw: 0.55, pitch: -0.30, zoom: 1 };
+    draw();
+    return;
+  }
   const ns = [...state.nodes.values()].filter(shown);
   if (!ns.length) return;
   let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
@@ -1939,6 +2278,7 @@ document.addEventListener('keydown', ev=>{
   if (ev.key === 'Escape') { openKinds(false); openInfo(false, false); closeCtx(); return; }
   if (ev.key === 't' || ev.key === 'T') { ev.preventDefault(); openKinds(); }
   if (ev.key === 'i' || ev.key === 'I') { ev.preventDefault(); openInfo(!state.infoPinned, !state.infoPinned); }
+  if (ev.key === '3') { ev.preventDefault(); setMode3D(state.mode !== '3d'); }
 });
 
 function renderLegend(){
@@ -2236,6 +2576,7 @@ async function startApp(){
   document.getElementById('go').onclick = ()=> doSearch(document.getElementById('q').value);
   document.getElementById('q').addEventListener('keydown', e=>{ if (e.key==='Enter') doSearch(e.target.value); });
   document.getElementById('fit').onclick = fitView;
+  document.getElementById('mode3d').onclick = ()=> setMode3D(state.mode !== '3d');
   document.getElementById('tglLeft').onclick = ()=> togglePanel('left');
   document.getElementById('tglRight').onclick = ()=> togglePanel('right');
   addEventListener('keydown', ev=>{

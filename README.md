@@ -120,7 +120,8 @@ What you get on screen, in words:
 - **Per-device parallelism** — files are grouped by `st_dev`; each physical disk gets its
   own worker pool (`--per-disk`), so an SSD and a spinning disk do not fight each other.
 - **3-layer graph API + zero-dependency UI** — one HTML file, hand-written canvas
-  force-directed layout, per-kind colours, collision-free labels, `+N` badges, live stats.
+  force-directed layout, per-kind colours, collision-free labels, `+N` badges, live stats, and a
+  **2D ⇄ 3D toggle** that blows the same graph up into a rotatable, wheel-zoomable sphere.
 - **Operational tooling** — `stats`, `size-scan` (real bytes per table), `compact`
   (reclaim B-tree holes), `bench-kv` (raw engine throughput).
 
@@ -611,6 +612,7 @@ physical device, not globally.
 | **auto-layout** (context menu) | re-solves the whole picture: several force-simulation restarts, then each parent's ring of children is rotated and radius-scaled **as one group**, then a short time-boxed annealing pass that may accept a worse move to escape a local minimum. Nodes are kept at a minimum spacing, so "zero crossings" never comes from stacking dots on top of each other; the best-scoring run wins. It reports the crossings it could not remove |
 | query a **phone or ID number**, at **any depth** | every edge that leaves a *deterministic* node (phone / ID card) towards a *unique* node (another ID card, mobile number, house-number address) gets an **arrowhead plus a flowing dashed line** — purple = ID card, red = phone, cyan = address. Level 1 is drawn, and so is level 2, 3, N: drill phone → ID → another phone → another ID and each hop keeps its own arrow, so the deterministic chain is readable end to end. The far end of the arrow is always the deeper node. Names and postcodes stay plain lines, and a name query never animates |
 | drag empty space / wheel / double-click | pan / zoom / focus |
+| top **`🌐 3D`** button (or press `3`) | turns the same picture into a **three-dimensional sphere**: the seed stays at the centre, its 1-hop neighbours are spread on the inner shell and deeper hops move outward, all drawn in perspective. Drag rotates the ball (yaw left/right, pitch clamped to ±77°), the wheel zooms (35 %–400 %), `适配` / double-click resets the angle. Clicking, `Ctrl+click`, `Alt+click`, 1-hop hover highlighting and the flowing drill-down arrows all behave exactly as in 2D |
 | **tap `Ctrl` twice** | clear everything: canvas, hit list, search box and the `?q=` in the address bar. A tap means down→up under 350 ms with no other key or mouse button in between, and the two taps must be under 450 ms apart — so holding `Ctrl`, `Ctrl+C` and `Ctrl+click` (copy) never clear by accident |
 | expand a level | new children are seeded into the largest free angular gap around their parent, then laid out with the force simulation plus a crossing-reduction pass, so the fan of edges stays readable instead of tangling |
 | `Ctrl/⌘ + click` a node (or a neighbour row in the detail panel) | copy that node's full text to the clipboard — handy for pasting an ID into another tool |
@@ -676,6 +678,29 @@ drawn, even when its own kind is switched off.
 The `+N` badge on a ring node is the number of children still collapsed, so you can tell at a glance
 whether a branch is worth opening. Each click on a node adds exactly one more ring; the hard stop is
 three rings total.
+
+#### Three-dimensional sphere view
+
+The **`🌐 3D`** button (shortcut `3`) swaps the 2D picture for a sphere **in place**: the node you searched
+for always sits at the centre, its 1-hop neighbours are spread on the inner shell (0.72 of the unit radius),
+deeper hops move outward up to the surface (1.0), and the nodes are still tied by their edges as springs —
+plus a randomised repulsion over the surface, then re-normalised back onto the sphere. It is a real sphere,
+not a 2D drawing pasted inside a circle.
+
+| Action | Effect |
+|---|---|
+| drag | rotate: yaw left/right, pitch up/down (clamped to ±77°, it never flips over) |
+| wheel | zoom 35 %–400 %; the HUD reads `三维球 · 112%` |
+| `适配` / double-click | reset the view (yaw 0.55, pitch −0.30, zoom 1) |
+| click / `Ctrl+click` / `Alt+click` / hover | identical to 2D: expand one more level, copy the text, drop the node from the view, light up the 1-hop neighbours |
+| phone / ID drill-down edges | the arrowheads and the flowing dashed line are kept, still pointing away from the root |
+
+Two details that keep a ball readable: labels are drawn only for the near side, the seed, the selected and
+the hovered node, with collision culling — the far side of the sphere would otherwise turn into a smear of
+text — and the `+N` badge follows the same rule. Depth fades distant nodes (alpha 0.45 → 1.0), so it is
+obvious what sits in front. Switching back to 2D keeps the 2D coordinates; the sphere is re-solved only when
+the graph itself changes (search, expand, delete), never on a mode toggle. Everything lives in the single
+`web/index.html`: no 3D library, no network access.
 
 ### HTTP API
 
