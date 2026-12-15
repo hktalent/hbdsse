@@ -843,6 +843,26 @@ v3 修掉了编码，并补了真实偏移表：
 ./target/release/pii-graph serve --db ./data/db4 --web ./web --port 8811
 ```
 
+### 多代并存：`CURRENT` 指谁，serve 就读谁
+
+`<db>/` 下可以同时存在多个 `gen-<ms>/`，但同一时刻只有 `CURRENT` 里写的那一代会被读。
+判据只有一条：**目录里有没有 `manifest.json`** —— 它是构建最后一步才写的，和全套段一起落盘。
+
+- 手工把 `CURRENT` 指到一个没建完的代（只有 `build.json`/`jobs`/`spool`），`serve` 会直接退出：
+  `Error: 不是段目录（缺 manifest.json）: ./data/db4/gen-1797...`
+- 两代之间没有「合并」这回事：实体 ID 就是本代内部的序号，两代的 ID 空间各自独立，
+  要把两份数据合成一份只能把源数据重新跑一遍（`build` 用同样输入 = 断点续跑 + 覆盖式重建）。
+
+查看 / 切换 / 回收：
+
+```bash
+scripts/switch-gen.sh ./data/db4 --status                 # 哪一代建完了、serve 正在读哪一代
+scripts/switch-gen.sh ./data/db4 gen-1797181852298        # 切过去（没建完会拒绝并说明）
+scripts/switch-gen.sh ./data/db4 gen-1797181852298 --gc   # 切过去，并删掉其它代
+```
+
+`build` 成功时会自己原子切换 `CURRENT`，并特意保留切换前那一代方便回滚；`--gc` 就是用来回收那一代的。
+
 ### 全部按文本处理
 
 语料约定只有文本：没有哪一列会被当成数字解释，也没有哪个键会经过浮点。

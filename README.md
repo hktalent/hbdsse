@@ -936,6 +936,29 @@ Upgrading means one rebuild:
 ./target/release/pii-graph serve --db ./data/db4 --web ./web --port 8811
 ```
 
+### Several generations in one database: `CURRENT` decides
+
+A `<db>/` directory may hold several `gen-<ms>/` folders, but only the one named in `CURRENT` is ever
+read. The one test that matters is whether the folder has a `manifest.json` — it is written in the
+last step of a build, together with the full set of segments.
+
+- Pointing `CURRENT` at an unfinished generation (only `build.json` / `jobs` / `spool`) makes `serve`
+  exit immediately: `Error: 不是段目录（缺 manifest.json）: ./data/db4/gen-1797...`
+- There is no "merge two generations" operation, by design: entity ids are indexes local to their own
+  generation, so the two id spaces are unrelated. Combining data means running the sources through
+  `build` again — same input = resume from jobs plus a full rewrite.
+
+Inspect, switch, reclaim:
+
+```bash
+scripts/switch-gen.sh ./data/db4 --status                 # which generation is complete, which one serve reads
+scripts/switch-gen.sh ./data/db4 gen-1797181852298        # switch (refuses an unfinished one)
+scripts/switch-gen.sh ./data/db4 gen-1797181852298 --gc   # switch, then delete every other generation
+```
+
+A successful `build` switches `CURRENT` atomically by itself and deliberately keeps the previous
+generation for rollback; `--gc` is how you reclaim that one.
+
 ### Everything is text
 
 The corpus is text-only by contract — no column is ever interpreted as a number, and no key ever
