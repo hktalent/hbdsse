@@ -21,4 +21,5 @@ calamine = "0.40.0"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# 不要用 panic="abort"：解析器对脏数据用 catch_unwind 兜底（坏一段只跳过这一段），
+# abort 会让那层保护完全失效 —— 一个越界 panic 就带走整轮几小时的构建。

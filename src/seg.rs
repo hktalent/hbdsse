@@ -1846,11 +1846,14 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         }
                     }
                 }
-                // 进度：这个分段已经读+解析完。流式读的字节数在读取时已经报过，这里只补差额
-                let job_len = job.end - job.start;
-                let reported = read_bytes.load(Ordering::Relaxed).min(job_len);
-                prog_ref.bytes_done.fetch_add(job_len - reported, Ordering::Relaxed);
-                prog_ref.jobs_done.fetch_add(1, Ordering::Relaxed);
+                // 进度：这个分段已经读+解析完。流式读的字节数在读取时已经报过，这里只补差额。
+                // 回放的分段在 Prog 初始化时就已经算进去了，再补一次会出现「10/9 段 (114.5%)」。
+                if !replayed {
+                    let job_len = job.end - job.start;
+                    let reported = read_bytes.load(Ordering::Relaxed).min(job_len);
+                    prog_ref.bytes_done.fetch_add(job_len - reported, Ordering::Relaxed);
+                    prog_ref.jobs_done.fetch_add(1, Ordering::Relaxed);
+                }
 
                 // 这个文件的最后一个分段处理完 → 立刻删掉本地副本，给后面的文件腾地方
                 if remain_ref[job.file].fetch_sub(1, Ordering::SeqCst) == 1 {
