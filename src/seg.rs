@@ -513,6 +513,7 @@ fn pick_gen(root: &Path, fresh: &str, sig: u64) -> (String, PathBuf) {
                 found = Some(name);
                 break;
             }
+            eprintln!("  清掉一个作废的临时段 {}（输入或参数变了，没法接着用）", name);
             let _ = fs::remove_dir_all(&p);
         }
     }
@@ -589,6 +590,7 @@ impl RunRefReader {
     }
 }
 
+#[derive(Clone)]
 pub struct BuildOpts {
     pub dir: PathBuf,
     pub inputs: Vec<PathBuf>,
@@ -1547,6 +1549,80 @@ fn ents_bytes(ents: &Vec<Ent>) -> u64 {
         n = n.saturating_add(e.key.len() as u64);
     }
     n
+}
+
+/// 库里已经进过的文件（每个已封段的 manifest 里记着它吃掉了哪些文件）。
+/// 分批导入时用它跳过跑过的批次，重跑同一条命令不会重复导入。
+pub fn imported_files(dir: &Path) -> Result<std::collections::HashSet<PathBuf>> {
+    let mut out: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut gens: Vec<String> = crate::parts::read_parts(dir)?.into_iter().map(|(_, d)| d).collect();
+    if gens.is_empty() {
+        let cur = read_current(dir).unwrap_or_default();
+        if !cur.is_empty() {
+            gens.push(cur);
+        }
+    }
+    for g in gens {
+        let mp = dir.join(&g).join("manifest.json");
+        let Ok(txt) = fs::read_to_string(&mp) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
+        if let Some(arr) = v.get("files").and_then(|x| x.as_array()) {
+            for f in arr {
+                if let Some(x) = f.as_str() {
+                    out.insert(PathBuf::from(x));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 把待导入的文件按体积切批（纯函数，便于单测）。
+/// 单个文件超过上限时它自己一批 —— 文件是解析的最小单位，不能切。
+fn split_by_bytes(items: &[(PathBuf, u64)], part_bytes: u64) -> Vec<(Vec<PathBuf>, u64)> {
+    let cap = part_bytes.max(1);
+    let mut out: Vec<(Vec<PathBuf>, u64)> = Vec::new();
+    let mut cur: Vec<PathBuf> = Vec::new();
+    let mut cur_b = 0u64;
+    for (p, sz) in items {
+        if !cur.is_empty() && cur_b + *sz > cap {
+            out.push((std::mem::take(&mut cur), cur_b));
+            cur_b = 0;
+        }
+        cur.push(p.clone());
+        cur_b += *sz;
+    }
+    if !cur.is_empty() {
+        out.push((cur, cur_b));
+    }
+    out
+}
+
+/// 切批：扫一遍输入 → 去掉已入库的 → 按 `part_bytes` 分组。
+/// 一批 = 一次 build = 一个段，所以跑完一批立刻可查，磁盘峰值只跟一批有关。
+pub fn plan_batches(
+    opts: &BuildOpts,
+    part_bytes: u64,
+    reset: bool,
+) -> Result<Vec<(Vec<PathBuf>, u64)>> {
+    let all = crate::ingest::collect_files(&opts.inputs)?;
+    let done = if reset {
+        std::collections::HashSet::new()
+    } else {
+        imported_files(&opts.dir)?
+    };
+    let mut items: Vec<(PathBuf, u64)> = Vec::with_capacity(all.len());
+    for p in all {
+        if done.contains(&p) {
+            continue;
+        }
+        let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        items.push((p, sz));
+    }
+    if !done.is_empty() {
+        eprintln!("  已入库跳过 {} 个文件（要重导加 --reset）", done.len());
+    }
+    Ok(split_by_bytes(&items, part_bytes))
 }
 
 pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
@@ -3905,6 +3981,31 @@ mod tests {
         let v = precheck(&navicat, Format::Auto, &None).unwrap();
         assert!(v.usable, "Navicat dump 应可解析：{}", v.why);
         assert_eq!(v.rows, 1);
+    }
+
+    #[test]
+    fn batches_split_by_bytes() {
+        let p = |n: &str| PathBuf::from(format!("/tmp/{n}"));
+        // 空输入
+        assert!(split_by_bytes(&[], 10).is_empty());
+        // 10/10/10 切成每批 ≤ 10：三个文件谁也装不下别人
+        let items = vec![(p("a"), 4), (p("b"), 4), (p("c"), 4)];
+        let b = split_by_bytes(&items, 10);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].0.len(), 2);
+        assert_eq!(b[0].1, 8);
+        assert_eq!(b[1].0.len(), 1);
+        // 单个文件超过上限：自己一批，不会被切碎
+        let items = vec![(p("big"), 100), (p("s"), 1)];
+        let b = split_by_bytes(&items, 10);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].0.len(), 1);
+        assert_eq!(b[0].1, 100);
+        // 刚好等于上限时不提前切断（避免每批只有一个文件）
+        let items = vec![(p("x"), 5), (p("y"), 5)];
+        let b = split_by_bytes(&items, 10);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].1, 10);
     }
 
     #[test]

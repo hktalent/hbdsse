@@ -1159,6 +1159,31 @@ Query rules:
 ./target/release/pii-graph parts --db ./data/db4 --drop gen-1797... --yes  # really delete
 ```
 
+### Sealing in batches: `--part-bytes`
+
+One `build` seals exactly one part, and only at the very end: every file parsed, sorted, merged into
+dictionary/postings/refs. For an 800 GB corpus that means no queryable data for many hours, and the
+intermediates are sized for the whole corpus, which is what blows the disk. So `build` splits the input
+by `--part-bytes` (default 32 GB): each batch runs the full pipeline on its own and seals its own part,
+so data becomes queryable batch by batch and the disk peak depends on one batch only.
+
+```
+batching: 27 batches · about 813.2 GB · at most 32.00 GB each (each seals its own part, queryable as soon as it finishes)
+
+===== batch 1/27 · 412 files · 31.8 GB =====
+part written: ./data/db4 (current generation gen-1797...)
+```
+
+Rules:
+
+- **a file is the smallest unit of a batch**; a file larger than the limit becomes a batch of its own
+  (files are never cut, otherwise rows would straddle batches);
+- files already in the database are skipped using the `files` list in each part's `manifest.json`, so
+  re-running the same command is idempotent (`skipped N files already imported`); use `--reset` to
+  re-import;
+- a crash only loses the current batch, and re-running resumes that batch (shared scan and split caches);
+- `--part-bytes 0` restores the old "one part for the whole input" behaviour.
+
 A successful `build` registers its generation as a new part and atomically updates `CURRENT` (kept only for
 readers that still look at `CURRENT`), and removes any `gen-*` directory **not listed in `PARTS`** - leftovers
 from crashed or interrupted builds that nothing can query anyway. `--reset` is the "keep only this one" path:

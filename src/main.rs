@@ -207,6 +207,11 @@ enum Cmd {
         /// 拿过期的表当过滤器会把新放号的真人误杀
         #[arg(long, default_value = "off")]
         phone_segments: String,
+        /// 分批封段的批次上限（GB，可带小数；0 = 不分批，整批封一段）。
+        /// 给大语料用：每批解析完就独立封成一段、登记进 PARTS，马上可查，
+        /// 磁盘峰值只跟一批有关，不用等全量跑完才见到数据
+        #[arg(long, default_value_t = 32.0)]
+        part_bytes: f64,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
     Stop {
@@ -368,6 +373,43 @@ enum UserCmd {
 
 /// 目录里有 CURRENT 就是 build 产出的段库。忘加 --seg 时以前的代码会静默打开
 /// 一个空的 redb 库，Web 上表现为"查什么都是空的"——所以这里按目录自动识别。
+/// 一次 build 的结果摘要（单段 / 分批都走这里）
+fn report_build(db: &std::path::Path, st: &seg_db::BuildStats, t0: std::time::Instant) -> Result<()> {
+    println!("段已生成：{}（当前代 {}）", db.display(), seg_db::current_stamp(db));
+    println!(
+        "  记录 {}  实体 [{}]  边 {}",
+        st.records,
+        st.per_kind.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "),
+        st.edges
+    );
+    println!("  读入 {:.2} GB  耗时 {:.1}s", st.bytes_in as f64 / 1e9, t0.elapsed().as_secs_f64());
+    println!(
+        "  阶段：解析 {:.1}s · 排序+落 run {:.1}s · 归并写段 {:.1}s（{} run）",
+        st.t_parse, st.t_sort, st.t_merge, st.runs
+    );
+    if st.multi_name > 0 || st.multi_id > 0 {
+        println!(
+            "  ⚠️  含 ≥2 个姓名的记录 {} 条，含 ≥2 个身份证的记录 {} 条（多姓名多为家庭成员/经办人；多身份证多为家庭成员或经办人证件）",
+            st.multi_name, st.multi_id
+        );
+    }
+    // 数据在 <db>/<gen-*>/ 里（spool 是排序中间文件，不算）
+    let data_dir = seg_db::data_dir(db);
+    let size: u64 = std::fs::read_dir(&data_dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum();
+    println!(
+        "  落盘 {:.1} MB（{:.3}× 原文）",
+        size as f64 / 1e6,
+        size as f64 / st.bytes_in.max(1) as f64
+    );
+    Ok(())
+}
+
 fn is_seg_dir(dir: &std::path::Path) -> bool {
     dir.join(seg_db::CURRENT).exists() || dir.join(parts::PARTS).exists()
 }
@@ -625,9 +667,9 @@ fn main() -> Result<()> {
             strict,
             copy_threads,
             phone_segments,
+            part_bytes,
         } => {
-            let t0 = std::time::Instant::now();
-            let st = seg_db::build(&seg_db::BuildOpts {
+            let base = seg_db::BuildOpts {
                 dir: db.clone(),
                 inputs: input,
                 format: parse::Format::parse(&format),
@@ -647,46 +689,58 @@ fn main() -> Result<()> {
                 strict: !matches!(strict.as_str(), "off" | "false" | "0" | "no"),
                 copy_threads,
                 phone_segments: matches!(phone_segments.as_str(), "on" | "true" | "1" | "yes"),
-            })?;
-            println!("段已生成：{}（当前代 {}）", db.display(), seg_db::current_stamp(&db));
-            println!(
-                "  记录 {}  实体 [{}]  边 {}",
-                st.records,
-                st.per_kind.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "),
-                st.edges
-            );
-            println!("  读入 {:.2} GB  耗时 {:.1}s", st.bytes_in as f64 / 1e9, t0.elapsed().as_secs_f64());
-            println!(
-                "  阶段：解析 {:.1}s · 排序+落 run {:.1}s · 归并写段 {:.1}s（{} run）",
-                st.t_parse, st.t_sort, st.t_merge, st.runs
-            );
-            if st.multi_name > 0 || st.multi_id > 0 {
+            };
+
+            // 分批封段：一次 build 只封一段，全量 800 GB 要等全部解析完才见到数据，
+            // 而且中间产物按整份算、磁盘顶不住。按 --part-bytes 切批，每批独立走一遍
+            // 「解析 → 排序 → 归并写段 → 登记 PARTS」，跑完一批立刻可查。
+            let pb: u64 = if part_bytes <= 0.0 {
+                0
+            } else {
+                (part_bytes * 1e9).round() as u64
+            };
+            let batches: Vec<(Vec<std::path::PathBuf>, u64)> = if pb == 0 {
+                vec![(base.inputs.clone(), 0)]
+            } else {
+                seg_db::plan_batches(&base, pb, reset)?
+            };
+            if batches.is_empty() {
+                println!("没有待导入的文件：输入都已在这个库里（要重导加 --reset）");
+                return Ok(());
+            }
+            let total = batches.len();
+            if total > 1 {
+                let sum: u64 = batches.iter().map(|(_, b)| *b).sum();
                 println!(
-                    "  ⚠️  含 ≥2 个姓名的记录 {} 条，含 ≥2 个身份证的记录 {} 条（多姓名多为家庭成员/经办人；多身份证多为家庭成员或经办人证件）",
-                    st.multi_name, st.multi_id
+                    "分批封段：共 {} 批 · 约 {} · 每批 ≤ {:.2} GB（每批独立封成一段，跑完即可查）",
+                    total,
+                    stage::human_bytes(sum),
+                    part_bytes
                 );
             }
-            // 数据在 <db>/<gen-*>/ 里（spool 是排序中间文件，不算）
-            let data_dir = seg_db::data_dir(&db);
-            let size: u64 = std::fs::read_dir(&data_dir)?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_file())
-                .filter_map(|e| e.metadata().ok())
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
-                .sum();
-            println!(
-                "  落盘 {:.1} MB（{:.3}× 原文）",
-                size as f64 / 1e6,
-                size as f64 / st.bytes_in.max(1) as f64
-            );
-            if reset {
-                // 新代已经写好并切换过去了，这时候删旧代才安全。
-                // --reset 的语义是"全库只剩这一份"，所以段清单也重来：只留第 0 段。
-                let freed = seg_db::purge_old_gens(&db)?;
-                let _ = std::fs::remove_file(db.join(parts::PARTS));
-                let _ = parts::register_part(&db, &seg_db::current_stamp(&db), 0);
-                println!("  --reset：已删除旧代与遗留文件，释放 {:.1} MB", freed as f64 / 1e6);
+            for (i, (files, bytes)) in batches.iter().enumerate() {
+                let mut o = base.clone();
+                o.inputs = files.clone();
+                if total > 1 {
+                    eprintln!(
+                        "\n===== 第 {}/{} 批 · {} 个文件 · {} =====",
+                        i + 1,
+                        total,
+                        files.len(),
+                        stage::human_bytes(*bytes)
+                    );
+                }
+                let t0 = std::time::Instant::now();
+                let st = seg_db::build(&o)?;
+                report_build(&db, &st, t0)?;
+                // --reset 的语义是"全库只剩这一份"：只在第一批之后清理一次，
+                // 否则后面的批次会把前面刚封的段全删掉
+                if reset && i == 0 {
+                    let freed = seg_db::purge_old_gens(&db)?;
+                    let _ = std::fs::remove_file(db.join(parts::PARTS));
+                    let _ = parts::register_part(&db, &seg_db::current_stamp(&db), 0);
+                    println!("  --reset：已删除旧代与遗留文件，释放 {:.1} MB", freed as f64 / 1e6);
+                }
             }
         }
         Cmd::Audit { db, q, records, ents } => {
