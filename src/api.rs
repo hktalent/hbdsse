@@ -24,12 +24,30 @@ use crate::graph::{self, hex, unhex};
 use crate::model::Kind;
 use crate::store::GraphStore;
 
+/// 热加载状态：让「web 用的是不是磁盘上最新的段清单」变成可见的事实，而不是靠猜
+#[derive(Default, Clone)]
+pub struct HotInfo {
+    /// 是否开了热加载（--no-reload 时 false）
+    pub enabled: bool,
+    /// 已装载的段数与记录数
+    pub parts: usize,
+    pub records: u64,
+    /// 装载完成的 Unix 秒
+    pub loaded_at: u64,
+    /// 磁盘上的段清单已经比内存里新（正在装载或装载失败）
+    pub pending: bool,
+    /// 最近一次装载失败的原因，成功后清空
+    pub error: Option<String>,
+}
+
 pub struct AppState {
     /// 可热切换：build 换代后，后台线程直接换掉这里面的 Arc，旧文件句柄自然退役
     pub store: Arc<std::sync::RwLock<Arc<dyn GraphStore>>>,
     pub auth: Arc<AuthStore>,
     /// 反爆破 / 黑名单（<db>.guard.json）
     pub guard: Arc<Guard>,
+    /// 热加载进度（只读展示）
+    pub hot: Arc<std::sync::Mutex<HotInfo>>,
 }
 
 pub async fn serve(
@@ -39,8 +57,9 @@ pub async fn serve(
     port: u16,
     auth: Arc<AuthStore>,
     guard: Arc<Guard>,
+    hot: Arc<std::sync::Mutex<HotInfo>>,
 ) -> Result<()> {
-    let state = Arc::new(AppState { store, auth, guard });
+    let state = Arc::new(AppState { store, auth, guard, hot });
 
     let index = web_dir.join("index.html");
     let static_srv = ServeDir::new(&web_dir).not_found_service(ServeFile::new(index));
@@ -416,9 +435,28 @@ async fn stats(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
         // 普通帐号看不到全库规模，只回自己的授权号码
         return Json(json!({"restricted": true, "allow": sess.allow})).into_response();
     }
+    let hot = st.hot.lock().map(|h| h.clone()).unwrap_or_default();
     let s = st.store.read().unwrap().clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     match tokio::task::spawn_blocking(move || s.stats()).await {
-        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Ok(mut v)) => {
+            if let Some(o) = v.as_object_mut() {
+                o.insert(
+                    "reload".into(),
+                    json!({
+                        "on": hot.enabled,
+                        "parts": hot.parts,
+                        "loaded_ago": now.saturating_sub(hot.loaded_at),
+                        "pending": hot.pending,
+                        "error": hot.error,
+                    }),
+                );
+            }
+            Json(v).into_response()
+        }
         Ok(Err(e)) => err(e),
         Err(e) => err(anyhow::anyhow!(e)),
     }

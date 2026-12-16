@@ -571,8 +571,12 @@ fn main() -> Result<()> {
             let auth = std::sync::Arc::new(auth_store);
             // --seg 可以忘，但打开哪个库不能猜错：目录里有 CURRENT 就是段库
             let use_seg = seg || is_seg_dir(&db);
+            let mut init_parts = 0usize;
+            let mut init_records = 0u64;
             let inner: std::sync::Arc<dyn store::GraphStore> = if use_seg {
                 let s = parts::PartsDb::open(&db)?;
+                init_parts = s.parts.len();
+                init_records = s.records;
                 eprintln!(
                     "数据源：段拼装（{} 段 · {} 条记录 · 实体 {:?}）",
                     s.parts.len(),
@@ -591,9 +595,21 @@ fn main() -> Result<()> {
             let st = std::sync::Arc::new(std::sync::RwLock::new(inner));
             // v2 段是不可变的：build 换个代（gen-xxx）再原子改 CURRENT，这里 2 秒内跟上。
             // 于是「边导入边提供查询」不需要停机，也不会读到写了一半的数据。
+            let hot_info = std::sync::Arc::new(std::sync::Mutex::new(api::HotInfo {
+                enabled: use_seg && !no_reload,
+                parts: init_parts,
+                records: init_records,
+                loaded_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                pending: false,
+                error: None,
+            }));
             if use_seg && !no_reload {
                 let hot = st.clone();
                 let root = db.clone();
+                let hot_note = hot_info.clone();
                 std::thread::spawn(move || {
                     let mut cur = parts::parts_stamp(&root);
                     eprintln!("热加载：监视 {}（{} 段）", root.display(), if cur.is_empty() { "扁平布局".to_string() } else { cur.clone() });
@@ -603,6 +619,9 @@ fn main() -> Result<()> {
                         if now == cur {
                             continue;
                         }
+                        if let Ok(mut h) = hot_note.lock() {
+                            h.pending = true;
+                        }
                         match parts::PartsDb::open(&root) {
                             Ok(s) => {
                                 let (n, rec, ents) = (s.parts.len(), s.records, s.per_kind);
@@ -611,9 +630,25 @@ fn main() -> Result<()> {
                                     "已切到新段清单：{} 段 / {} 条记录 / 实体 {:?}",
                                     n, rec, ents
                                 );
+                                if let Ok(mut h) = hot_note.lock() {
+                                    h.parts = n;
+                                    h.records = rec;
+                                    h.loaded_at = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0);
+                                    h.pending = false;
+                                    h.error = None;
+                                }
                                 cur = now;
                             }
-                            Err(e) => eprintln!("新段清单装载失败，继续用旧的：{e}"),
+                            Err(e) => {
+                                eprintln!("新段清单装载失败，继续用旧的：{e}");
+                                if let Ok(mut h) = hot_note.lock() {
+                                    h.error = Some(e.to_string());
+                                    h.pending = true;
+                                }
+                            }
                         }
                     }
                 });
@@ -646,7 +681,7 @@ fn main() -> Result<()> {
                 guard_store.path().display()
             );
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            rt.block_on(api::serve(st, db.clone(), web, port, auth, guard_store))?;
+            rt.block_on(api::serve(st, db.clone(), web, port, auth, guard_store, hot_info.clone()))?;
         }
         Cmd::Build {
             db,

@@ -1191,6 +1191,11 @@ Rules:
   re-running the same command is idempotent (`skipped N files already imported`); use `--reset` to
   re-import;
 - a crash only loses the current batch, and re-running resumes that batch (shared scan and split caches);
+- **no restart after a part is sealed**: `serve` compares the part manifest every 2 seconds and swaps the
+  in-memory store when it changes (in-flight queries finish on the old snapshot), so the counters in the page
+  refresh themselves and are followed by `N parts in sync`; while loading it shows `loading new part...`, and a
+  failed load shows `part load failed, serving older data` with the error - never a silent stale view.
+  Pass `--no-reload` to disable;
 - `--part-bytes 0` restores the old "one part for the whole input" behaviour.
 
 A successful `build` registers its generation as a new part and atomically updates `CURRENT` (kept only for

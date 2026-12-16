@@ -33,13 +33,6 @@
   #q{flex:1 1 auto;width:100%;min-width:0;height:32px;border-radius:8px;border:1px solid var(--line);
     background:#0a1018;color:var(--fg);padding:0 12px;outline:none}
   #q:focus{border-color:#2f6fbf;box-shadow:0 0 0 3px #2f6fbf22}
-  /* 历史下拉：贴在输入框正下方，left/right 都对齐，宽度天然等于输入框 */
-  .qdrop{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:60;max-height:280px;overflow:auto;
-    padding:5px;background:#0e1420f7;border:1px solid var(--line);border-radius:10px;
-    box-shadow:0 12px 32px #0008;backdrop-filter:saturate(150%) blur(10px);-webkit-backdrop-filter:saturate(150%) blur(10px)}
-  .qdrop .qi{padding:6px 9px;border-radius:7px;cursor:pointer;color:#cfe0f2;font-size:13px;
-    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
-  .qdrop .qi:hover{background:#1b2f4d;color:#eaf4ff}
   button{background:#182234;color:var(--fg);border:1px solid var(--line);border-radius:8px;
     padding:6px 12px;cursor:pointer}
   button:hover{background:#1f2c42}
@@ -92,12 +85,31 @@
   .k.off{opacity:.42}
   .k .t{letter-spacing:0}
   .k.strict{color:#ffd166}
+  /* 顶栏瘦身：类型 / 筛选只留图标 + 计数，文字标签收起（悬停有说明） */
+  #kindsLabel,#filterLabel{display:none}
+  /* 顶栏“菜单”下拉：适配 / 三维 / 左右栏 / 语言都收进来，避免一排按钮 */
+  .navpop{left:auto;right:0;width:196px;padding:6px;display:flex;flex-direction:column;gap:2px}
+  .navpop[hidden]{display:none}
+  .navpop .navitem{display:flex;align-items:center;gap:8px;width:100%;text-align:left;
+    padding:8px 10px;border:0;border-radius:7px;background:transparent;color:#cfe0f2;font-size:13px}
+  .navpop .navitem:hover{background:#1b2f4d;color:#eaf4ff}
+  .navpop .navitem.on{background:#1b2f4d;color:#dbeaff}
+  .navpop .navsep{height:1px;margin:4px 6px;background:var(--line)}
   .k.strict.on{background:#22190a;border-color:#5a4213;color:#ffd166}
   @media (max-width:1599px){.k .t{display:none}}
-  /* 输入框历史：datalist 负责下拉，这个按钮只负责清空 */
-  #histClear{padding:6px 9px;font-size:12px;color:#9fb3c8}
-  #histClear:disabled{opacity:.4;cursor:not-allowed}
-  #histClear:not(:disabled):hover{color:#ffd7dd;border-color:#5a4213;background:#22190a}
+  /* 筛选面板：性别 chip + 最大年龄下拉，与「类型」面板同款弹层 */
+  .frow{display:flex;align-items:center;gap:8px;margin:6px 0}
+  .flab{flex:0 0 56px;font-size:12px;color:var(--dim)}
+  .fchips{display:flex;gap:6px;flex-wrap:wrap}
+  .fsel{flex:1 1 auto;min-width:0;height:28px;border-radius:7px;border:1px solid var(--line);
+    background:#0a1018;color:var(--fg);padding:0 8px;outline:none;font:inherit}
+  .fsel:focus{border-color:#2f6fbf}
+  #filterN.on-badge{color:#ffd166;font-weight:600}
+  button.tgl.active{border-color:#5a4213;color:#ffd166;background:#22190a}
+  /* 筛选面板悬停展开：用一块透明桥接垫住按钮与弹层之间的缝，
+     鼠标从按钮挪到面板时不会先触发 mouseleave 把面板关掉 */
+  #filterWrap{position:relative}
+  #filterPop::before{content:'';position:absolute;left:0;right:0;top:-10px;height:10px}
   #left{grid-column:1;grid-row:1}
   #stage{grid-column:2;grid-row:1}
   #right{grid-column:3;grid-row:1}
@@ -196,28 +208,60 @@
 <div id="app">
   <header>
     <div class="brand">HBD<span>SSE</span></div>
+    <div class="kwrap" id="filterWrap">
+      <button id="filterBtn" class="tgl" title="按性别 / 最大年龄筛选钻探结果（快捷键 f）">🎚 <span id="filterLabel">筛选</span> <span id="filterN"></span></button>
+      <div class="pop" id="filterPop" hidden>
+        <div class="pop-h"><span id="filterTitle">筛选条件</span><button id="filterX" title="关闭">×</button></div>
+        <div class="frow"><span class="flab" id="sexLab">性别</span>
+          <div class="fchips" id="sexChips">
+            <button class="k on" data-sex="">不限</button>
+            <button class="k" data-sex="male">♂ 男</button>
+            <button class="k" data-sex="female">♀ 女</button>
+          </div>
+        </div>
+        <div class="frow"><span class="flab" id="ageLab">最大年龄</span>
+          <select id="maxAgeSel" class="fsel" title="只保留年龄不超过该值的人（按身份证生日算）">
+            <option value="">不限</option>
+            <option value="18">≤ 18</option><option value="20">≤ 20</option><option value="22">≤ 22</option>
+            <option value="25">≤ 25</option><option value="28">≤ 28</option><option value="30">≤ 30</option>
+            <option value="35">≤ 35</option><option value="40">≤ 40</option><option value="45">≤ 45</option>
+            <option value="50">≤ 50</option><option value="55">≤ 55</option><option value="60">≤ 60</option>
+            <option value="65">≤ 65</option><option value="70">≤ 70</option><option value="75">≤ 75</option>
+            <option value="80">≤ 80</option>
+          </select>
+          <button class="k" id="filterReset" title="清空性别与年龄筛选">重置</button>
+        </div>
+        <div class="pop-f" id="filterNote">只作用于展开出来的节点：性别 / 年龄按身份证号自动判定，不满足的人不上图；种子节点与还没判出性别的节点不受影响。</div>
+      </div>
+    </div>
     <div class="qwrap">
       <input id="q" name="q" autocomplete="off" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
-      <div class="qdrop" id="qhist" hidden></div>
     </div>
     <button id="go">查询</button>
-    <button id="histClear" title="清除输入框里保留的查询历史（仅本机浏览器）" disabled>清除历史</button>
-    <button id="fit">适配</button>
-    <button id="mode3d" class="tgl" title="切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放">🌐 3D</button>
-    <button id="tglLeft" class="tgl" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
-    <button id="tglRight" class="tgl" title="显示/隐藏右栏：节点详情（快捷键 ]）">详情 ◨</button>
     <div class="kwrap">
-      <button id="kindsBtn" class="tgl" title="选择显示哪些类型（快捷键 t）">🏷 类型 <span id="kindsN">4</span></button>
+      <button id="kindsBtn" class="tgl" title="选择显示哪些类型（快捷键 t）">🏷 <span id="kindsLabel">类型</span> <span id="kindsN">4</span></button>
       <div class="pop" id="kindsPop" hidden>
-        <div class="pop-h">显示哪些类型<button id="kindsX" title="关闭">×</button></div>
+        <div class="pop-h"><span id="kindsTitle">显示哪些类型</span><button id="kindsX" title="关闭">×</button></div>
         <div class="kinds" id="kinds"></div>
-        <div class="pop-f">查到的节点永远显示。<b>电话只画手机号</b>（座机、400/800 不画）；<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。</div>
+        <div class="pop-f" id="kindsNote">查到的节点永远显示。<b>电话只画手机号</b>（座机、400/800 不画）；<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。</div>
+      </div>
+    </div>
+    <div class="kwrap" id="navWrap">
+      <button id="navBtn" class="tgl" title="视图、栏位与语言选项">☰ <span id="navLabel">菜单</span></button>
+      <div class="pop navpop" id="navPop" hidden>
+        <button id="fit" class="navitem">适配</button>
+        <button id="mode3d" class="navitem" title="切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放">🌐 3D</button>
+        <div class="navsep"></div>
+        <button id="tglLeft" class="navitem" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
+        <button id="tglRight" class="navitem" title="显示/隐藏右栏：节点详情（快捷键 ]）">详情 ◨</button>
+        <div class="navsep"></div>
+        <button id="langBtn" class="navitem" title="切换语言 / Switch language">EN</button>
       </div>
     </div>
     <div class="iwrap" id="iwrap">
       <button class="ibtn" id="iBtn" title="库的规模与各类型数量" aria-label="库概况">i</button>
       <div class="ipop" id="iPop" hidden>
-        <div class="pop-h">库概况<button id="iX" title="关闭">×</button></div>
+        <div class="pop-h"><span id="infoTitle">库概况</span><button id="iX" title="关闭">×</button></div>
         <div class="stats" id="stats">加载中…</div>
       </div>
     </div>
@@ -225,18 +269,17 @@
   </header>
 
   <aside id="left">
-    <div class="sec">命中实体</div>
+    <div class="sec" id="leftHitsSec">命中实体</div>
     <div id="hits"><div style="color:var(--dim)">输入关键词开始</div></div>
-    <div class="sec">图例（点击可隐藏）</div>
+    <div class="sec" id="leftLegendSec">图例（点击可隐藏）</div>
     <div class="legend" id="legend"></div>
-    <div class="sec">读图方式</div>
-    <div style="color:var(--dim);line-height:1.7">
+    <div class="sec" id="leftHowSec">读图方式</div>
+    <div style="color:var(--dim);line-height:1.7" id="howText">
       图标区分类别：<b>💙</b>姓名 · <b>🆔</b>身份证 · <b>☎️</b>电话 · <b>🏠</b>地址 · <b>✉️</b>邮编 · <b>⛄</b>经办人<br>
       节点标签后是<b>统计数</b>（人数 / 关联数）<br>
       带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点；<b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> 是身份证的性别<br>
       单击节点展开下一层，最多 3 层<br>
-      查出来的<b>手机号 / 身份证</b>若足够唯一（记录数 ≤ 5），会自动一层层往下钻<br>
-      带<b style="color:#7fd4ff">光粒</b>的连线表示钻探方向：从查询主节点出发，遇到唯一号码就继续往它下面流<br>
+      带<b style="color:#7fd4ff">光粒</b>的连线标出向唯一号码（手机号 / 身份证 / 门牌地址）的钻探方向<br>
       <b>Ctrl / ⌘ + 单击</b> 复制节点文本 · <b>Alt + 单击</b> 从视图移除<br>
       拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦<br>
       <b>🌐 3D</b>（快捷键 <b>3</b>）切换三维球形视图：拖动旋转、滚轮缩放，点击行为不变
@@ -253,7 +296,7 @@
   </div>
 
   <aside id="right">
-    <div class="sec">节点详情</div>
+    <div class="sec" id="rightSec">节点详情</div>
     <div id="detail"><div style="color:var(--dim)">点一个节点看它的统计与邻居</div></div>
   </aside>
 </div>
@@ -266,27 +309,30 @@
 <!-- 登录遮罩：未登录时只显示这里，查询接口在服务端也会返回 401 -->
 <div id="loginMask" class="mask" hidden>
   <form class="login-card" id="loginForm">
-    <h2>HBDSSE · 登录</h2>
-    <p>仅可查询管理员授权的身份证 / 手机号</p>
-    <div class="field"><label for="lgUser">帐号</label>
+    <h2 id="lgTitle">HBDSSE · 登录</h2>
+    <p id="lgSub">仅可查询管理员授权的身份证 / 手机号</p>
+    <div class="field"><label for="lgUser" id="lgUserLab">帐号</label>
       <input id="lgUser" autocomplete="username" required /></div>
-    <div class="field"><label for="lgPass">密码</label>
+    <div class="field"><label for="lgPass" id="lgPassLab">密码</label>
       <input id="lgPass" type="password" autocomplete="current-password" required /></div>
     <div class="err" id="lgErr"></div>
-    <button class="btn-primary" type="submit">登录</button>
+    <button class="btn-primary" type="submit" id="lgBtn">登录</button>
+    <div style="text-align:center;margin-top:10px">
+      <button type="button" id="lgLang" style="background:none;border:0;color:var(--dim);cursor:pointer;font-size:12px;text-decoration:underline">English</button>
+    </div>
   </form>
 </div>
 
 <!-- 管理员：帐号管理 -->
 <div id="usersMask" class="mask" hidden>
   <div class="panel-card">
-    <div class="panel-head"><b>帐号管理</b><button id="usersClose" title="关闭">×</button></div>
+    <div class="panel-head"><b id="usersTitle">帐号管理</b><button id="usersClose" title="关闭">×</button></div>
     <div class="panel-body">
       <form class="adduser" id="addUserForm">
         <input id="nuName" placeholder="新帐号名" autocomplete="off" required />
         <input id="nuPass" type="password" placeholder="密码（至少 6 位）" autocomplete="new-password" required />
         <input id="nuAllow" style="flex:1;min-width:300px" placeholder="允许查询的号码：身份证 / 手机号，逗号分隔" autocomplete="off" required />
-        <button type="submit">添加帐号</button>
+        <button type="submit" id="addUserBtn">添加帐号</button>
       </form>
       <div class="err" id="usersErr"></div>
       <div id="usersList"></div>
@@ -297,7 +343,7 @@
 <!-- 管理员：安全中心（IP 黑名单 / 解封） -->
 <div id="secMask" class="mask" hidden>
   <div class="panel-card">
-    <div class="panel-head"><b>🛡 安全中心 · IP 黑名单</b><button id="secClose" title="关闭">×</button></div>
+    <div class="panel-head"><b id="secTitle">🛡 安全中心 · IP 黑名单</b><button id="secClose" title="关闭">×</button></div>
     <div class="panel-body">
       <div class="sec-hint" id="secYou">当前访问 IP：读取中…</div>
       <div class="sec-policy" id="secPolicy"></div>
@@ -305,11 +351,11 @@
         <input id="sbIp" placeholder="要封禁的 IP（v4 / v6）" autocomplete="off" required />
         <input id="sbDays" type="number" min="0" max="3650" value="30" title="天数，0 = 永久" style="width:110px" />
         <input id="sbReason" style="flex:1;min-width:220px" placeholder="原因（可留空）" autocomplete="off" />
-        <button type="submit">拉黑</button>
+        <button type="submit" id="secBlockBtn">拉黑</button>
       </form>
       <div class="err" id="secErr"></div>
       <div id="secList">加载中…</div>
-      <div class="sec-hint" style="margin-top:12px">
+      <div class="sec-hint" style="margin-top:12px" id="secRules">
         规则：同一 IP 连续输错密码 <b id="secMaxFail">3</b> 次封 <b id="secFailDays">7</b> 天；
         命中注入 / 扫描器 / 目录探测等攻击特征立即拉黑（<b id="secAttackDays">30</b>）；
         回环地址永不封禁。解封后失败计数一起清零，管理员可通过此处「解封」放行。
@@ -327,6 +373,168 @@ const KIND = {
   postal:  {color:'#8892a6', label:'邮编'},
   agent:   {color:'#ff6b8b', label:'经办人'},
 };
+
+/* ===== 中英双语：菜单与界面文案 =====
+   LANG 存在 localStorage(pii.lang)，applyI18n() 负责把静态文案刷成当前语言并重绘依赖语言的动态块
+   （类型弹层、图例、用户框）；右键菜单等按需构建的直接用 t() 取词。 */
+const LANG_KEY = 'pii.lang';
+let LANG = 'zh';
+const KIND_EN = { name:'Name', phone:'Phone', idcard:'ID Card', address:'Address', postal:'Postal', agent:'Agent' };
+const I18N = {
+  zh: {
+    'go':'查询', 'fit':'适配', 'left':'◧ 命中', 'right':'详情 ◨',
+    'filter':'筛选', 'kinds':'类型', 'menu':'菜单', 'langSwitch':'EN',
+    't.filter':'按性别 / 最大年龄筛选钻探结果（快捷键 f）',
+    't.kinds':'选择显示哪些类型（快捷键 t）',
+    't.menu':'视图、栏位与语言选项',
+    't.mode3d':'切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放',
+    't.left':'显示/隐藏左栏：命中、图例（快捷键 [）',
+    't.right':'显示/隐藏右栏：节点详情（快捷键 ]）',
+    't.info':'库的规模与各类型数量', 't.lang':'切换语言 / Switch language',
+    'info.title':'库概况', 'info.loading':'加载中…',
+    'filter.title':'筛选条件', 'sex':'性别', 'age':'最大年龄', 'any':'不限', 'male':'♂ 男', 'female':'♀ 女', 'reset':'重置',
+    'filter.note':'只作用于展开出来的节点：性别 / 年龄按身份证号自动判定，不满足的人不上图；种子节点与还没判出性别的节点不受影响。',
+    't.maxAge':'只保留年龄不超过该值的人（按身份证生日算）',
+    'kinds.title':'显示哪些类型', 'strict':'± 位数',
+    'kinds.note':'查到的节点永远显示。<b>电话只画手机号</b>（座机、400/800 不画）；<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。',
+    'sec.hits':'命中实体', 'sec.legend':'图例（点击可隐藏）', 'sec.how':'读图方式', 'sec.detail':'节点详情',
+    'hits.empty':'输入关键词开始', 'detail.empty':'点一个节点看它的统计与邻居',
+    'q.placeholder':'搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）',
+    'hint.initial':'<b>输入「赵六」试试</b>同名多少人、关联哪些电话/地址/身份证，再逐层点开',
+    'how':'图标区分类别：<b>💙</b>姓名 · <b>🆔</b>身份证 · <b>☎️</b>电话 · <b>🏠</b>地址 · <b>✉️</b>邮编 · <b>⛄</b>经办人<br>节点标签后是<b>统计数</b>（人数 / 关联数）<br>带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点；<b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> 是身份证的性别<br>单击节点展开下一层，最多 3 层<br>带<b style="color:#7fd4ff">光粒</b>的连线标出向唯一号码（手机号 / 身份证 / 门牌地址）的钻探方向<br><b>Ctrl / ⌘ + 单击</b> 复制节点文本 · <b>Alt + 单击</b> 从视图移除<br>拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦<br><b>🌐 3D</b>（快捷键 <b>3</b>）切换三维球形视图：拖动旋转、滚轮缩放，点击行为不变',
+    'ctx.layout':'自动布局（减少交叉）', 'ctx.fit':'适配视图', 'ctx.fitKey':'双击空白',
+    'ctx.saveimg':'保存图片（并复制到剪贴板）', 'ctx.savesvg':'保存 SVG（可拖拽节点）',
+    'ctx.copy':'复制文本', 'ctx.copyKey':'⌘/Ctrl+点击', 'ctx.fold':'收起只连着它的子节点', 'ctx.expand':'展开下一层',
+    'ctx.remove':'从视图移除', 'ctx.removeKey':'Alt+点击',
+    'f.savedImg':'已保存图片并复制到剪贴板', 'f.savedImgNoClip':'已保存图片（浏览器不允许复制图片，可手动从下载文件取用）',
+    'f.savedSvg':'已保存 SVG（用浏览器打开可拖动节点）', 'f.svg3d':'三维视图暂不支持导出 SVG，请切回二维再试',
+    'f.noPic':'当前没有可导出的画面', 'f.noSvg':'当前没有可导出的节点', 'f.exportFail':'导出图片失败',
+    'f.level':'已到第 3 层，不再展开', 'f.expanded':'该节点已展开完毕',
+    'f.copied':'已复制', 'f.copyFail':'复制失败：',
+    'lg.title':'HBDSSE · 登录', 'lg.sub':'仅可查询管理员授权的身份证 / 手机号', 'lg.user':'帐号', 'lg.pass':'密码', 'lg.btn':'登录',
+    'u.admin':'管理员', 'u.allow':'授权 {n} 个号码', 'u.users':'帐号', 'u.security':'🛡 安全', 'u.logout':'退出',
+    'toast.empty':'没有命中「{kw}」换个写法试试：姓名用全名，电话用 11 位，身份证 18 位',
+    'toast.undrawable':'「{kw}」画不出来',
+  },
+  en: {
+    'go':'Search', 'fit':'Fit', 'left':'◧ Hits', 'right':'Details ◨',
+    'filter':'Filter', 'kinds':'Types', 'menu':'Menu', 'langSwitch':'中',
+    't.filter':'Filter drill-down results by sex / max age (shortcut f)',
+    't.kinds':'Choose which types to show (shortcut t)',
+    't.menu':'View, panels and language',
+    't.mode3d':'Toggle 3D sphere view (key 3): drag to rotate, wheel to zoom',
+    't.left':'Show/hide left panel: hits, legend ([)',
+    't.right':'Show/hide right panel: details (])',
+    't.info':'Database size and counts by type', 't.lang':'切换语言 / Switch language',
+    'info.title':'Overview', 'info.loading':'Loading…',
+    'filter.title':'Filters', 'sex':'Sex', 'age':'Max age', 'any':'Any', 'male':'♂ Male', 'female':'♀ Female', 'reset':'Reset',
+    'filter.note':'Applies only to expanded nodes: sex / age are derived from the ID number; non-matching people are hidden. The seed node and nodes without a determinable sex are unaffected.',
+    't.maxAge':'Keep only people at or under this age (from ID birth date)',
+    'kinds.title':'Types to show', 'strict':'± length',
+    'kinds.note':'Matched nodes are always shown. <b>Only mobile numbers are drawn</b> (landlines, 400/800 excluded); <b>± length</b> filters out serial/placeholder numbers and implausible ID ages.',
+    'sec.hits':'Hit entities', 'sec.legend':'Legend (click to hide)', 'sec.how':'How to read', 'sec.detail':'Node details',
+    'hits.empty':'Type a keyword to start', 'detail.empty':'Click a node to see its stats and neighbors',
+    'q.placeholder':'Search name / phone / ID / address, press Enter (e.g. 赵六)',
+    'hint.initial':'<b>Try 「赵六」</b>see how many share the name and which phones/addresses/IDs they link to, then expand level by level',
+    'how':'Icons mark the type: <b>💙</b>Name · <b>🆔</b>ID Card · <b>☎️</b>Phone · <b>🏠</b>Address · <b>✉️</b>Postal · <b>⛄</b>Agent<br>The number after a label is the <b>count</b> (people / links)<br>Nodes with <b style="color:#ffd166">+N</b> still have hidden children; <b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> is the ID sex<br>Click a node to expand the next level, up to 3 levels<br>Edges with <b style="color:#7fd4ff">flowing light</b> point toward unique identifiers (mobile / ID / street address)<br><b>Ctrl / ⌘ + click</b> copy node text · <b>Alt + click</b> remove from view<br>Neighbors follow via springs while dragging and snap back on release; wheel to zoom, double-click to focus<br><b>🌐 3D</b> (key <b>3</b>) toggles the 3D sphere view: drag to rotate, wheel to zoom, clicks unchanged',
+    'ctx.layout':'Auto layout (reduce crossings)', 'ctx.fit':'Fit to view', 'ctx.fitKey':'double-click empty',
+    'ctx.saveimg':'Save image (and copy to clipboard)', 'ctx.savesvg':'Save SVG (draggable nodes)',
+    'ctx.copy':'Copy text', 'ctx.copyKey':'⌘/Ctrl+click', 'ctx.fold':'Collapse children only linked to it', 'ctx.expand':'Expand next level',
+    'ctx.remove':'Remove from view', 'ctx.removeKey':'Alt+click',
+    'f.savedImg':'Image saved and copied to clipboard', 'f.savedImgNoClip':'Image saved (browser blocked clipboard copy; use the downloaded file)',
+    'f.savedSvg':'SVG saved (open in a browser to drag nodes)', 'f.svg3d':'SVG export is unavailable in 3D — switch to 2D first',
+    'f.noPic':'Nothing to export', 'f.noSvg':'No nodes to export', 'f.exportFail':'Failed to export image',
+    'f.level':'Level 3 reached, cannot expand', 'f.expanded':'This node is fully expanded',
+    'f.copied':'Copied', 'f.copyFail':'Copy failed: ',
+    'lg.title':'HBDSSE · Sign in', 'lg.sub':'You may query only admin-authorized ID / phone numbers', 'lg.user':'Account', 'lg.pass':'Password', 'lg.btn':'Sign in',
+    'u.admin':'Admin', 'u.allow':'{n} numbers authorized', 'u.users':'Users', 'u.security':'🛡 Security', 'u.logout':'Sign out',
+    'toast.empty':'No match for 「{kw}」. Try a full name, an 11-digit phone, or an 18-digit ID',
+    'toast.undrawable':'「{kw}」cannot be drawn',
+  },
+};
+function t(k){ const d = I18N[LANG] || I18N.zh; return d[k] != null ? d[k] : (I18N.zh[k] != null ? I18N.zh[k] : k); }
+function L(zh, en){ return LANG === 'en' ? en : zh; }
+function kindLabel(k){ const o = KIND[k]; if (!o) return k; return LANG === 'en' ? (KIND_EN[k] || o.label) : o.label; }
+function loadLang(){ try{ const v = localStorage.getItem(LANG_KEY); if (v === 'en' || v === 'zh') LANG = v; }catch(e){} }
+function setLang(l){ LANG = (l === 'en' ? 'en' : 'zh'); try{ localStorage.setItem(LANG_KEY, LANG); }catch(e){} applyI18n(); }
+function applyI18n(){
+  document.documentElement.lang = LANG === 'en' ? 'en' : 'zh-CN';
+  const S = (sel, txt) => { const el = document.querySelector(sel); if (el) el.textContent = txt; };
+  const H = (sel, html) => { const el = document.querySelector(sel); if (el) el.innerHTML = html; };
+  const T = (sel, title) => { const el = document.querySelector(sel); if (el) el.title = title; };
+  S('#go', t('go')); S('#fit', t('fit'));
+  S('#tglLeft', t('left')); S('#tglRight', t('right'));
+  S('#kindsLabel', t('kinds')); S('#filterLabel', t('filter'));
+  S('#navLabel', t('menu')); T('#navBtn', t('t.menu'));
+  T('#filterBtn', t('t.filter')); T('#kindsBtn', t('t.kinds'));
+  T('#mode3d', t('t.mode3d')); T('#tglLeft', t('t.left')); T('#tglRight', t('t.right'));
+  T('#iBtn', t('t.info'));
+  const lb = document.getElementById('langBtn'); if (lb){ lb.textContent = t('langSwitch'); lb.title = t('t.lang'); }
+  const q = document.getElementById('q'); if (q) q.placeholder = t('q.placeholder');
+  S('#leftHitsSec', t('sec.hits')); S('#leftLegendSec', t('sec.legend'));
+  S('#leftHowSec', t('sec.how')); S('#rightSec', t('sec.detail'));
+  H('#howText', t('how'));
+  S('#filterTitle', t('filter.title')); S('#sexLab', t('sex')); S('#ageLab', t('age'));
+  document.querySelectorAll('#sexChips button').forEach(b=>{
+    const s = b.dataset.sex;
+    b.textContent = s === 'male' ? t('male') : (s === 'female' ? t('female') : t('any'));
+  });
+  const ageSel = document.getElementById('maxAgeSel');
+  if (ageSel){ const o = ageSel.querySelector('option[value=""]'); if (o) o.textContent = t('any'); ageSel.title = t('t.maxAge'); }
+  S('#filterReset', t('reset'));
+  H('#filterNote', t('filter.note'));
+  S('#kindsTitle', t('kinds.title')); H('#kindsNote', t('kinds.note'));
+  S('#infoTitle', t('info.title'));
+  const st = document.getElementById('stats');
+  if (st && (st.textContent.trim() === '加载中…' || st.textContent.trim() === 'Loading…' || !st.textContent.trim()))
+    st.textContent = t('info.loading');
+  // 空状态占位文案
+  if (!state.nodes.size){
+    H('#hits', '<div style="color:var(--dim)">' + t('hits.empty') + '</div>');
+    H('#detail', '<div style="color:var(--dim)">' + t('detail.empty') + '</div>');
+    H('#hint', t('hint.initial'));
+  } else if (!state.selected){
+    H('#detail', '<div style="color:var(--dim)">' + t('detail.empty') + '</div>');
+  }
+  // 已经选中节点时：切换语言后把详情和命中重画成当前语言
+  if (state.selected){ try{ loadDetail(state.selected); }catch(e){} }
+  if (state.seedId && state.nodes.get(state.seedId)){ try{ renderHits(state.nodes.get(state.seedId)); }catch(e){} }
+  S('#lgTitle', t('lg.title')); S('#lgSub', t('lg.sub')); S('#lgUserLab', t('lg.user'));
+  S('#lgPassLab', t('lg.pass')); S('#lgBtn', t('lg.btn'));
+  const ll = document.getElementById('lgLang'); if (ll) ll.textContent = LANG === 'en' ? '中文' : 'English';
+
+  // 管理员弹窗（静态部分：标题 / 占位 / 按钮 / 规则）
+  S('#usersTitle', L('帐号管理','Account management')); T('#usersClose', L('关闭','Close'));
+  const nuName = document.getElementById('nuName'); if (nuName) nuName.placeholder = L('新帐号名','New account name');
+  const nuPass = document.getElementById('nuPass'); if (nuPass) nuPass.placeholder = L('密码（至少 6 位）','Password (min 6 chars)');
+  const nuAllow = document.getElementById('nuAllow'); if (nuAllow) nuAllow.placeholder = L('允许查询的号码：身份证 / 手机号，逗号分隔','Allowed numbers: ID / phone, comma-separated');
+  S('#addUserBtn', L('添加帐号','Add account'));
+  S('#secTitle', L('🛡 安全中心 · IP 黑名单','🛡 Security · IP blocklist')); T('#secClose', L('关闭','Close'));
+  const sbIp = document.getElementById('sbIp'); if (sbIp) sbIp.placeholder = L('要封禁的 IP（v4 / v6）','IP to block (v4 / v6)');
+  const sbDays = document.getElementById('sbDays'); if (sbDays) sbDays.title = L('天数，0 = 永久','Days, 0 = permanent');
+  const sbReason = document.getElementById('sbReason'); if (sbReason) sbReason.placeholder = L('原因（可留空）','Reason (optional)');
+  S('#secBlockBtn', L('拉黑','Block'));
+  H('#secRules', L(
+    '规则：同一 IP 连续输错密码 <b>3</b> 次封 <b>7</b> 天；命中注入 / 扫描器 / 目录探测等攻击特征立即拉黑（<b>30</b>）；回环地址永不封禁。解封后失败计数一起清零，管理员可通过此处「解封」放行。',
+    'Rules: 3 consecutive wrong passwords from one IP → block 7 days; injection / scanner / directory-probing signatures → immediate block (30 days); loopback is never blocked. Unblocking also resets the failure count.'));
+  const _sy = document.getElementById('secYou'); if (_sy && /读取中|loading/i.test(_sy.textContent)) _sy.textContent = L('当前访问 IP：读取中…','Current IP: loading…');
+  const _sl = document.getElementById('secList'); if (_sl && /^(加载中…|Loading…)$/.test(_sl.textContent.trim())) _sl.textContent = L('加载中…','Loading…');
+
+  // 依赖语言的动态块重绘
+  try{ renderKinds(); }catch(e){}
+  try{ renderLegend(); }catch(e){}
+  try{ if (typeof renderUserbox === 'function') renderUserbox(); }catch(e){}
+  if (ME){
+    try{ loadStats(); }catch(e){}
+    // 常驻页面自动跟进：封段后 10 秒内上面的数字自己变，不必手刷
+    try{
+      if (!window.__statsTimer) window.__statsTimer = setInterval(()=>{ if (ME) loadStats(); }, 10000);
+    }catch(e){}
+    const um = document.getElementById('usersMask'); if (um && !um.hidden){ try{ loadUsers(); }catch(e){} }
+    const sm = document.getElementById('secMask'); if (sm && !sm.hidden){ try{ loadSecurity(); }catch(e){} }
+  }
+}
+
 /* ---------- 节点图标：一套自绘矢量图标 ----------
    以前借 emoji（💙🆔☎️🏠✉️⛄），问题是同一套图在 Windows / macOS 上长得完全不一样，
    打印、缩放也糊。现在改成一份路径数据两用：画布上用 Path2D 直接画（矢量、缩放不糊），
@@ -418,14 +626,6 @@ function iconHTML(kind, size){
 }
 
 const MAX_LEVEL = 3;
-/* 自动下钻：查询结果里出现「手机号 / 身份证」这种唯一标识时，顺着它再拉一层，
-   一次查询就能看到「人 → 号码 → 号码指向的地址/另一个人」这条链。
-   只钻「近乎唯一」的号码（记录数 ≤ 2）：5013938 条记录的单位编码一旦自动展开，
-   整张图会被瞬间拉爆，那不是钻探是灾难。 */
-const DRILL_KINDS = new Set(['phone', 'idcard']);
-const DRILL_HITS_MAX = 5;     // 号码在库里出现超过这么多次就不再自动钻（多半是单位号 / 占位值）
-const DRILL_MAX = 6;          // 一次交互最多自动钻几个（可一层层接力）
-const DRILL_NODE_CAP = 200;   // 图超过这个规模就不再自动钻
 /* 当前登录帐号：{name, role, allow}；未登录时为 null */
 let ME = null;
 
@@ -462,15 +662,17 @@ const state = {
   // 默认只看 姓名 / 身份证 / 电话 / 地址；邮编、经办人在设置里按需打开
   kinds: new Set(['name','idcard','phone','address']),
   infoPinned: false,
+  filterPinned: false,    // 🎚 筛选面板被点住没（钉住后鼠标移开也不收起）
   seedId: null,           // 这一屏是从哪个节点查出来的
   seedKind: null,         // 它的类型（手机号 / 身份证时给关联线加箭头和流动）
-  qseq: 0,                // 查询序号：新查询开始后，上一轮没跑完的自动下钻要自己停
-  drilling: false,        // 是否已有一轮自动下钻在跑（同一时刻只允许一轮）
-  drillPending: 0,        // 跑的过程中又来了新查询：先记下，等这一轮收尾后再跑新的
+  qseq: 0,                // 查询序号：新查询开始后，上一轮没返回的请求结果要作废
   inflight: new Set(),    // 正在请求中的节点 id：同一个节点只发一次，避免并发重复拉取
   flow: 0,                // 流动虚线的相位      // ⓘ 库概况被点住没（点住后不随鼠标移开而收起）
   // 严格位数：身份证只认 18 位、电话只认 11 位（挡掉 9 位序号、14 位占位号这类噪声）
   strict: true,
+  // 性别 / 最大年龄筛选：null 表示不限。只作用于 level≥1 的钻探结果，种子节点永远显示。
+  filterSex: null,        // null | 'male' | 'female'
+  filterMaxAge: null,     // null | 数字（岁）
   gen: 0,               // 图结构版本：每次查询/展开/清空 +1，邻接缓存据此失效
   lastQuery: '',        // 最近一次搜索词：切换类型开关后按新类型重查
   selected: null,
@@ -1075,7 +1277,8 @@ function setMode3D(on){
   if (on) ensureSphere();
   draw();
   if (!on) fitView();
-  flash(on ? '三维球形视图：拖动旋转、滚轮缩放，点击行为与二维一致' : '已回到二维视图');
+  flash(on ? L('三维球形视图：拖动旋转、滚轮缩放，点击行为与二维一致','3D sphere view: drag to rotate, wheel to zoom; clicks behave like 2D')
+           : L('已回到二维视图','Back to 2D view'));
 }
 
 /* ---------- 绘制 ---------- */
@@ -1100,72 +1303,6 @@ function saveViewPrefs(){
 }
 function kindParam(){
   return [...state.kinds].join(',');
-}
-
-/* ---------- 查询历史：本机 localStorage + 自绘下拉（宽度与输入框对齐） ----------
-   每次非空查询记一条（去重、最新在前，最多 50 条）；输入框聚焦/输入时把命中的历史
-   铺在输入框正下方（left/right 贴齐，所以宽度和输入框完全一致），点一条即回填并重查。
-   刷新页面时若地址栏没有 ?q=，输入框默认填上最近一次的查询词（只回填，不自动查询）。
-   历史只存在当前浏览器，不上传服务器；「清除历史」按钮一键清空。
-   隐私模式下 localStorage 不可用时静默降级。 */
-const HIST_KEY = 'pii.qhist';
-const HIST_MAX = 50;
-function loadHist(){
-  try{
-    const v = JSON.parse(localStorage.getItem(HIST_KEY) || '[]');
-    if (Array.isArray(v)) return v.filter(x => typeof x === 'string' && x.trim());
-  }catch(e){}
-  return [];
-}
-function saveHist(list){
-  try{ localStorage.setItem(HIST_KEY, JSON.stringify(list.slice(0, HIST_MAX))); }catch(e){}
-}
-function pushHist(kw){
-  const k = cleanQuery(kw);
-  if (!k) return;
-  const list = loadHist().filter(x => x !== k);
-  list.unshift(k);
-  saveHist(list);
-  renderHist();
-  hideHist();          // 已经查完就别再把下拉顶在输入框下面
-}
-function clearHist(){
-  saveHist([]);
-  renderHist();
-  hideHist();
-  flash('已清除查询历史');
-}
-/* 渲染下拉内容（按当前输入过滤），返回可见条数；同时同步清除按钮可用状态 */
-function renderHist(){
-  const el = document.getElementById('qhist');
-  const list = loadHist();
-  const btn = document.getElementById('histClear');
-  if (btn) btn.disabled = list.length === 0;
-  if (!el) return 0;
-  const cur = cleanQuery(document.getElementById('q').value);
-  // 与输入框完全一致的那条不再列出来，否则下拉里只剩一行和输入框重复的内容
-  const items = list.filter(t => t !== cur && (!cur || t.includes(cur)));
-  el.innerHTML = items.map(t =>
-    `<div class="qi" data-v="${esc(t)}" title="${esc(t)}">${esc(t)}</div>`).join('');
-  el.querySelectorAll('.qi').forEach(it=>{
-    it.onmousedown = e => e.preventDefault();     // 别让输入框先失焦，否则下拉先被关掉
-    it.onclick = ()=>{
-      document.getElementById('q').value = it.dataset.v;
-      hideHist();
-      doSearch(it.dataset.v);
-    };
-  });
-  if (!items.length) el.hidden = true;
-  return items.length;
-}
-function showHist(){
-  const el = document.getElementById('qhist');
-  if (!el) return;
-  if (renderHist() > 0) el.hidden = false;
-}
-function hideHist(){
-  const el = document.getElementById('qhist');
-  if (el) el.hidden = true;
 }
 
 /* ---------- 形态校验：节点得"像那么回事"才画 ---------- */
@@ -1221,6 +1358,76 @@ const SEX_ICON = { male: '♂', female: '♀' };
 const SEX_COLOR = { male: '#5aa9ff', female: '#ff8fc7' };
 const SEX_TEXT = { male: '男', female: '女' };
 
+/* ---------- 性别 / 最大年龄筛选 ----------
+   筛选条件只作用于「向下钻探」出来的 level≥1 节点：种子（level 0）永远显示。
+   性别与年龄都从身份证号自动判定（idSex / idInfo），姓名节点的性别看它连着哪个身份证。
+   判不出来（没有身份证邻居）的人先保留——不能因为还没钻到身份证就把人抹掉。 */
+const FILTER_KEY = 'pii.filter';
+function loadFilterPrefs(){
+  try{
+    const v = JSON.parse(localStorage.getItem(FILTER_KEY) || 'null');
+    if (v){
+      state.filterSex = v.sex === 'male' || v.sex === 'female' ? v.sex : null;
+      state.filterMaxAge = (typeof v.maxAge === 'number' && v.maxAge > 0 && v.maxAge <= 150) ? v.maxAge : null;
+    }
+  }catch(e){ /* 隐私模式下 localStorage 不可用，用默认值（不限） */ }
+}
+function saveFilterPrefs(){
+  try{ localStorage.setItem(FILTER_KEY, JSON.stringify({sex: state.filterSex || null, maxAge: state.filterMaxAge || null})); }catch(e){}
+}
+function filterActive(){ return !!state.filterSex || state.filterMaxAge != null; }
+function filterSig(){ return (state.filterSex || '') + '|' + (state.filterMaxAge ?? ''); }
+function personFilterKey(){ return state.gen + '|' + filterSig(); }
+
+/* 一个身份证号是否满足当前性别 / 最大年龄筛选（号本身形态无效也视为不满足） */
+function idPassesFilter(label){
+  if (!filterActive()) return true;
+  if (state.filterSex){
+    const sx = idSex(label);
+    if (sx !== state.filterSex) return false;
+  }
+  if (state.filterMaxAge != null){
+    const i = idInfo(label);
+    if (!i || i.age > state.filterMaxAge) return false;
+  }
+  return true;
+}
+
+/* 缓存：当前筛选下「应该显示的人」节点 id 集合（仅 level≥1）。
+   null 表示没启用筛选，全部放行。gen 或筛选条件变了就重算。
+   姓名 / 经办人：只要有任意一个「应显示的身份证」邻居就保留；一个身份证邻居都没有
+   （暂时判不出性别）也保留；连着的身份证全被筛掉时才剔除。 */
+let _pfKey = '', _pfKeep = null;
+function keptPersons(){
+  const key = personFilterKey();
+  if (key === _pfKey) return _pfKeep;
+  if (!filterActive()){ _pfKey = key; _pfKeep = null; return null; }
+  // 应显示的身份证：level 0 是种子（永远显示，可支撑姓名），level≥1 要过 idPassesFilter
+  const idOk = new Set();
+  for (const n of state.nodes.values()){
+    if (n.kind === 'idcard' && ((n.level||0) === 0 || idPassesFilter(n.label))) idOk.add(n.id);
+  }
+  const keep = new Set();
+  for (const n of state.nodes.values()){
+    if ((n.level||0) < 1) continue;
+    if (n.kind === 'idcard'){
+      if (idPassesFilter(n.label)) keep.add(n.id);
+    } else if (n.kind === 'name' || n.kind === 'agent'){
+      let anyId = false, ok = false;
+      for (const e of state.edges){
+        const o = e.source === n.id ? e.target : (e.target === n.id ? e.source : null);
+        if (o === null) continue;
+        if (idOk.has(o)){ anyId = true; ok = true; break; }
+        const m = state.nodes.get(o);
+        if (m && m.kind === 'idcard') anyId = true;
+      }
+      if (!anyId || ok) keep.add(n.id);
+    }
+  }
+  _pfKey = key; _pfKeep = keep;
+  return keep;
+}
+
 /* 电话：11 位必须是 1[3-9] 开头的手机号；座机必须区号 + 7/8 位号码 */
 function phoneKind(label){
   const s = String(label || '');
@@ -1239,7 +1446,7 @@ function phoneKind(label){
    地址就变成一个孤零零的点，看不出它为什么在那儿。种子节点不受这条限制。 */
 let _degKey = '', _degMap = new Map();
 function visibleDegree(){
-  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0);
+  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0) + '|' + filterSig();
   if (key === _degKey) return _degMap;
   const deg = new Map();
   for (const e of state.edges){
@@ -1289,6 +1496,11 @@ function shapeNote(n){
 }
 
 function visible(n){
+  // 性别 / 最大年龄筛选：只挡 level≥1 的钻探结果，种子（level 0）永远显示
+  if ((n.level||0) >= 1){
+    const kp = keptPersons();
+    if (kp && (n.kind === 'idcard' || n.kind === 'name' || n.kind === 'agent') && !kp.has(n.id)) return false;
+  }
   const l = n.label || '';
   // 姓名带数字（`张2599` 这类导出重名序号）一律不画，连种子也不算——这是硬规则
   if ((n.kind === 'name' || n.kind === 'agent') && !namePlausible(l)) return false;
@@ -1390,7 +1602,7 @@ let _flowRingSeen = new Set();
    流动箭头靠它判方向：谁离根近谁当起点，所以第 2、3 层的连线也能带箭头。 */
 let _depKey = '', _depMap = null;
 function flowDepths(){
-  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0);
+  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0) + '|' + filterSig();
   if (key === _depKey) return _depMap;
   const d = new Map();
   if (state.seedId && state.nodes.has(state.seedId)){
@@ -1876,11 +2088,10 @@ function cleanQuery(v){
 async function doSearch(raw){
   const kw = cleanQuery(raw);
   if (!kw) return;
-  const seq = ++state.qseq;      // 新查询：上一轮没跑完的自动下钻会据此停手
+  const seq = ++state.qseq;      // 新查询：上一轮还没返回的请求结果据此作废
   const box = document.getElementById('q');
   if (box && box.value !== kw) box.value = kw;   // 输入框里也清掉，让人看到实际查的是什么
   state.lastQuery = kw;
-  pushHist(kw);
   clearGraph();
   const kp = kindParam();
   const g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
@@ -1890,10 +2101,13 @@ async function doSearch(raw){
   if (![...state.nodes.values()].some(shown)){
     const s0 = g.nodes.find(n => n.level === 0) || g.nodes[0] || {};
     const why = s0.kind === 'idcard'
-      ? '这个号码的出生日期不成立（出生段全 0、或者月日不存在），按规则不当成一个人显示；换真实身份证或手机号再查'
+      ? (LANG==='en' ? 'This ID number has an invalid birth date (all-zero date or impossible month/day), so it is not shown as a person; try a real ID or phone.'
+                     : '这个号码的出生日期不成立（出生段全 0、或者月日不存在），按规则不当成一个人显示；换真实身份证或手机号再查')
       : s0.kind === 'phone'
-      ? '这个号码不是手机号（座机、服务号按规则不进图）；换 11 位手机号再查'
-      : '姓名里带数字的节点按规则不显示；用 TA 的身份证或手机号查，就能看到关联信息';
+      ? (LANG==='en' ? 'This is not a mobile number (landlines and service numbers are excluded); try an 11-digit mobile number.'
+                     : '这个号码不是手机号（座机、服务号按规则不进图）；换 11 位手机号再查')
+      : (LANG==='en' ? 'Names containing digits are not shown by rule; query by their ID or phone to see linked info.'
+                     : '姓名里带数字的节点按规则不显示；用 TA 的身份证或手机号查，就能看到关联信息');
     clearGraph();
     toastEmpty(kw, why);
     return;
@@ -1908,35 +2122,33 @@ async function doSearch(raw){
   renderHits(seed);
   if (seed.match && seed.match !== 'exact'){
     const roots = g.nodes.filter(n => n.level === 0).length;
-    flash(`没有「${kw}」的精确命中，下面是${seed.match==='prefix'?'前缀相近':'包含'}它的 ${roots} 个`);
+    flash(LANG==='en'
+      ? ('No exact match for 「' + kw + '」; showing ' + roots + ' ' + (seed.match==='prefix' ? 'prefix' : 'substring') + ' matches')
+      : `没有「${kw}」的精确命中，下面是${seed.match==='prefix'?'前缀相近':'包含'}它的 ${roots} 个`);
   }
   layout();
   loadDetail(seed.id);
-
-  // 首屏先给用户看，再在后台顺着唯一号码一层层下钻（异步，不阻塞查询结果）
-  scheduleDrill(seq);
 }
 
 function toastEmpty(kw, why){
   const h = document.getElementById('hint');
   h.style.display = 'block';
   h.innerHTML = why
-    ? `<b>「${kw}」画不出来</b>${why}`
-    : `<b>没有命中「${kw}」</b>换个写法试试：姓名用全名，电话用 11 位，身份证 18 位`;
+    ? `<b>${t('toast.undrawable').replace('{kw}', kw)}</b>${why}`
+    : `<b>${t('toast.empty').replace('{kw}', kw)}</b>`;
 }
 
-/* quiet=true 是自动下钻用的：只拉数据并入图，不做动画和取景，
-   由调用方在所有节点都拉完之后统一跑一次力学，避免每层都抖一遍。
-   guardSeq：发起时的查询序号。请求期间用户又查了别的，这包数据就直接丢弃，
-   免得上一轮的邻居混进新查询的图里。 */
-async function expand(id, quiet, guardSeq){
+/* 手动展开一个节点：拉它的一层邻居并入图，然后重排一次。
+   请求期间同一个节点只发一次；用户又发起了新查询时，这包结果直接丢弃，别混进新图。 */
+async function expand(id){
   const n = state.nodes.get(id);
   if (!n) return;
   if (state.inflight.has(id)) return;                 // 同一个节点正在请求中，不再重复发
-  if ((n.level ?? 0) >= MAX_LEVEL) { if (!quiet) flash('已到第 3 层，不再展开'); return; }
-  if (n.expanded && !n.hasMore) { if (!quiet) flash('该节点已展开完毕'); return; }
+  if ((n.level ?? 0) >= MAX_LEVEL) { flash(t('f.level')); return; }
+  if (n.expanded && !n.hasMore) { flash(t('f.expanded')); return; }
   n.expanded = true;
   state.inflight.add(id);
+  const seq = state.qseq;
   let g;
   try {
     const kp = kindParam();
@@ -1944,60 +2156,13 @@ async function expand(id, quiet, guardSeq){
   } finally {
     state.inflight.delete(id);
   }
-  if (guardSeq !== undefined && guardSeq !== state.qseq) return;
+  if (seq !== state.qseq) return;
   // mergeGraph 本身是幂等的：节点按 id 覆盖、边按「小|大」去重，
-  // 所以即使两轮下钻交错返回，也不会出现重复节点或重复连线。
+  // 所以即使两轮展开交错返回，也不会出现重复节点或重复连线。
   mergeGraph(g, id);
   const self = state.nodes.get(id);
   if (self) { self.hasMore = false; }
-  if (quiet) return;
   layout();
-  scheduleDrill(++state.qseq);      // 手动展开后也继续接力，行为与查询一致
-}
-
-/* 自动下钻调度：同一时刻只允许一轮在跑。
-   查询、手动展开、下钻本身都可能触发它，用 state.drilling 把并发的重复请求挡在门外；
-   节点粒度再用 state.inflight 兜一层。跑完统一重排一次，中途不抖。 */
-function scheduleDrill(seq){
-  if (state.drilling){ state.drillPending = seq; return; }   // 跑完收尾时会接着跑新的一轮
-  state.drilling = true;
-  autoDrill(seq)
-    .then(n => {
-      state.drilling = false;
-      if (n && seq === state.qseq) layout();
-      const next = state.drillPending;
-      state.drillPending = 0;
-      if (next && next === state.qseq) scheduleDrill(next);
-    })
-    .catch(err => {
-      state.drilling = false;
-      console.warn('自动下钻中断：', err);
-    });
-}
-
-/* 查询 / 展开之后自动顺着手机号 / 身份证下钻，可以一层层接力（依次类推）。
-   规则：只钻形态过关、记录数不超过 DRILL_HITS_MAX 的号码（更大的多半是单位号或占位值），
-   总量受 DRILL_MAX 与 DRILL_NODE_CAP 双层限制，避免图被几十万个节点拉爆。
-   seq 是查询序号，中途又发起了新查询就直接停手，别把上一轮的图混进来。 */
-async function autoDrill(seq){
-  let done = 0;
-  for (let round = 0; round < MAX_LEVEL; round++){
-    if (seq !== state.qseq || done >= DRILL_MAX || state.nodes.size > DRILL_NODE_CAP) break;
-    const cands = [...state.nodes.values()]
-      .filter(n => (n.level||0) >= 1 && (n.level||0) < MAX_LEVEL && DRILL_KINDS.has(n.kind)
-                   && !n.expanded && visible(n) && (n.hits||1) <= DRILL_HITS_MAX)
-      .sort((a, b) => (a.level||0) - (b.level||0) || (a.hits||1) - (b.hits||1))
-      .slice(0, DRILL_MAX - done);
-    if (!cands.length) break;
-    for (const c of cands){
-      if (seq !== state.qseq || done >= DRILL_MAX || state.nodes.size > DRILL_NODE_CAP) return done;
-      const cur = state.nodes.get(c.id);
-      if (!cur || cur.expanded) continue;
-      await expand(c.id, true, seq);
-      done++;
-    }
-  }
-  return done;
 }
 
 /* 已经拉过数据的节点：再点一次把"只连着它"的子节点收起来（别的邻居还连着别人，不动） */
@@ -2080,7 +2245,199 @@ async function copyText(txt){
 async function copyNode(n){
   if (!n) return;
   const ok = await copyText(n.label);
-  flash(ok ? `已复制 ${KIND[n.kind]?.label || n.kind}：${n.label}` : `复制失败：${n.label}`);
+  const kl = kindLabel(n.kind);
+  flash(ok ? (t('f.copied') + ' ' + kl + ': ' + n.label) : (t('f.copyFail') + n.label));
+}
+
+/* 把当前关系图导出为 PNG：先下载到本地，再尝试写入剪贴板。
+   画布本身是全透明的，直接导出会"漏底"，所以先铺一层页面底色（--bg）再合成。
+   导出前按"有内容的像素包围盒"自动裁掉四周空白，图再满屏也不会带一大圈空边。
+   与三维/二维无关——两种模式都画在同一张 <canvas id="cv"> 上，取当前帧即可。 */
+async function saveGraphImage(){
+  const src = cv;
+  if (!src || !src.width || !src.height){ flash(t('f.noPic')); return; }
+
+  // 先扫出画布上真正有内容的像素包围盒（空白处是全透明的），据此裁掉四周大片空白。
+  // 扫描失败（如画布被跨域污染）就退回整张画布。
+  let sx = 0, sy = 0, sw = src.width, sh = src.height;
+  try{
+    const w = src.width, h = src.height;
+    const data = src.getContext('2d').getImageData(0, 0, w, h).data;
+    let minX = w, minY = h, maxX = -1, maxY = -1;
+    for (let y = 0; y < h; y++){
+      const row = y * w * 4;
+      for (let x = 0; x < w; x++){
+        if (data[row + x*4 + 3] > 8){          // alpha>8 才算画了东西，忽略抗锯齿/极淡残留
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX >= 0){
+      const pad = Math.round(16 * DPR);        // 四周留一点呼吸位，别让边界贴死在节点/文字上
+      sx = Math.max(0, minX - pad);
+      sy = Math.max(0, minY - pad);
+      sw = Math.min(w, maxX + 1 + pad) - sx;
+      sh = Math.min(h, maxY + 1 + pad) - sy;
+    }
+  }catch(e){ /* getImageData 失败：保持整张画布 */ }
+
+  const out = document.createElement('canvas');
+  out.width = Math.max(1, sw); out.height = Math.max(1, sh);
+  const octx = out.getContext('2d');
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()
+          || getComputedStyle(document.body).backgroundColor || '#0b0f14';
+  octx.fillStyle = bg;
+  octx.fillRect(0, 0, out.width, out.height);
+  octx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
+
+  const blob = await new Promise(res => out.toBlob(res, 'image/png'));
+  if (!blob){ flash(t('f.exportFail')); return; }
+
+  // 文件名：pii-graph-YYYYMMDD-HHMMSS.png
+  const d = new Date(), p = x => String(x).padStart(2, '0');
+  const name = `pii-graph-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}`
+             + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.png`;
+
+  // 1) 下载
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=> URL.revokeObjectURL(url), 4000);
+
+  // 2) 复制到剪贴板（需要安全上下文与浏览器支持；失败不影响已下载的图片）
+  let copied = false;
+  try{
+    if (navigator.clipboard && navigator.clipboard.write && window.ClipboardItem){
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      copied = true;
+    }
+  }catch(e){ copied = false; }
+
+  flash(copied ? t('f.savedImg') : t('f.savedImgNoClip'));
+}
+
+/* 把当前二维关系图导出为 SVG。节点包在 <g> 里，内嵌一小段脚本让用户在浏览器里直接拖动节点
+   （拖节点时连着它的连线跟着走）。坐标按当前视图裁到内容包围盒，打开即是一张完整的图。
+   三维视图用的是球面投影坐标，暂不导出。 */
+function saveGraphSVG(){
+  if (state.mode === '3d'){ flash(t('f.svg3d')); return; }
+  const ns = [...state.nodes.values()].filter(shown);
+  if (!ns.length){ flash(t('f.noSvg')); return; }
+  const k = state.view.k || 1, vx = state.view.x, vy = state.view.y;
+
+  // 画布上节点/文字的屏幕坐标；标签宽度用主画布上下文量一下，用来把文字也框进包围盒
+  ctx.save();
+  ctx.font = '12px -apple-system,PingFang SC,sans-serif';
+  const items = ns.map(n => {
+    const x = n.x * k + vx, y = n.y * k + vy, r = Math.max(3, radius(n) * k);
+    const tw = ctx.measureText(n.label || '').width;
+    return { n, x, y, r, tw };
+  });
+  ctx.restore();
+
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const it of items){
+    left = Math.min(left, it.x - it.r, it.x - it.tw / 2);
+    right = Math.max(right, it.x + it.r, it.x + it.tw / 2);
+    top = Math.min(top, it.y - it.r);
+    bottom = Math.max(bottom, it.y + it.r + 16);
+  }
+  const pad = 20;
+  left -= pad; top -= pad; right += pad; bottom += pad;
+  const W = Math.max(1, Math.round(right - left));
+  const H = Math.max(1, Math.round(bottom - top));
+  // 把坐标平移到以 (0,0) 为左上，之后就不需要外层 translate，拖拽换算也简单
+  for (const it of items){ it.x -= left; it.y -= top; }
+
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()
+          || getComputedStyle(document.body).backgroundColor || '#0b0f14';
+
+  const pos = new Map(items.map(it => [it.n.id, it]));
+  const seen = new Set();
+  const edgeEls = [];
+  for (const e of state.edges){
+    const A = pos.get(e.source), B = pos.get(e.target);
+    if (!A || !B) continue;
+    const key = e.source < e.target ? e.source + '|' + e.target : e.target + '|' + e.source;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const stroke = e.family ? '#b98a2e' : '#5a6b80';
+    const w = Math.min(2.5, 0.6 + Math.log2(1 + (e.weight || 1)) * 0.5);
+    edgeEls.push('<line class="e" data-a="' + esc(e.source) + '" data-b="' + esc(e.target) + '"'
+      + ' x1="' + A.x.toFixed(1) + '" y1="' + A.y.toFixed(1) + '"'
+      + ' x2="' + B.x.toFixed(1) + '" y2="' + B.y.toFixed(1) + '"'
+      + ' stroke="' + stroke + '" stroke-width="' + w.toFixed(2) + '" stroke-opacity="0.55"/>');
+  }
+
+  const nodeEls = items.map(it => {
+    const c = (KIND[it.n.kind] || {}).color || '#888';
+    const sx = it.n.kind === 'idcard' ? idSex(it.n.label) : null;
+    const sex = sx === 'male' ? '♂' : (sx === 'female' ? '♀' : '');
+    const sexFill = sx === 'male' ? '#5aa9ff' : '#ff8fc7';
+    const x = it.x.toFixed(1), y = it.y.toFixed(1), r = it.r.toFixed(1);
+    let g = '<g class="n" data-id="' + esc(it.n.id) + '" data-cx="' + x + '" data-cy="' + y + '" style="cursor:grab">'
+      + '<circle cx="' + x + '" cy="' + y + '" r="' + r + '" fill="' + c + '" fill-opacity="0.85" stroke="#0b0f14" stroke-width="0.6"/>'
+      + '<text x="' + x + '" y="' + (it.y + it.r + 13).toFixed(1) + '" font-size="12" fill="#dbe7f3" text-anchor="middle"'
+      + ' style="paint-order:stroke;stroke:#0b0f14;stroke-width:2.5px;stroke-linejoin:round">' + esc(it.n.label) + '</text>';
+    if (sex) g += '<text x="' + (it.x + it.r * 0.72).toFixed(1) + '" y="' + (it.y - it.r * 0.72).toFixed(1)
+      + '" font-size="11" fill="' + sexFill + '" text-anchor="middle">' + sex + '</text>';
+    return g + '</g>';
+  }).join('');
+
+  // 内嵌拖拽脚本（不含反引号/模板占位，避免和外层脚本冲突）：按下节点 → 移动分组 → 同步连线端点
+  const dragScript =
+`(function(){
+  var svg=document.documentElement, centers={};
+  var groups=svg.querySelectorAll('g.n');
+  for(var i=0;i<groups.length;i++){var g=groups[i];centers[g.getAttribute('data-id')]={x:parseFloat(g.getAttribute('data-cx')),y:parseFloat(g.getAttribute('data-cy'))};}
+  var lines=svg.querySelectorAll('line.e'), drag=null;
+  function toUser(ev){var p=svg.createSVGPoint();p.x=ev.clientX;p.y=ev.clientY;var m=svg.getScreenCTM();return m?p.matrixTransform(m.inverse()):p;}
+  svg.addEventListener('pointerdown',function(ev){
+    var t=ev.target;
+    while(t&&t!==svg){if(t.tagName&&t.tagName.toLowerCase()==='g'&&t.getAttribute('data-id'))break;t=t.parentNode;}
+    if(!t||t===svg)return;
+    var id=t.getAttribute('data-id'),c=centers[id];if(!c)return;
+    ev.preventDefault();
+    var p=toUser(ev);
+    drag={g:t,id:id,dx:c.x-p.x,dy:c.y-p.y,ox:parseFloat(t.getAttribute('data-cx')),oy:parseFloat(t.getAttribute('data-cy'))};
+    if(t.setPointerCapture){try{t.setPointerCapture(ev.pointerId);}catch(e){}}
+    t.style.cursor='grabbing';
+  });
+  svg.addEventListener('pointermove',function(ev){
+    if(!drag)return;
+    var p=toUser(ev),nx=p.x+drag.dx,ny=p.y+drag.dy;
+    centers[drag.id]={x:nx,y:ny};
+    drag.g.setAttribute('transform','translate('+(nx-drag.ox)+' '+(ny-drag.oy)+')');
+    for(var i=0;i<lines.length;i++){var L=lines[i];if(L.getAttribute('data-a')===drag.id){L.setAttribute('x1',nx);L.setAttribute('y1',ny);}if(L.getAttribute('data-b')===drag.id){L.setAttribute('x2',nx);L.setAttribute('y2',ny);}}
+  });
+  function stop(){if(drag){drag.g.style.cursor='grab';drag=null;}}
+  svg.addEventListener('pointerup',stop);
+  svg.addEventListener('pointercancel',stop);
+})();`;
+  const OPEN = '<scr' + 'ipt type="application/ecmascript"><![CDATA[';
+  const CLOSE = ']]><\/scr' + 'ipt>';
+
+  const svg = '<?xml version="1.0" encoding="UTF-8"?>\n'
+    + '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" style="touch-action:none">'
+    + '<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="' + bg + '"/>'
+    + edgeEls.join('') + nodeEls
+    + OPEN + dragScript + CLOSE
+    + '</svg>';
+
+  const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+  const d = new Date(), p = x => String(x).padStart(2, '0');
+  const name = 'pii-graph-' + d.getFullYear() + p(d.getMonth()+1) + p(d.getDate())
+             + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.svg';
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=> URL.revokeObjectURL(url), 4000);
+  flash(t('f.savedSvg'));
 }
 
 function flash(msg){
@@ -2096,22 +2453,22 @@ async function loadDetail(id){
   if (d.error) return;
   const c = (KIND[d.kind]||{}).color || '#888';
   const order = ['name','phone','idcard','address','postal','agent'];
-  let html = `<div class="chip" style="background:${c}22;color:${c}">${(KIND[d.kind]||{}).label||d.kind}</div>
+  let html = `<div class="chip" style="background:${c}22;color:${c}">${kindLabel(d.kind) || d.kind}</div>
     <div style="font-size:16px;font-weight:700;word-break:break-all">${esc(d.label)}</div>
-    <div class="kv"><span>命中记录</span><b>${fmt(d.hits)} 条</b></div>
-    <div class="kv"><span>关联节点</span><b>${fmt(d.deg)} 个</b></div>`;
+    <div class="kv"><span>${L('命中记录','Records')}</span><b>${fmt(d.hits)}${L(' 条','')}</b></div>
+    <div class="kv"><span>${L('关联节点','Linked nodes')}</span><b>${fmt(d.deg)}${L(' 个','')}</b></div>`;
 
   // 身份证：前 6 位是地区码，7~14 位是生日——这两条能直接判断"这号是不是真的"
   if (d.kind === 'idcard'){
     const i = idInfo(d.label);
     if (i){
       const sx = idSex(d.label);
-      if (sx) html += `<div class="kv"><span>性别</span><b style="color:${SEX_COLOR[sx]}">${SEX_ICON[sx]} ${SEX_TEXT[sx]}</b></div>`;
-      html += `<div class="kv"><span>归属地</span><b>${esc(i.region || '未知（代码不在表内）')}</b></div>
-        <div class="kv"><span>出生</span><b>${i.y}-${pad2(i.m)}-${pad2(i.d)}（${i.age} 岁）</b></div>
-        <div class="kv"><span>校验位</span><b style="color:${i.ok?'#33c48d':'#ffd166'}">${i.ok?'通过':'不符'}</b></div>`;
+      if (sx) html += `<div class="kv"><span>${L('性别','Sex')}</span><b style="color:${SEX_COLOR[sx]}">${SEX_ICON[sx]} ${L(SEX_TEXT[sx], sx==='male'?'Male':'Female')}</b></div>`;
+      html += `<div class="kv"><span>${L('归属地','Region')}</span><b>${esc(i.region || L('未知（代码不在表内）','Unknown'))}</b></div>
+        <div class="kv"><span>${L('出生','Birth')}</span><b>${i.y}-${pad2(i.m)}-${pad2(i.d)}${L('（','(')}${i.age}${L(' 岁）',' yrs)')}</b></div>
+        <div class="kv"><span>${L('校验位','Checksum')}</span><b style="color:${i.ok?'#33c48d':'#ffd166'}">${i.ok?L('通过','OK'):L('不符','Mismatch')}</b></div>`;
     } else {
-      html += `<div class="kv"><span>形态</span><b style="color:#ff8b8b">不是有效身份证号</b></div>`;
+      html += `<div class="kv"><span>${L('形态','Form')}</span><b style="color:#ff8b8b">${L('不是有效身份证号','Not a valid ID number')}</b></div>`;
     }
   }
 
@@ -2124,16 +2481,27 @@ async function loadDetail(id){
       arr = arr.filter(it => phoneKind(it.label) === 'mobile');
       if (!arr.length) continue;
     }
+    // 与画布筛选保持一致：身份证按性别 / 最大年龄过滤
+    let idFiltered = false;
+    if (k === 'idcard' && filterActive()){
+      const before = arr.length;
+      arr = arr.filter(it => idPassesFilter(it.label));
+      idFiltered = arr.length !== before;
+      if (!arr.length) continue;
+    }
+    const kl = kindLabel(k);
     const head = k === 'phone'
-      ? `${KIND[k].label} · ${fmt(arr.length)}<span style="color:var(--dim);font-weight:400"> · 仅手机</span>`
-      : `${KIND[k].label} · ${cnt}`;
+      ? `${kl} · ${fmt(arr.length)}<span style="color:var(--dim);font-weight:400"> · ${L('仅手机','mobile only')}</span>`
+      : (idFiltered
+        ? `${kl} · ${fmt(arr.length)}<span style="color:var(--dim);font-weight:400"> · ${L('已筛选','filtered')}</span>`
+        : `${kl} · ${cnt}`);
     html += `<div class="grp" style="color:${(KIND[k]||{}).color}">${head}</div>`;
     for (const it of arr){
       html += `<div class="nbr" data-id="${it.id}">
-        <span class="l">${esc(it.label)}${it.family?' <span style="color:#ffd166">家庭</span>':''}</span>
+        <span class="l">${esc(it.label)}${it.family?' <span style="color:#ffd166">'+L('家庭','family')+'</span>':''}</span>
         <span class="c">${fmt(it.hits)}</span></div>`;
     }
-    if (k !== 'phone' && cnt > arr.length) html += `<div class="grp">… 另有 ${fmt(cnt-arr.length)} 个未显示</div>`;
+    if (k !== 'phone' && !idFiltered && cnt > arr.length) html += `<div class="grp">… ${L('另有 '+fmt(cnt-arr.length)+' 个未显示', fmt(cnt-arr.length)+' more not shown')}</div>`;
   }
   document.getElementById('detail').innerHTML = html;
   document.querySelectorAll('.nbr').forEach(el=>{
@@ -2148,10 +2516,11 @@ async function loadDetail(id){
 function renderHits(n){
   const c = (KIND[n.kind]||{}).color || '#888';
   const apx = n.match && n.match !== 'exact'
-    ? `<div class="m" style="color:#ffd166">近似结果：库里没有值完全等于查询词的节点，这是${n.match==='prefix'?'前缀相近':'包含'}的</div>` : '';
+    ? `<div class="m" style="color:#ffd166">${L('近似结果：库里没有值完全等于查询词的节点，这是' + (n.match==='prefix'?'前缀相近':'包含') + '的',
+        'Approximate: no node equals the query exactly; showing ' + (n.match==='prefix'?'prefix':'substring') + ' matches')}</div>` : '';
   document.getElementById('hits').innerHTML =
-    `<div class="hit" title="Ctrl / ⌘ + 单击复制"><div class="t" style="color:${c}">${shapeSVG(n.kind, c, 12)} ${esc(n.label)}</div>
-      <div class="m">${KIND[n.kind]?.label||n.kind} · 命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}</div>${apx}</div>`;
+    `<div class="hit" title="${L('Ctrl / ⌘ + 单击复制','Ctrl / ⌘ + click to copy')}"><div class="t" style="color:${c}">${shapeSVG(n.kind, c, 12)} ${esc(n.label)}</div>
+      <div class="m">${kindLabel(n.kind) || n.kind} · ${L('命中','Hits')} ${fmt(n.hits)} · ${L('关联','Links')} ${fmt(n.deg)}</div>${apx}</div>`;
 }
 
 function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
@@ -2482,17 +2851,20 @@ function autoLayout(){
 function openCtx(x, y, node){
   ctxNode = node || null;
   const items = [];
-  items.push({act:'layout', icon:'✨', text:'自动布局（减少交叉）'});
-  items.push({act:'fit', icon:'🔎', text:'适配视图', key:'双击空白'});
+  items.push({act:'layout', icon:'✨', text:t('ctx.layout')});
+  items.push({act:'fit', icon:'🔎', text:t('ctx.fit'), key:t('ctx.fitKey')});
+  items.push({sep:true});
+  items.push({act:'saveimg', icon:'🖼', text:t('ctx.saveimg')});
+  items.push({act:'savesvg', icon:'🧩', text:t('ctx.savesvg')});
   if (node){
     items.push({sep:true});
-    items.push({act:'copy', icon:'📋', text:'复制文本', key:'⌘/Ctrl+点击'});
+    items.push({act:'copy', icon:'📋', text:t('ctx.copy'), key:t('ctx.copyKey')});
     const canExpand = (node.level||0) < MAX_LEVEL;
     if (node.expanded && leafChildren(node.id).length)
-      items.push({act:'fold', icon:'➖', text:'收起只连着它的子节点'});
+      items.push({act:'fold', icon:'➖', text:t('ctx.fold')});
     else if (canExpand)
-      items.push({act:'expand', icon:'➕', text:'展开下一层'});
-    items.push({act:'remove', icon:'🗑', text:'从视图移除', key:'Alt+点击', danger:true});
+      items.push({act:'expand', icon:'➕', text:t('ctx.expand')});
+    items.push({act:'remove', icon:'🗑', text:t('ctx.remove'), key:t('ctx.removeKey'), danger:true});
   }
   ctxEl.innerHTML = items.map(it => it.sep
     ? '<div class="sep"></div>'
@@ -2512,12 +2884,15 @@ ctxEl.addEventListener('click', ev=>{
   closeCtx();
   if (act === 'layout') autoLayout();
   else if (act === 'fit'){ fitView(); draw(); }
+  else if (act === 'saveimg') saveGraphImage();
+  else if (act === 'savesvg') saveGraphSVG();
   else if (act === 'copy' && n) copyNode(n);
   else if (act === 'expand' && n) selectNode(n.id);
   else if (act === 'fold' && n){
     const k = collapseLeaves(n.id);
     state.gen++; draw();
-    flash(k ? `已收起 ${k} 个只连着它的子节点` : '没有可收起的子节点');
+    flash(k ? (LANG === 'en' ? ('Collapsed ' + k + ' leaf child node(s)') : ('已收起 ' + k + ' 个只连着它的子节点'))
+            : (LANG === 'en' ? 'Nothing to collapse' : '没有可收起的子节点'));
   }
   else if (act === 'remove' && n) deleteNode(n.id);
 });
@@ -2600,8 +2975,8 @@ function toggleKind(k){
 function renderKinds(){
   const el = document.getElementById('kinds');
   el.innerHTML = Object.entries(KIND).map(([k,v])=>
-    `<button class="k ${state.kinds.has(k)?'on':'off'}" data-k="${k}" title="${v.label}">${iconHTML(k,14)}<span class="t">${v.label}</span></button>`).join('')
-    + `<button class="k strict ${state.strict?'on':'off'}" id="strictBtn" title="只显示形态合理的身份证（18 位、不足百岁）与电话">± 位数</button>`;
+    `<button class="k ${state.kinds.has(k)?'on':'off'}" data-k="${k}" title="${kindLabel(k)}">${iconHTML(k,14)}<span class="t">${kindLabel(k)}</span></button>`).join('')
+    + `<button class="k strict ${state.strict?'on':'off'}" id="strictBtn" title="${LANG==='en'?'Only show well-formed IDs (18 digits, under 100) and phones':'只显示形态合理的身份证（18 位、不足百岁）与电话'}">${t('strict')}</button>`;
   el.querySelectorAll('.k[data-k]').forEach(b=>{
     b.onclick = ()=> toggleKind(b.dataset.k);
   });
@@ -2614,6 +2989,66 @@ function renderKinds(){
   // 顶栏按钮只显示数量，省地方
   const n = document.getElementById('kindsN');
   if (n) n.textContent = state.kinds.size;
+}
+
+/* 性别 / 最大年龄筛选面板：渲染顶栏徽标与弹层里的选中态 */
+function renderFilter(){
+  const box = document.getElementById('sexChips');
+  if (box){
+    box.querySelectorAll('button').forEach(b=>{
+      const on = (b.dataset.sex || '') === (state.filterSex || '');
+      b.classList.toggle('on', on);
+      b.classList.toggle('off', !on);
+    });
+  }
+  const sel = document.getElementById('maxAgeSel');
+  if (sel) sel.value = state.filterMaxAge == null ? '' : String(state.filterMaxAge);
+  const badge = document.getElementById('filterN');
+  if (badge){
+    let s = '';
+    if (state.filterSex) s += (state.filterSex === 'male' ? '♂' : '♀');
+    if (state.filterMaxAge != null) s += (s ? ' ≤' : '≤') + state.filterMaxAge;
+    badge.textContent = s;
+    badge.classList.toggle('on-badge', filterActive());
+  }
+  const btn = document.getElementById('filterBtn');
+  if (btn) btn.classList.toggle('active', filterActive());
+}
+function setFilterSex(sex){
+  state.filterSex = sex || null;
+  saveFilterPrefs(); renderFilter(); draw();
+}
+function setFilterMaxAge(v){
+  state.filterMaxAge = v === '' || v == null ? null : Math.max(0, +v);
+  saveFilterPrefs(); renderFilter(); draw();
+}
+function resetFilter(){
+  state.filterSex = null; state.filterMaxAge = null;
+  saveFilterPrefs(); renderFilter(); draw();
+}
+/* 筛选面板：悬停展开，点击钉住（钉住后鼠标移开也不收起）。
+   open 省略时按当前可见状态取反；pin=true/false 可显式改「钉住」状态。 */
+function openFilter(open, pin){
+  const pop = document.getElementById('filterPop');
+  const btn = document.getElementById('filterBtn');
+  if (!pop || !btn) return;
+  if (pin === false) state.filterPinned = false;
+  if (pin === true) state.filterPinned = true;
+  const show = open === undefined ? pop.hidden : (open || state.filterPinned);
+  pop.hidden = !show;
+  btn.classList.toggle('on', !pop.hidden);
+}
+/* 悬停与「面板内→外」经过按钮下方那道 8px 缝时，用一小段延时兜底，
+   避免鼠标还没挪进面板就先被 mouseleave 收掉；透明桥接见 #filterPop::before。 */
+let _filterHideT = 0;
+function filterHoverIn(){
+  clearTimeout(_filterHideT);
+  openFilter(true);
+}
+function filterHoverOut(){
+  clearTimeout(_filterHideT);
+  if (state.filterPinned) return;
+  _filterHideT = setTimeout(()=>{ if (!state.filterPinned) openFilter(false); }, 140);
 }
 
 /* 类型面板：默认收起，点 🏷 才展开 */
@@ -2629,10 +3064,12 @@ document.addEventListener('click', ev=>{
   if (ev.target.closest('#kindsPop') || ev.target.closest('#kindsBtn')) return;
   openKinds(false);
 });
-/* 历史下拉：点到输入框外面就收起 */
 document.addEventListener('click', ev=>{
-  if (ev.target.closest('.qwrap')) return;
-  hideHist();
+  const pop = document.getElementById('filterPop');
+  if (!pop || pop.hidden) return;
+  if (ev.target.closest('#filterPop') || ev.target.closest('#filterBtn')) return;
+  clearTimeout(_filterHideT);
+  openFilter(false, false);   // 点面板以外：收起并解除钉住
 });
 /* ---------- 连按两次 Ctrl 清空 ----------
    清画布、清命中面板、清输入框，地址栏里的 ?q= 也一起去掉。
@@ -2672,7 +3109,7 @@ document.addEventListener('keyup', ev=>{
 document.addEventListener('keydown', ev=>{
   const tag = (ev.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea') return;
-  if (ev.key === 'Escape') { openKinds(false); openInfo(false, false); closeCtx(); return; }
+  if (ev.key === 'Escape') { openKinds(false); openInfo(false, false); clearTimeout(_filterHideT); openFilter(false, false); closeCtx(); return; }
   if (ev.key === 't' || ev.key === 'T') { ev.preventDefault(); openKinds(); }
   if (ev.key === 'i' || ev.key === 'I') { ev.preventDefault(); openInfo(!state.infoPinned, !state.infoPinned); }
   if (ev.key === '3') { ev.preventDefault(); setMode3D(state.mode !== '3d'); }
@@ -2681,13 +3118,13 @@ document.addEventListener('keydown', ev=>{
 function renderLegend(){
   const el = document.getElementById('legend');
   el.innerHTML = Object.entries(KIND).map(([k,v])=>
-    `<div class="li${state.kinds.has(k)?'':' off'}" data-k="${k}">${shapeSVG(k, v.color, 14)}${v.label}</div>`).join('');
+    `<div class="li${state.kinds.has(k)?'':' off'}" data-k="${k}">${shapeSVG(k, v.color, 14)}${kindLabel(k)}</div>`).join('');
   el.querySelectorAll('.li').forEach(li=>{
     li.onclick = ()=> toggleKind(li.dataset.k);
   });
 }
 
-window.__pii = { state, doSearch, expand, selectNode, fitView, draw, copyText, togglePanel, panels };
+window.__pii = { state, doSearch, expand, selectNode, fitView, draw, copyText, saveGraphImage, saveGraphSVG, togglePanel, panels };
 
 /* ---------- 登录 / 退出 ---------- */
 function showLogin(){
@@ -2724,10 +3161,10 @@ function renderUserbox(){
   if (!ME) return;
   const admin = ME.role === 'admin';
   const n = (ME.allow || []).length;
-  box.innerHTML = `<span class="who">${esc(ME.name)}</span><span>${admin?'管理员':`授权 ${n} 个号码`}</span>` +
-    (admin ? '<button id="btnUsers" title="帐号管理">帐号</button>' : '') +
-    (admin ? '<button id="btnSecurity" title="安全中心：查看与解封被拉黑的 IP">🛡 安全</button>' : '') +
-    '<button id="btnLogout" title="退出登录">退出</button>';
+  box.innerHTML = `<span class="who">${esc(ME.name)}</span><span>${admin ? t('u.admin') : t('u.allow').replace('{n}', n)}</span>` +
+    (admin ? `<button id="btnUsers" title="${LANG==='en'?'Accounts':'帐号管理'}">${t('u.users')}</button>` : '') +
+    (admin ? `<button id="btnSecurity" title="${LANG==='en'?'Security center: view/unblock blocked IPs':'安全中心：查看与解封被拉黑的 IP'}">${t('u.security')}</button>` : '') +
+    `<button id="btnLogout" title="${LANG==='en'?'Sign out':'退出登录'}">${t('u.logout')}</button>`;
   const bu = document.getElementById('btnUsers');
   if (bu) bu.onclick = openUsers;
   const bs = document.getElementById('btnSecurity');
@@ -2754,27 +3191,27 @@ document.getElementById('usersMask').addEventListener('click', ev=>{
 
 async function loadUsers(){
   const el = document.getElementById('usersList');
-  el.textContent = '加载中…';
+  el.textContent = L('加载中…','Loading…');
   try{
     const d = await api('/api/users');
     const users = d.users || [];
     USER_CACHE = {};
     for (const u of users) USER_CACHE[u.name] = (u.allow||[]).join(',');
-    el.innerHTML = `<table class="users"><thead><tr><th>帐号</th><th>角色</th><th>允许查询的号码</th><th>创建时间(UTC)</th><th></th></tr></thead><tbody>` +
+    el.innerHTML = `<table class="users"><thead><tr><th>${L('帐号','Account')}</th><th>${L('角色','Role')}</th><th>${L('允许查询的号码','Allowed numbers')}</th><th>${L('创建时间(UTC)','Created (UTC)')}</th><th></th></tr></thead><tbody>` +
       users.map(u=>`<tr>
         <td>${esc(u.name)}</td>
-        <td class="${u.role==='admin'?'role':''}">${u.role==='admin'?'管理员':'普通'}</td>
-        <td class="k">${u.role==='admin'?'全部':esc((u.allow||[]).join(' , '))}</td>
+        <td class="${u.role==='admin'?'role':''}">${u.role==='admin'?L('管理员','Admin'):L('普通','User')}</td>
+        <td class="k">${u.role==='admin'?L('全部','All'):esc((u.allow||[]).join(' , '))}</td>
         <td>${esc(u.created||'')}</td>
         <td class="ops">
-          <button data-act="pwd" data-name="${esc(u.name)}">改密码</button>
-          ${u.role==='admin'?'':`<button data-act="allow" data-name="${esc(u.name)}">改授权</button>`}
-          ${u.role==='admin'?'':`<button data-act="del" data-name="${esc(u.name)}">删除</button>`}
+          <button data-act="pwd" data-name="${esc(u.name)}">${L('改密码','Change password')}</button>
+          ${u.role==='admin'?'':`<button data-act="allow" data-name="${esc(u.name)}">${L('改授权','Edit access')}</button>`}
+          ${u.role==='admin'?'':`<button data-act="del" data-name="${esc(u.name)}">${L('删除','Delete')}</button>`}
         </td></tr>`).join('') + '</tbody></table>';
     el.querySelectorAll('button[data-act]').forEach(b=>{
       b.onclick = ()=> userAction(b.dataset.act, b.dataset.name);
     });
-  }catch(e){ el.textContent = '加载失败：' + e.message; }
+  }catch(e){ el.textContent = L('加载失败：','Failed to load: ') + e.message; }
 }
 
 async function userAction(act, name){
@@ -2782,20 +3219,20 @@ async function userAction(act, name){
   err.textContent = '';
   try{
     if (act === 'pwd'){
-      const p = prompt(`为 ${name} 设置新密码（至少 6 位）`);
+      const p = prompt(L(`为 ${name} 设置新密码（至少 6 位）`, `Set a new password for ${name} (min 6 chars)`));
       if (!p) return;
       await jpost(`/api/users/${encodeURIComponent(name)}/password`, {password: p});
-      flash(`已修改 ${name} 的密码`);
+      flash(L(`已修改 ${name} 的密码`, `Password updated for ${name}`));
     } else if (act === 'del'){
-      if (!confirm(`删除帐号 ${name}？`)) return;
+      if (!confirm(L(`删除帐号 ${name}？`, `Delete account ${name}?`))) return;
       await jpost(`/api/users/${encodeURIComponent(name)}`, null, 'DELETE');
-      flash(`已删除 ${name}`);
+      flash(L(`已删除 ${name}`, `Deleted ${name}`));
     } else if (act === 'allow'){
-      const p = prompt(`允许 ${name} 查询的号码（身份证 / 手机号，逗号分隔）`, USER_CACHE[name] || '');
+      const p = prompt(L(`允许 ${name} 查询的号码（身份证 / 手机号，逗号分隔）`, `Numbers allowed for ${name} (ID / phone, comma-separated)`), USER_CACHE[name] || '');
       if (!p) return;
       const allow = p.split(/[,，\s]+/).filter(Boolean);
       await jpost(`/api/users/${encodeURIComponent(name)}/allow`, {allow});
-      flash(`已更新 ${name} 的授权`);
+      flash(L(`已更新 ${name} 的授权`, `Access updated for ${name}`));
     }
     loadUsers();
   }catch(e){ err.textContent = e.message; }
@@ -2808,19 +3245,24 @@ document.getElementById('addUserForm').addEventListener('submit', async ev=>{
   const name = document.getElementById('nuName').value.trim();
   const password = document.getElementById('nuPass').value;
   const allow = document.getElementById('nuAllow').value.split(/[,，\s]+/).filter(Boolean);
-  if (!allow.length){ err.textContent = '请填写至少一个允许查询的身份证号或手机号'; return; }
+  if (!allow.length){ err.textContent = L('请填写至少一个允许查询的身份证号或手机号', 'Enter at least one allowed ID or phone number'); return; }
   try{
     await jpost('/api/users', {name, password, allow});
     document.getElementById('nuName').value = '';
     document.getElementById('nuPass').value = '';
     document.getElementById('nuAllow').value = '';
-    flash(`已添加帐号 ${name}`);
+    flash(L(`已添加帐号 ${name}`, `Account ${name} added`));
     loadUsers();
   }catch(e){ err.textContent = e.message; }
 });
 
 /* ---------- 管理员：安全中心（IP 黑名单） ---------- */
-const KIND_LABEL = { brute: '密码爆破', attack: '攻击行为', manual: '手动封禁' };
+function blockKindLabel(k){
+  return k === 'brute' ? L('密码爆破','Brute force')
+       : k === 'attack' ? L('攻击行为','Attack')
+       : k === 'manual' ? L('手动封禁','Manual')
+       : (k || '');
+}
 
 function fmtTime(sec){
   if (!sec) return '—';
@@ -2829,12 +3271,12 @@ function fmtTime(sec){
   return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 function fmtUntil(sec){
-  if (!sec) return '永久';
+  if (!sec) return L('永久','Permanent');
   const left = sec - Math.floor(Date.now() / 1000);
-  if (left <= 0) return '已过期';
+  if (left <= 0) return L('已过期','Expired');
   const days = Math.floor(left / 86400);
   const hours = Math.floor((left % 86400) / 3600);
-  return (days ? `${days} 天` : `${hours} 小时`) + `（${fmtTime(sec)}）`;
+  return L(days ? `${days} 天` : `${hours} 小时`, days ? `${days} d` : `${hours} h`) + `（${fmtTime(sec)}）`;
 }
 
 function openSecurity(){
@@ -2851,36 +3293,37 @@ async function loadSecurity(){
   const list = document.getElementById('secList');
   try{
     const d = await api('/api/security/blocks');
+    const ad = d.attack_days ? L(d.attack_days + ' 天', d.attack_days + ' d') : L('永久','permanent');
     document.getElementById('secYou').innerHTML =
-      `当前访问 IP：<b>${esc(d.you || '未知')}</b>` +
-      `<span style="color:var(--dim)">（走 Cloudflare 隧道时取自 CF-Connecting-IP，直连时取 TCP 对端）</span>`;
+      `${L('当前访问 IP：','Current IP: ')}<b>${esc(d.you || L('未知','unknown'))}</b>` +
+      `<span style="color:var(--dim)">${L('（走 Cloudflare 隧道时取自 CF-Connecting-IP，直连时取 TCP 对端）','(from CF-Connecting-IP behind a Cloudflare tunnel; TCP peer when direct)')}</span>`;
     const pol = document.getElementById('secPolicy');
     pol.innerHTML =
-      `<span>错误 <b>${d.max_fail}</b> 次 → 封 <b>${d.fail_days}</b> 天</span>` +
-      `<span>攻击特征 → 封 <b>${d.attack_days ? d.attack_days + ' 天' : '永久'}</b></span>` +
-      `<span>当前封禁 <b>${(d.blocks||[]).length}</b> 个</span>` +
-      `<span title="${esc(d.path||'')}">封禁表落盘在库旁边</span>`;
+      `<span>${L('错误','Wrong tries')} <b>${d.max_fail}</b> ${L('次 → 封','→ block')} <b>${d.fail_days}</b> ${L('天','d')}</span>` +
+      `<span>${L('攻击特征 → 封','Attack signature → block')} <b>${ad}</b></span>` +
+      `<span>${L('当前封禁','Currently blocked')} <b>${(d.blocks||[]).length}</b> ${L('个','')}</span>` +
+      `<span title="${esc(d.path||'')}">${L('封禁表落盘在库旁边','Blocklist stored next to the database')}</span>`;
     const blocks = d.blocks || [];
     if (!blocks.length){
-      list.innerHTML = '<table class="users"><tbody><tr class="empty"><td>暂无封禁记录</td></tr></tbody></table>';
+      list.innerHTML = `<table class="users"><tbody><tr class="empty"><td>${L('暂无封禁记录','No blocked IPs')}</td></tr></tbody></table>`;
       return;
     }
     list.innerHTML = `<table class="users"><thead><tr>
-        <th>IP</th><th>类型</th><th>原因</th><th>命中</th><th>封禁时间</th><th>剩 余</th><th></th>
+        <th>IP</th><th>${L('类型','Type')}</th><th>${L('原因','Reason')}</th><th>${L('命中','Hits')}</th><th>${L('封禁时间','Blocked at')}</th><th>${L('剩余','Remaining')}</th><th></th>
       </tr></thead><tbody>` + blocks.map(b=>`<tr>
         <td class="mono">${esc(b.ip)}</td>
-        <td class="kind ${'kind-'+(b.kind||'')}">${esc(KIND_LABEL[b.kind] || b.kind || '')}</td>
+        <td class="kind ${'kind-'+(b.kind||'')}">${esc(blockKindLabel(b.kind))}</td>
         <td class="why">${esc(b.reason||'')}</td>
         <td class="mono">${b.hits||1}</td>
         <td class="mono">${fmtTime(b.created)}</td>
         <td class="mono">${fmtUntil(b.until)}</td>
-        <td class="ops"><button data-unblock="${esc(b.ip)}">解封</button></td>
+        <td class="ops"><button data-unblock="${esc(b.ip)}">${L('解封','Unblock')}</button></td>
       </tr>`).join('') + '</tbody></table>';
     list.querySelectorAll('button[data-unblock]').forEach(btn=>{
       btn.onclick = ()=> unblockIp(btn.dataset.unblock);
     });
   }catch(e){
-    list.textContent = '加载失败：' + e.message;
+    list.textContent = L('加载失败：','Failed to load: ') + e.message;
   }
 }
 
@@ -2889,7 +3332,7 @@ async function unblockIp(ip){
   err.textContent = '';
   try{
     await jpost('/api/security/unblock', { ip });
-    flash(`已解封 ${ip}`);
+    flash(L(`已解封 ${ip}`, `Unblocked ${ip}`));
     loadSecurity();
   }catch(e){ err.textContent = e.message; }
 }
@@ -2906,7 +3349,7 @@ document.getElementById('secBlockForm').addEventListener('submit', async ev=>{
     await jpost('/api/security/block', { ip, days, reason });
     document.getElementById('sbIp').value = '';
     document.getElementById('sbReason').value = '';
-    flash(`已拉黑 ${ip}`);
+    flash(L(`已拉黑 ${ip}`, `Blocked ${ip}`));
     loadSecurity();
   }catch(e){ err.textContent = e.message; }
 });
@@ -2916,14 +3359,26 @@ async function loadStats(){
   const el = document.getElementById('stats');
   try{
     const s = await api('/api/stats');
-    const per = Object.entries(s.per_kind||{}).map(([k,v])=>`${KIND[k]?.label||k} ${fmt(v)}`).join(' · ');
+    const per = Object.entries(s.per_kind||{}).map(([k,v])=>`${kindLabel(k)||k} ${fmt(v)}`).join(' · ');
     if (s.restricted){
       const n = (s.allow||[]).length;
-      el.innerHTML = `仅可查询授权号码<br><span style="font-size:11px">共 ${n} 个（身份证 / 手机号）</span>`;
+      el.innerHTML = L('仅可查询授权号码','Authorized numbers only') +
+        `<br><span style="font-size:11px">${L('共 '+n+' 个（身份证 / 手机号）', n+' total (ID / phone)')}</span>`;
     } else {
-      el.innerHTML = `记录 ${fmt(s.records)} · 节点 ${fmt(s.nodes)} · 边 ${fmt(s.edges)}<br><span style="font-size:11px">${per}</span>`;
+      // 段同步状态：导入封完一段后这里自己变成「已同步」，不用重启、也不用刷新页面
+      const rl = s.reload;
+      let sync = '';
+      if (rl && rl.on){
+        sync = rl.error
+          ? ` · <b style="color:#ff8b6b" title="${esc(rl.error)}">${L('✕ 段装载失败（仍在用旧数据）','✕ part load failed, serving older data')}</b>`
+          : rl.pending
+            ? ` · <b style="color:#ffcf6b">${L('⟳ 新段装载中…','⟳ loading new part…')}</b>`
+            : ` <b style="color:#63d29a" title="${L('导入封段后 2 秒内自动生效','Takes effect within 2 s after a part is sealed')}">${L('✓ '+rl.parts+' 段已同步', rl.parts+' parts in sync')}</b>`;
+      }
+      el.innerHTML = `${L('记录','Records')} ${fmt(s.records)} · ${L('节点','Nodes')} ${fmt(s.nodes)} · ${L('边','Edges')} ${fmt(s.edges)}`
+        + `<br><span style="font-size:11px">${per}${sync}</span>`;
     }
-  }catch(e){ el.textContent = '统计加载失败'; }
+  }catch(e){ el.textContent = L('统计加载失败','Failed to load stats'); }
 }
 
 /* ⓘ 库概况：悬停展开，点击钉住（方便复制数字），Esc 或点空白关闭 */
@@ -2951,6 +3406,19 @@ document.addEventListener('click', ev => {
   if (!document.getElementById('iwrap').contains(ev.target)) openInfo(false, false);
 });
 
+/* 顶栏“菜单”下拉：点按钮开合，点菜单项或空白处、按 Esc 关闭 */
+(() => {
+  const wrap = document.getElementById('navWrap');
+  const btn = document.getElementById('navBtn');
+  const pop = document.getElementById('navPop');
+  if (!wrap || !btn || !pop) return;
+  const open = (show) => { pop.hidden = !show; btn.classList.toggle('on', !!show); };
+  btn.addEventListener('click', ev => { ev.stopPropagation(); open(pop.hidden); });
+  pop.addEventListener('click', ev => { if (ev.target.closest('.navitem')) open(false); });
+  document.addEventListener('click', ev => { if (!wrap.contains(ev.target)) open(false); });
+  document.addEventListener('keydown', ev => { if (ev.key === 'Escape') open(false); });
+})();
+
 let APP_STARTED = false;
 async function startApp(){
   if (APP_STARTED) return;
@@ -2958,39 +3426,51 @@ async function startApp(){
 
   loadViewPrefs();
   applyPanels();
+  applyI18n();          // 按已保存的语言刷一遍静态文案（此时 ME 已就绪，用户框也会被翻译）
   renderKinds();
   document.getElementById('kindsBtn').onclick = (ev)=>{ ev.stopPropagation(); openKinds(); };
   document.getElementById('kindsX').onclick = ()=> openKinds(false);
-  document.getElementById('histClear').onclick = ()=> clearHist();
-  renderHist();
+  loadFilterPrefs();
+  renderFilter();
+  // 悬停展开；点击钉住/取消钉住（保留原有点击交互）
+  const fWrap = document.getElementById('filterWrap');
+  if (fWrap){
+    fWrap.addEventListener('mouseenter', filterHoverIn);
+    fWrap.addEventListener('mouseleave', filterHoverOut);
+  }
+  document.getElementById('filterBtn').onclick = (ev)=>{
+    ev.stopPropagation();
+    clearTimeout(_filterHideT);
+    openFilter(!state.filterPinned, !state.filterPinned);
+  };
+  document.getElementById('filterX').onclick = ()=>{ clearTimeout(_filterHideT); openFilter(false, false); };
+  document.querySelectorAll('#sexChips button').forEach(b=>{ b.onclick = ()=> setFilterSex(b.dataset.sex); });
+  document.getElementById('maxAgeSel').onchange = (e)=> setFilterMaxAge(e.target.value);
+  document.getElementById('filterReset').onclick = ()=> resetFilter();
   renderLegend();
   renderUserbox();
   resize();
-  loadStats();
   if (ME.role !== 'admin'){
-    document.getElementById('hint').innerHTML =
-      '<b>输入被授权的号码</b>只能查询管理员指定的身份证 / 手机号（需完整号码）';
+    document.getElementById('hint').innerHTML = L(
+      '<b>输入被授权的号码</b>只能查询管理员指定的身份证 / 手机号（需完整号码）',
+      '<b>Enter an authorized number</b>you can only query ID / phone numbers assigned by the admin (full number required)');
   }
 
   document.getElementById('go').onclick = ()=> doSearch(document.getElementById('q').value);
   const qBox = document.getElementById('q');
-  qBox.addEventListener('focus', showHist);
-  qBox.addEventListener('click', showHist);
-  qBox.addEventListener('input', showHist);
-  qBox.addEventListener('blur', hideHist);
   qBox.addEventListener('keydown', e=>{
-    if (e.key === 'Escape'){ hideHist(); return; }
-    if (e.key === 'Enter'){ hideHist(); doSearch(e.target.value); }
+    if (e.key === 'Enter') doSearch(e.target.value);
   });
   document.getElementById('fit').onclick = fitView;
   document.getElementById('mode3d').onclick = ()=> setMode3D(state.mode !== '3d');
   document.getElementById('tglLeft').onclick = ()=> togglePanel('left');
   document.getElementById('tglRight').onclick = ()=> togglePanel('right');
   addEventListener('keydown', ev=>{
-    const typing = /^(INPUT|TEXTAREA)$/.test((ev.target.tagName||''));
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((ev.target.tagName||''));
     if (typing) return;
     if (ev.key === '['){ togglePanel('left'); }
     if (ev.key === ']'){ togglePanel('right'); }
+    if (ev.key === 'f' || ev.key === 'F'){ ev.preventDefault(); clearTimeout(_filterHideT); openFilter(!state.filterPinned, !state.filterPinned); }
   });
 
   const p = new URLSearchParams(location.search);
@@ -3014,14 +3494,17 @@ async function startApp(){
       const kid = [...state.nodes.values()].find(n => n.level === 1 && n.kind === kind && !n.expanded);
       if (kid) { await expand(kid.id); await new Promise(r => setTimeout(r, 350)); }
     }
-  } else {
-    // 没有 ?q= 时，默认把上次的查询词填回输入框（只回填、不自动查询，避免一进来就发请求）
-    const last = loadHist()[0];
-    if (last) document.getElementById('q').value = last;
   }
 }
 
 (async () => {
+  // 语言在登录前就生效：登录页（遮罩）也能中英切换
+  loadLang();
+  const _lb = document.getElementById('langBtn');
+  if (_lb) _lb.onclick = ()=> setLang(LANG === 'en' ? 'zh' : 'en');
+  const _ll = document.getElementById('lgLang');
+  if (_ll) _ll.onclick = ()=> setLang(LANG === 'en' ? 'zh' : 'en');
+  applyI18n();
   try{
     const r = await fetch('/api/me');
     if (!r.ok) throw new Error('未登录');
