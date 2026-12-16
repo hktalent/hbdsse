@@ -6,12 +6,12 @@
 # jobs/ + spool/）指向它会让 serve 直接报「不是段目录（缺 manifest.json）」。
 #
 # 用法：
-#   scripts/switch-gen.sh <db目录> --status           # 看当前用哪一代、各有几代、是否建完
+#   scripts/switch-gen.sh <db目录> --status           # 看有哪些段、CURRENT 指哪一代、是否建完
 #   scripts/switch-gen.sh <db目录> <gen-号>           # 切到这一代（必须已建完）
 #   scripts/switch-gen.sh <db目录> <gen-号> --gc      # 切过去，并删掉其它代
 #
-# 注意：build 构建成功时会自己原子切换 CURRENT，并保留切换前那一代方便回滚；
-# 一般不需要手工切，--gc 就是用来回收「留着回滚的旧代」。
+# 注意：build 成功时会自己把新一代登记成新的一段并原子切换 CURRENT，旧段不会被删；
+# 一般不缺空间就不用 --gc——删段等于丢数据。
 set -eu
 
 DB=${1:-}
@@ -26,6 +26,12 @@ fi
 [ -d "$DB" ] || { echo "没有这个库目录：$DB" >&2; exit 1; }
 
 cur=$(tr -d '[:space:]' < "$DB/CURRENT" 2>/dev/null || true)
+
+# 段清单：<db>/PARTS 里每行「段号<TAB>目录名」；没有清单的老库把 CURRENT 当代第 0 段
+part_of() {
+  [ -f "$DB/PARTS" ] || { [ "$1" = "$cur" ] && echo "0"; return; }
+  awk -F'\t' -v g="$1" '$2==g {print $1}' "$DB/PARTS" | head -1
+}
 
 records_of() {
   sed -n 's/.*"records"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | head -1
@@ -53,7 +59,13 @@ status() {
       rec="-"
     fi
     mark=""
-    [ "$g" = "$cur" ] && mark="  <- CURRENT"
+    pn=$(part_of "$g" || true)
+    if [ -n "${pn:-}" ]; then
+      mark="  第 ${pn} 段"
+    else
+      mark="  （未登记，serve 不读）"
+    fi
+    [ "$g" = "$cur" ] && mark="$mark  <- CURRENT"
     printf '%-22s %-8s %-10s %s%s\n' "$g" "${sz:--}" "$st" "$rec" "$mark"
   done
   pidf=$(dirname "$DB")/$(basename "$DB").pid
@@ -99,6 +111,10 @@ else
 fi
 
 if [ "$GC" = "--gc" ]; then
+  # 段清单跟着收敛成只剩目标这一段，否则被删的段还留在 PARTS 里会让 serve 装载失败
+  printf '0\t%s\n' "$target" > "$DB/.PARTS.tmp"
+  mv "$DB/.PARTS.tmp" "$DB/PARTS"
+  echo "PARTS 已重置为：第 0 段 $target"
   for d in "$DB"/gen-*; do
     [ -d "$d" ] || continue
     g=$(basename "$d")

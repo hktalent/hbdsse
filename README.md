@@ -1107,28 +1107,41 @@ Upgrading means one rebuild:
 ./target/release/pii-graph serve --db ./data/db4 --web ./web --port 8811
 ```
 
-### Several generations in one database: `CURRENT` decides
+### Multi-part assembly: one build, one part, union at query time
 
-A `<db>/` directory may hold several `gen-<ms>/` folders, but only the one named in `CURRENT` is ever
-read. The one test that matters is whether the folder has a `manifest.json` — it is written in the
-last step of a build, together with the full set of segments.
+`<db>/` holds several `gen-<ms>/` directories at once. Each is a **read-only part** sealed by one build,
+and `<db>/PARTS` is the manifest: one `part<TAB>directory` per line. The only validity test is still
+**does the directory contain `manifest.json`** - it is written as the very last step, so a directory
+without it is a half-finished build and `serve` refuses it (`not a segment directory`).
 
-- Pointing `CURRENT` at an unfinished generation (only `build.json` / `jobs` / `spool`) makes `serve`
-  exit immediately: `Error: 不是段目录（缺 manifest.json）: ./data/db4/gen-1797...`
-- There is no "merge two generations" operation, by design: entity ids are indexes local to their own
-  generation, so the two id spaces are unrelated. Combining data means running the sources through
-  `build` again — same input = resume from jobs plus a full rewrite.
+Why not merge into one generation: an entity ID *is* its ordinal inside the dictionary. Inserting one key
+shifts every later ordinal, which invalidates the postings and every edge. Merging therefore means a full
+rebuild - 935 GB of input needs about 1.4 TB of intermediates. Multi-part assembly keeps ids stable *within*
+a part and encodes the part number into the id, so new data only needs a new part and old parts are never
+rewritten:
 
-Inspect, switch, reclaim:
-
-```bash
-scripts/switch-gen.sh ./data/db4 --status                 # which generation is complete, which one serve reads
-scripts/switch-gen.sh ./data/db4 gen-1797181852298        # switch (refuses an unfinished one)
-scripts/switch-gen.sh ./data/db4 gen-1797181852298 --gc   # switch, then delete every other generation
+```
+id = kind(8bit) | part(8bit) | index-within-part(48bit)
 ```
 
-A successful `build` switches `CURRENT` atomically by itself and deliberately keeps the previous
-generation for rollback; `--gc` is how you reclaim that one.
+Query rules:
+
+- union across parts, deduplicated by `(kind, value)`: one phone number present in parts 1 and 3 is still a
+  single node (the representative id comes from the lowest part number), with `hits` summed;
+- degree counts **distinct neighbours**, so a person appearing in two parts does not double the count;
+- when the part manifest changes, `serve` hot-swaps within 2 seconds - no restart, no need to stop `build`;
+- an old database without `PARTS` treats the `CURRENT` generation as part 0 and behaves exactly as before.
+
+```bash
+./target/release/pii-graph parts --db ./data/db4                       # size and record count per part
+./target/release/pii-graph parts --db ./data/db4 --drop gen-1797...    # dry run: just show the list
+./target/release/pii-graph parts --db ./data/db4 --drop gen-1797... --yes  # really delete
+```
+
+A successful `build` registers its generation as a new part and atomically updates `CURRENT` (kept only for
+readers that still look at `CURRENT`), and removes any `gen-*` directory **not listed in `PARTS`** - leftovers
+from crashed or interrupted builds that nothing can query anyway. `--reset` is the "keep only this one" path:
+other parts are deleted and the manifest is reset to part 0.
 
 ### Everything is text
 

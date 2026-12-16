@@ -2840,8 +2840,12 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         eprintln!("  ⚠️  来源表 {} 条记录，记录表 {} 条（来源信息可能不完整）", orig_n, nrec);
     }
 
+    // ---- 这一段是第几段：多段拼装靠它给实体 ID 编码（kind|part|idx）
+    let part_no = crate::parts::next_part_no(&opts.dir)?;
+
     let manifest = json!({
         "version": 3,
+        "part": part_no,
         "records": nrec,
         "entities": per_kind,
         "edges": edges,
@@ -2851,21 +2855,26 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     });
     fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
 
-    // ---- 原子切换：CURRENT 写临时文件再 rename（同目录内 rename 是原子的）
-    let prev = read_current(&opts.dir);
+    // ---- 登记成第 part_no 段（PARTS 原子重写），然后原子切换 CURRENT
+    //
+    // 多段拼装：这一段封好后就是只读的，**老段一个都不删**——查询时并集。
+    // CURRENT 依然指向最新一段，是为了"只认 CURRENT 的老版本 / 老脚本"还能读到数据。
+    crate::parts::register_part(&opts.dir, &stamp, part_no)?;
     let tmp = opts.dir.join(format!(".{CURRENT}.tmp"));
     fs::write(&tmp, format!("{stamp}\n"))?;
     fs::rename(&tmp, opts.dir.join(CURRENT))?;
-    // 清理旧的一代（保留切换前那一代，方便回滚；更早的删掉）
+
+    // 只清"没登记进 PARTS 的 gen-* 目录"：那是以前崩溃/被中断留下的半成品，
+    // 既查不到也没人引用，留着只吃磁盘。
+    let keep: std::collections::HashSet<String> =
+        crate::parts::read_parts(&opts.dir)?.into_iter().map(|(_, d)| d).collect();
     if let Ok(rd) = fs::read_dir(&opts.dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("gen-") || name == stamp {
+            if !name.starts_with("gen-") || name == stamp || keep.contains(&name) {
                 continue;
             }
-            if Some(&name) == prev.as_ref() {
-                continue;
-            }
+            eprintln!("  清理未登记的残段 {name}");
             let _ = fs::remove_dir_all(e.path());
         }
     }
@@ -3055,6 +3064,11 @@ fn read_current(root: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// 目录占用（对外暴露，给 `parts` 子命令算每段大小）
+pub fn dir_bytes_pub(p: &Path) -> u64 {
+    dir_bytes(p)
 }
 
 /// 删掉除当前代之外的所有代 + 早期扁平布局的遗留文件，返回释放的字节数。
@@ -3403,6 +3417,14 @@ impl SegDb {
         let key = self.dicts[kind as usize].key_at(idx).ok()??;
         let hits = self.counts[kind as usize].get(idx as usize).copied().unwrap_or(0) as u64;
         Some(NodeRec { kind, hits, deg: [0; KIND_COUNT], value: key })
+    }
+
+    /// 段内序号 → 键串。拼装层靠它把"一个 ID"还原成 key，再去别的段里找同名成员。
+    pub fn key_of(&self, kind: u8, idx: u64) -> Result<Option<String>> {
+        match self.dicts.get(kind as usize) {
+            Some(d) => d.key_at(idx),
+            None => Ok(None),
+        }
     }
 
     pub fn get_node(&self, id: u64) -> Result<Option<NodeRec>> {

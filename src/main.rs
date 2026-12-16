@@ -10,6 +10,7 @@ mod ingest;
 mod model;
 mod normalize;
 mod parse;
+mod parts;
 mod scan;
 mod seg;
 mod stage;
@@ -217,6 +218,17 @@ enum Cmd {
         #[command(subcommand)]
         cmd: UserCmd,
     },
+    /// 列出所有段（多段拼装）；--drop 删掉某一段（先出清单再删目录）
+    Parts {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        /// 要删掉的段目录名（如 gen-1797...）；只删一个
+        #[arg(long)]
+        drop: Option<String>,
+        /// 配合 --drop：只出清单、真的删目录
+        #[arg(long)]
+        yes: bool,
+    },
     /// 看统计
     Stats {
         #[arg(long, default_value = "db")]
@@ -357,7 +369,7 @@ enum UserCmd {
 /// 目录里有 CURRENT 就是 build 产出的段库。忘加 --seg 时以前的代码会静默打开
 /// 一个空的 redb 库，Web 上表现为"查什么都是空的"——所以这里按目录自动识别。
 fn is_seg_dir(dir: &std::path::Path) -> bool {
-    dir.join(seg_db::CURRENT).exists()
+    dir.join(seg_db::CURRENT).exists() || dir.join(parts::PARTS).exists()
 }
 
 fn open_graph_store(
@@ -365,7 +377,7 @@ fn open_graph_store(
     seg: bool,
 ) -> anyhow::Result<Box<dyn store::GraphStore>> {
     if seg || is_seg_dir(dir) {
-        Ok(Box::new(seg_db::SegDb::open(dir)?))
+        Ok(Box::new(parts::PartsDb::open(dir)?))
     } else {
         Ok(Box::new(store::Store::open(dir)?))
     }
@@ -518,13 +530,16 @@ fn main() -> Result<()> {
             // --seg 可以忘，但打开哪个库不能猜错：目录里有 CURRENT 就是段库
             let use_seg = seg || is_seg_dir(&db);
             let inner: std::sync::Arc<dyn store::GraphStore> = if use_seg {
-                let s = seg_db::SegDb::open(&db)?;
+                let s = parts::PartsDb::open(&db)?;
                 eprintln!(
-                    "数据源：段存储 v3（{}，记录 {} 条，实体 {:?}）",
-                    seg_db::current_stamp(&db),
+                    "数据源：段拼装（{} 段 · {} 条记录 · 实体 {:?}）",
+                    s.parts.len(),
                     s.records,
                     s.per_kind
                 );
+                for p in &s.parts {
+                    eprintln!("  第 {} 段 {}：{} 条记录", p.no, p.dir_name, p.db.records);
+                }
                 std::sync::Arc::new(s)
             } else {
                 let s = store::Store::open(&db)?;
@@ -538,25 +553,25 @@ fn main() -> Result<()> {
                 let hot = st.clone();
                 let root = db.clone();
                 std::thread::spawn(move || {
-                    let mut cur = seg_db::current_stamp(&root);
-                    eprintln!("热加载：监视 {}（当前代 {}）", root.display(), if cur.is_empty() { "扁平布局" } else { &cur });
+                    let mut cur = parts::parts_stamp(&root);
+                    eprintln!("热加载：监视 {}（{} 段）", root.display(), if cur.is_empty() { "扁平布局".to_string() } else { cur.clone() });
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(2));
-                        let now = seg_db::current_stamp(&root);
+                        let now = parts::parts_stamp(&root);
                         if now == cur {
                             continue;
                         }
-                        match seg_db::SegDb::open(&root) {
+                        match parts::PartsDb::open(&root) {
                             Ok(s) => {
-                                let (rec, ents) = (s.records, s.per_kind);
+                                let (n, rec, ents) = (s.parts.len(), s.records, s.per_kind);
                                 *hot.write().unwrap() = std::sync::Arc::new(s);
                                 eprintln!(
-                                    "已切到新一代 {}：{} 条记录 / 实体 {:?}",
-                                    now, rec, ents
+                                    "已切到新段清单：{} 段 / {} 条记录 / 实体 {:?}",
+                                    n, rec, ents
                                 );
                                 cur = now;
                             }
-                            Err(e) => eprintln!("新一代装载失败，继续用旧的：{e}"),
+                            Err(e) => eprintln!("新段清单装载失败，继续用旧的：{e}"),
                         }
                     }
                 });
@@ -666,8 +681,11 @@ fn main() -> Result<()> {
                 size as f64 / st.bytes_in.max(1) as f64
             );
             if reset {
-                // 新代已经写好并切换过去了，这时候删旧代才安全
+                // 新代已经写好并切换过去了，这时候删旧代才安全。
+                // --reset 的语义是"全库只剩这一份"，所以段清单也重来：只留第 0 段。
                 let freed = seg_db::purge_old_gens(&db)?;
+                let _ = std::fs::remove_file(db.join(parts::PARTS));
+                let _ = parts::register_part(&db, &seg_db::current_stamp(&db), 0);
                 println!("  --reset：已删除旧代与遗留文件，释放 {:.1} MB", freed as f64 / 1e6);
             }
         }
@@ -675,7 +693,7 @@ fn main() -> Result<()> {
             audit::run(audit::AuditOpts { db, q, records, ents })?;
         }
         Cmd::Verify { db, sample } => {
-            let d = seg_db::SegDb::open(&db)?;
+            let d = parts::PartsDb::open(&db)?;
             d.verify(sample)?;
         }
         Cmd::Scan { input, limit, show } => {
@@ -737,10 +755,47 @@ fn main() -> Result<()> {
         Cmd::User { cmd } => {
             user_cmd(cmd)?;
         }
+        Cmd::Parts { db, drop, yes } => {
+            let list = parts::read_parts(&db)?;
+            if list.is_empty() {
+                println!("库里没有 {}，只认 CURRENT：{}", parts::PARTS, seg_db::current_stamp(&db));
+            } else {
+                println!("共 {} 段（按段号顺序）：", list.len());
+                let mut tot = 0u64;
+                for (no, name) in &list {
+                    let d = db.join(name);
+                    let sz = seg_db::dir_bytes_pub(&d);
+                    let man = std::fs::read_to_string(d.join("manifest.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+                    let recs = man.as_ref().and_then(|m| m.get("records")).and_then(|v| v.as_u64()).unwrap_or(0);
+                    tot += sz;
+                    println!("  第 {no} 段  {name}  {:>9.1} MB  {} 条记录", sz as f64 / 1e6, recs);
+                }
+                println!("  合计 {:.1} GB（{} 段）", tot as f64 / 1e9, list.len());
+            }
+            if let Some(dir) = drop {
+                if !list.iter().any(|(_, d)| d == &dir) {
+                    anyhow::bail!("清单里没有这一段：{dir}");
+                }
+                if list.len() <= 1 {
+                    anyhow::bail!("只剩一段了，删掉就没数据了；要清空请用 build --reset");
+                }
+                println!("\n将从段清单移除并删除目录：{}", db.join(&dir).display());
+                if !yes {
+                    println!("（确认无误后加 --yes 真正执行）");
+                } else {
+                    parts::drop_part(&db, &dir)?;
+                    let freed = seg_db::dir_bytes_pub(&db.join(&dir));
+                    std::fs::remove_dir_all(db.join(&dir))?;
+                    println!("已删除，释放 {:.1} MB；服务端会在 2 秒内自动切到剩余段", freed as f64 / 1e6);
+                }
+            }
+        }
         Cmd::Stats { db, seg } => {
             let v: serde_json::Value = if seg || is_seg_dir(&db) {
-                let s = seg_db::SegDb::open(&db)?;
-                s.stats()?
+                let s = parts::PartsDb::open(&db)?;
+                store::GraphStore::stats(&s)?
             } else {
                 let s = store::Store::open(&db)?;
                 s.stats()?

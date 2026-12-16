@@ -989,25 +989,37 @@ v3 修掉了编码，并补了真实偏移表：
 ./target/release/pii-graph serve --db ./data/db4 --web ./web --port 8811
 ```
 
-### 多代并存：`CURRENT` 指谁，serve 就读谁
+### 多段拼装：一次 build 一段，查询时做并集
 
-`<db>/` 下可以同时存在多个 `gen-<ms>/`，但同一时刻只有 `CURRENT` 里写的那一代会被读。
-判据只有一条：**目录里有没有 `manifest.json`** —— 它是构建最后一步才写的，和全套段一起落盘。
+`<db>/` 下会同时存在多个 `gen-<ms>/`，每一代是一次 build 封好的**只读段**；`<db>/PARTS` 是段清单，
+每行 `段号<TAB>目录名`。判据仍然只有一条：**目录里有没有 `manifest.json`** —— 它是构建最后一步才写的，
+没有的目录是半成品，`serve` 会直接拒绝（`不是段目录（缺 manifest.json）`）。
 
-- 手工把 `CURRENT` 指到一个没建完的代（只有 `build.json`/`jobs`/`spool`），`serve` 会直接退出：
-  `Error: 不是段目录（缺 manifest.json）: ./data/db4/gen-1797...`
-- 两代之间没有「合并」这回事：实体 ID 就是本代内部的序号，两代的 ID 空间各自独立，
-  要把两份数据合成一份只能把源数据重新跑一遍（`build` 用同样输入 = 断点续跑 + 覆盖式重建）。
+为什么不是"合成一代"：实体 ID 就是段内序号，往有序字典里插一个键会让后面所有序号后移，倒排表和边全部作废。
+所以"把新数据并进老库"在单代模型里只能整代重写——935 GB 的输入要 1.4 TB 中间产物。多段拼装换了个办法：
+**段内序号在段内稳定，把段号编进 ID**，于是新数据只要新封一段，老段一个字节都不用动。
 
-查看 / 切换 / 回收：
-
-```bash
-scripts/switch-gen.sh ./data/db4 --status                 # 哪一代建完了、serve 正在读哪一代
-scripts/switch-gen.sh ./data/db4 gen-1797181852298        # 切过去（没建完会拒绝并说明）
-scripts/switch-gen.sh ./data/db4 gen-1797181852298 --gc   # 切过去，并删掉其它代
+```
+ID = kind(8bit) | 段号(8bit) | 段内序号(48bit)
 ```
 
-`build` 成功时会自己原子切换 `CURRENT`，并特意保留切换前那一代方便回滚；`--gc` 就是用来回收那一代的。
+查询时的规则：
+
+- 跨段并集，按 `(kind, value)` 去重：同一个手机号出现在第 1、3 段，仍然只看到一个节点
+  （代表 ID 取段号最小的那一段），`hits` 累加；
+- 度数按**唯一邻居**数算，不会因为同一个人在两段里都有一份而翻倍；
+- 段清单变了，`serve` 2 秒内自动热切换，不用重启，也不用停 `build`；
+- 没有 `PARTS` 的老库自动把 `CURRENT` 那一代当成第 0 段，行为跟以前完全一样。
+
+```bash
+./target/release/pii-graph parts --db ./data/db4                       # 每段多大、多少条记录
+./target/release/pii-graph parts --db ./data/db4 --drop gen-1797...    # 只出清单，先看清楚
+./target/release/pii-graph parts --db ./data/db4 --drop gen-1797... --yes   # 真删（先从清单摘掉）
+```
+
+`build` 成功时会自己登记成新的一段并原子切换 `CURRENT`（`CURRENT` 只用来兼容"只认 CURRENT"的老读法），
+同时顺手删掉**没有登记进 `PARTS` 的 `gen-*` 目录**——那是以前崩溃/中断留下的半成品，既查不到也不该占磁盘。
+`--reset` 才是"全库只剩这一份"：删掉其它段，段清单重置为第 0 段。
 
 ### 全部按文本处理
 
