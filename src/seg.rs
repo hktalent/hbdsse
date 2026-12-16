@@ -1442,6 +1442,9 @@ struct PlanCache {
     /// 每个文件是否需要先拷到本地盘
     stage: Vec<bool>,
     jobs: Vec<CacheJob>,
+    /// 上次切分段时用的线程数。老缓存没有这个字段（0 = 未知），照样能读。
+    #[serde(default)]
+    threads: u32,
 }
 
 /// 缓存的键只看「跟切段有关、又不花 I/O 的输入」：解析器版本、格式/正则、输入路径、
@@ -1483,6 +1486,8 @@ struct Resume {
     jobs: Vec<Job>,
     sig: u64,
     stamp: String,
+    /// 上一次用的线程数（老缓存为 0，表示不知道）
+    threads: u32,
 }
 
 /// 判断能不能跳过扫描和预检：那一代还在、还没建完（没有 manifest.json）、
@@ -1529,6 +1534,7 @@ fn try_resume(opts: &BuildOpts, key: u64) -> Option<Resume> {
         jobs,
         sig,
         stamp: pc.stamp,
+        threads: pc.threads,
     })
 }
 
@@ -1580,14 +1586,44 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     // ---- 断点：先看有没有「上次扫描+预检+切段」的结果。
     // 有就直接用：不递归遍历输入目录、不读每个文件的前 500 KB、不 stat 一遍算大小。
     // 网络卷上这几步要几分钟到几十分钟，而结果上一个进程已经算好了。
-    let pkey = plan_cache_key(opts, threads);
-    let plan_cache = opts.dir.join(format!("plan-{pkey:016x}.json"));
-    let resumed = if opts.rescan {
-        let _ = fs::remove_file(&plan_cache);
+    //
+    // 线程数对齐：临时段（还没封的 gen-*）是上一次按某个线程数切好的分段，缓存键里带着
+    // 「是否多线程」，改 `--threads` 就可能换键、把已解析的成果全丢掉。所以只要同一个
+    // 库、同一批输入还有一个没封段的临时段，就沿用上一次的线程数，别让进度白费。
+    let mut threads = threads;
+    let mut pkey = plan_cache_key(opts, threads);
+    let alt_key = plan_cache_key(opts, if threads > 1 { 1 } else { 2 });
+    let mut resumed = if opts.rescan {
+        let _ = fs::remove_file(opts.dir.join(format!("plan-{pkey:016x}.json")));
         None
     } else {
         try_resume(opts, pkey)
     };
+    // 同一批输入、只是「单线程 / 多线程」这条极性反了：也认，别重新扫描重解析
+    if resumed.is_none() && !opts.rescan && alt_key != pkey {
+        if let Some(r) = try_resume(opts, alt_key) {
+            eprintln!(
+                "  发现未封段的临时段 {}（上一次 --threads {}）：沿用它的分段和线程数，不重新扫描",
+                r.stamp, r.threads
+            );
+            if r.threads > 0 {
+                threads = r.threads as usize;
+            }
+            pkey = alt_key;
+            resumed = Some(r);
+        }
+    }
+    // 同一个键、线程数写得不一样：分段布局在缓存里已经定死，改线程数只会重解析，直接对齐
+    if let Some(r) = &resumed {
+        if r.threads > 0 && r.threads as usize != threads {
+            eprintln!(
+                "  临时段 {} 上次用 --threads {}，本次自动对齐为 {}（分段布局已定，换线程数等于重跑）",
+                r.stamp, r.threads, r.threads
+            );
+            threads = r.threads as usize;
+        }
+    }
+    let plan_cache = opts.dir.join(format!("plan-{pkey:016x}.json"));
 
     let (files, sizes, mut to_stage, jobs, bytes_in, sig, stamp, out, resumed_gen) = match resumed {
         Some(r) => {
@@ -1734,6 +1770,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         plan: j.plan.clone(),
                     })
                     .collect(),
+                threads: threads as u32,
             };
             if let Err(e) = save_json_atomic(&plan_cache, &cache) {
                 eprintln!("  提示：扫描结果缓存写失败（不影响本次构建）：{e}");
@@ -3868,6 +3905,44 @@ mod tests {
         let v = precheck(&navicat, Format::Auto, &None).unwrap();
         assert!(v.usable, "Navicat dump 应可解析：{}", v.why);
         assert_eq!(v.rows, 1);
+    }
+
+    #[test]
+    fn plan_cache_without_threads_still_reads() {
+        // 老缓存（还没有 threads 字段）必须照样能读，否则升级一次就把断点全废掉
+        let j = r#"{"v":1,"sig":"cf0852c010466c97","stamp":"gen-1",
+                    "files":[],"sizes":[],"stage":[],"jobs":[]}"#;
+        let pc: PlanCache = serde_json::from_str(j).unwrap();
+        assert_eq!(pc.threads, 0, "缺字段时按 0=未知 处理");
+        assert_eq!(pc.stamp, "gen-1");
+    }
+
+    #[test]
+    fn plan_key_only_cares_about_multi_thread() {
+        // 缓存键只区分「单线程 / 多线程」两极：同极性换线程数不会换键，
+        // 所以 --threads 8 -> 12 仍然能续跑；1 <-> N 由 build 里的极性回退兜住。
+        let base = |threads: usize| BuildOpts {
+            dir: std::path::PathBuf::from("/tmp/pg-key-test"),
+            inputs: vec![std::path::PathBuf::from("/tmp/in")],
+            format: crate::parse::Format::Auto,
+            pattern: None,
+            chunk: 0,
+            threads,
+            stage: crate::stage::StageMode::Off,
+            stage_dir: None,
+            precheck: true,
+            job_cache: true,
+            job_cache_gb: 16.0,
+            mem_gb: 0.0,
+            rescan: false,
+            ref_run_rows: 0,
+            orig: false,
+            strict: true,
+            copy_threads: 4,
+            phone_segments: false,
+        };
+        assert_eq!(plan_cache_key(&base(8), 8), plan_cache_key(&base(12), 12));
+        assert_ne!(plan_cache_key(&base(1), 1), plan_cache_key(&base(8), 8));
     }
 
     #[test]

@@ -992,6 +992,27 @@ range cut against an old size would silently shift rows into somebody else's rec
 `--rescan` throws the scan cache away and walks the tree from scratch (use it after the input
 changed, or if you want the pre-check re-run).
 
+### Thread count aligns itself with the unfinished part
+
+The split plan was computed for one particular `--threads`, and the cache key carries the
+"single-thread / multi-thread" bit. So for the **same `--db` and the same `--input`, as long as an
+unsealed temporary part exists, the thread count is aligned back to the previous run** - bumping
+`--threads 8` to `--threads 16` cannot throw away hours of already-parsed segments:
+
+```
+  temporary part gen-1797387443437 was built with --threads 4, aligning to 4 (the split layout is fixed; changing it means a full re-parse)
+```
+
+The single-thread <-> multi-thread polarity is handled as well (that flips the cache key, so both keys
+are probed):
+
+```
+  found unsealed part gen-1797387443437 (last run: --threads 4): keeping its split and thread count, skipping the rescan
+```
+
+To really re-split with a new thread count, use `--rescan` (drops the scan cache and walks the tree
+again) or `--reset`.
+
 Scanning and pre-checking report progress while they run, so a slow volume is visible instead of
 silent:
 
