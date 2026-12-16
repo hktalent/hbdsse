@@ -1176,6 +1176,36 @@ batching: 5 batches · about 813.2 GB · at most 200.0 GB each (each seals its o
 part written: ./data/db4 (current generation gen-1797...)
 ```
 
+### Re-running, and proving nothing was skipped
+
+The same `build` command can be run over and over without re-importing anything: each part records the files
+it consumed in `manifest.json` (`files`, plus per-file byte counts in `file_bytes`), and the next `build`
+subtracts them before batching. So a second run over the same corpus is a top-up of whatever is new:
+
+```
+skipped 11405 files already imported (use --reset to re-import)
+nothing to import: the input is already in this database (use --reset to re-import)
+```
+
+To see the difference up front, `files` compares the source tree against the recorded list (read-only):
+
+```
+pii-graph files --db ./data/db4 --input /Volumes/Home/MyWork/sg
+```
+
+| Class | Meaning | What to do |
+|---|---|---|
+| in the database, size unchanged | recorded and identical | nothing |
+| not yet imported | new file, or a batch that crashed before sealing | just re-run the same `build` |
+| size changed since import | same path, different content | dedupe is by path, so it is skipped; only `--reset` (full rebuild) or a separate database gets the new content |
+| no longer in the source | deleted or renamed | the data is still queryable; if it was only renamed, do **not** re-import it or the same rows land twice and `hits` doubles |
+
+Three limits worth knowing: dedupe compares **path strings**, not content, so always use the same mount point
+and spelling for the source; the file list is written **at the moment a part is sealed**, so a crashed batch is
+simply re-imported next time; and the only from-scratch proof is `--reset` plus `verify`, which needs disk for
+the whole rebuild - otherwise "0 missing, 0 changed" from `files` plus sampled `verify` is the strongest
+available guarantee.
+
 **How big should a batch be**: the peak is about half of one batch of input (intermediates measured at
 0.47x) plus the parts already sealed (about 0.17x of the whole input). The second term follows the total, so
 a smaller batch does not shrink the peak without limit - an 800 GB corpus ends up with ~140 GB of parts no

@@ -1553,6 +1553,42 @@ fn ents_bytes(ents: &Vec<Ent>) -> u64 {
 
 /// 库里已经进过的文件（每个已封段的 manifest 里记着它吃掉了哪些文件）。
 /// 分批导入时用它跳过跑过的批次，重跑同一条命令不会重复导入。
+/// 已入库文件 → 当时记录的字节数（老段没这个字段就是 None）。
+/// 判重只看路径：同名文件重跑一律跳过，所以「导入后被改过」要靠这个数发现。
+pub fn imported_files_sized(
+    dir: &Path,
+) -> Result<std::collections::HashMap<PathBuf, Option<u64>>> {
+    let mut out: std::collections::HashMap<PathBuf, Option<u64>> =
+        std::collections::HashMap::new();
+    let mut gens: Vec<String> = crate::parts::read_parts(dir)?.into_iter().map(|(_, d)| d).collect();
+    if gens.is_empty() {
+        let cur = read_current(dir).unwrap_or_default();
+        if !cur.is_empty() {
+            gens.push(cur);
+        }
+    }
+    for g in gens {
+        let mp = dir.join(&g).join("manifest.json");
+        let Ok(txt) = fs::read_to_string(&mp) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
+        if let Some(arr) = v.get("files").and_then(|x| x.as_array()) {
+            for f in arr {
+                if let Some(x) = f.as_str() {
+                    out.insert(PathBuf::from(x), None);
+                }
+            }
+        }
+        if let Some(m) = v.get("file_bytes").and_then(|x| x.as_object()) {
+            for (k, val) in m {
+                if let Some(n) = val.as_u64() {
+                    out.insert(PathBuf::from(k), Some(n));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn imported_files(dir: &Path) -> Result<std::collections::HashSet<PathBuf>> {
     let mut out: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut gens: Vec<String> = crate::parts::read_parts(dir)?.into_iter().map(|(_, d)| d).collect();
@@ -1607,22 +1643,95 @@ pub fn plan_batches(
 ) -> Result<Vec<(Vec<PathBuf>, u64)>> {
     let all = crate::ingest::collect_files(&opts.inputs)?;
     let done = if reset {
-        std::collections::HashSet::new()
+        std::collections::HashMap::new()
     } else {
-        imported_files(&opts.dir)?
+        imported_files_sized(&opts.dir)?
     };
     let mut items: Vec<(PathBuf, u64)> = Vec::with_capacity(all.len());
+    let mut changed: Vec<PathBuf> = Vec::new();
+    let mut skipped = 0usize;
     for p in all {
-        if done.contains(&p) {
+        let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        if let Some(was) = done.get(&p) {
+            skipped += 1;
+            // 只记了名字的老段（was=None）判断不了，跳过但不算"改过"
+            if let Some(was) = was {
+                if *was != sz {
+                    changed.push(p.clone());
+                }
+            }
             continue;
         }
-        let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         items.push((p, sz));
     }
-    if !done.is_empty() {
-        eprintln!("  已入库跳过 {} 个文件（要重导加 --reset）", done.len());
+    if skipped > 0 {
+        eprintln!("  已入库跳过 {} 个文件（要重导加 --reset）", skipped);
+    }
+    if !changed.is_empty() {
+        eprintln!(
+            "  ⚠️ 其中 {} 个文件导入后大小变了（判重只看路径，会跳过它们）：",
+            changed.len()
+        );
+        for p in changed.iter().take(5) {
+            eprintln!("     {}", p.display());
+        }
+        if changed.len() > 5 {
+            eprintln!("     …… 还有 {} 个，用 audit 子命令看全量", changed.len() - 5);
+        }
     }
     Ok(split_by_bytes(&items, part_bytes))
+}
+
+/// 导入完整性核对：把「源目录现在有什么」和「库里记录导入了什么」逐条对齐。
+/// 结果的四类各自有明确处置方式，不含猜测。
+pub struct Audit {
+    /// 源里现在有多少文件 / 字节
+    pub input_files: usize,
+    pub input_bytes: u64,
+    /// 已入库且未见变化
+    pub ok: usize,
+    /// 已入库、但大小和当初不一样（判重只看路径 → 不会被重导）
+    pub changed: Vec<(PathBuf, u64, u64)>,
+    /// 已入库，但那段是老代码写的，没记大小 → 无法判断
+    pub unknown: usize,
+    /// 源里有、库里没有（新增或以前漏掉的；下次 build 会自动补）
+    pub missing: Vec<(PathBuf, u64)>,
+    /// 库里有、源里已经没有（被删或改名；数据仍可查，只是无法再核对）
+    pub gone: Vec<PathBuf>,
+}
+
+pub fn audit(db: &Path, inputs: &[PathBuf]) -> Result<Audit> {
+    let all = crate::ingest::collect_files(inputs)?;
+    let done = imported_files_sized(db)?;
+    let mut a = Audit {
+        input_files: 0,
+        input_bytes: 0,
+        ok: 0,
+        changed: Vec::new(),
+        unknown: 0,
+        missing: Vec::new(),
+        gone: Vec::new(),
+    };
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for p in all {
+        let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        a.input_files += 1;
+        a.input_bytes += sz;
+        seen.insert(p.clone());
+        match done.get(&p) {
+            None => a.missing.push((p, sz)),
+            Some(None) => a.unknown += 1,
+            Some(Some(was)) if *was == sz => a.ok += 1,
+            Some(Some(was)) => a.changed.push((p, *was, sz)),
+        }
+    }
+    for p in done.keys() {
+        if !seen.contains(p) {
+            a.gone.push(p.clone());
+        }
+    }
+    a.gone.sort();
+    Ok(a)
 }
 
 pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
@@ -2965,6 +3074,14 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         "bytes_in": bytes_in,
         "inputs": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "files": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        // 每个文件当时的字节数：以后 audit 就能发现「同名文件导入后被改过」
+        "file_bytes": files
+            .iter()
+            .filter_map(|p| {
+                let n = fs::metadata(p).ok()?.len();
+                Some((p.display().to_string(), serde_json::Value::from(n)))
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
     });
     fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
 
@@ -4006,6 +4123,11 @@ mod tests {
         let b = split_by_bytes(&items, 10);
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].1, 10);
+        // --part-bytes 0 走 u64::MAX：全部塞进一批，但依旧过判重（不被绕过）
+        let items = vec![(p("m"), 1u64 << 40), (p("n"), 1u64 << 40)];
+        let b = split_by_bytes(&items, u64::MAX);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0.len(), 2);
     }
 
     #[test]

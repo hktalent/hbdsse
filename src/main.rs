@@ -234,6 +234,17 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// 核对导入完整性：源目录里的文件和库里记录的文件逐条对齐，看有没有漏
+    Files {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        /// 和 build 用同一批输入：目录会递归，也可以直接给文件
+        #[arg(long, required = true)]
+        input: Vec<PathBuf>,
+        /// 最多列出多少条明细（默认 20）
+        #[arg(long, default_value_t = 20)]
+        show: usize,
+    },
     /// 看统计
     Stats {
         #[arg(long, default_value = "db")]
@@ -729,16 +740,15 @@ fn main() -> Result<()> {
             // 分批封段：一次 build 只封一段，全量 800 GB 要等全部解析完才见到数据，
             // 而且中间产物按整份算、磁盘顶不住。按 --part-bytes 切批，每批独立走一遍
             // 「解析 → 排序 → 归并写段 → 登记 PARTS」，跑完一批立刻可查。
+            // --part-bytes 0 = 不分批，但**仍然要过一遍已入库判重**：
+            // 否则「同一条命令重跑」会把导入过的文件再吃一遍（hits 虚高、白跑几小时）。
+            // 用 u64::MAX 当上限，split_by_bytes 自然只切出 1 批。
             let pb: u64 = if part_bytes <= 0.0 {
-                0
+                u64::MAX
             } else {
                 (part_bytes * 1e9).round() as u64
             };
-            let batches: Vec<(Vec<std::path::PathBuf>, u64)> = if pb == 0 {
-                vec![(base.inputs.clone(), 0)]
-            } else {
-                seg_db::plan_batches(&base, pb, reset)?
-            };
+            let batches: Vec<(Vec<std::path::PathBuf>, u64)> = seg_db::plan_batches(&base, pb, reset)?;
             if batches.is_empty() {
                 println!("没有待导入的文件：输入都已在这个库里（要重导加 --reset）");
                 return Ok(());
@@ -866,6 +876,83 @@ fn main() -> Result<()> {
         }
         Cmd::User { cmd } => {
             user_cmd(cmd)?;
+        }
+        Cmd::Files { db, input, show } => {
+            let a = seg::audit(&db, &input)?;
+            println!("源目录：{} 个文件 · {}", a.input_files, crate::stage::human_bytes(a.input_bytes));
+            println!(
+                "库里记录：{} 个文件（来自 {} 段）",
+                a.ok + a.changed.len() + a.unknown,
+                parts::read_parts(&db)?.len().max(1)
+            );
+            println!("  ✓ 已入库且未见变化：{}", a.ok);
+            if a.unknown > 0 {
+                println!("  ? 已入库但没记大小（老段）：{}", a.unknown);
+            }
+            if !a.missing.is_empty() {
+                let b: u64 = a.missing.iter().map(|(_, s)| *s).sum();
+                println!("  + 尚未入库：{} 个 · {}（下次 build 会自动补）", a.missing.len(), crate::stage::human_bytes(b));
+                for (p, sz) in a.missing.iter().take(show) {
+                    println!("      {}  {}", crate::stage::human_bytes(*sz), p.display());
+                }
+                if a.missing.len() > show {
+                    println!("      …… 还有 {} 个", a.missing.len() - show);
+                }
+            }
+            if !a.changed.is_empty() {
+                println!(
+                    "  ✗ 导入后大小变了：{} 个（判重只看路径，build 会跳过；数据是旧的）",
+                    a.changed.len()
+                );
+                for (p, was, now) in a.changed.iter().take(show) {
+                    let d = *now as i64 - *was as i64;
+                    println!(
+                        "      {} → {}（{}{} 字节）  {}",
+                        crate::stage::human_bytes(*was),
+                        crate::stage::human_bytes(*now),
+                        if d >= 0 { "+" } else { "-" },
+                        d.abs(),
+                        p.display()
+                    );
+                }
+                if a.changed.len() > show {
+                    println!("      …… 还有 {} 个", a.changed.len() - show);
+                }
+            }
+            if !a.gone.is_empty() {
+                println!("  - 源里已找不到：{} 个（被删或改名；库里的数据还在）", a.gone.len());
+                for p in a.gone.iter().take(show) {
+                    println!("      {}", p.display());
+                }
+                if a.gone.len() > show {
+                    println!("      …… 还有 {} 个", a.gone.len() - show);
+                }
+                if !a.missing.is_empty() {
+                    println!(
+                        "      注意：如果「找不到」的只是改了名，重导这份数据会让它的 hits 翻倍（判重只看路径）。"
+                    );
+                    println!("            要么把文件改回原名，要么 --reset 全量重建。");
+                }
+            }
+            if a.missing.is_empty() && a.changed.is_empty() {
+                println!("结论：源目录里的文件都已在库里，且大小一致，没有遗漏。");
+            } else {
+                if a.missing.is_empty() {
+                    println!("结论：没有未入库的文件。");
+                } else {
+                    println!(
+                        "结论：{} 个文件还没入库 —— 直接重跑同一条 build 命令即可补齐（只会导这些）。",
+                        a.missing.len()
+                    );
+                }
+                if !a.changed.is_empty() {
+                    println!(
+                        "      {} 个文件导入后被改过，build 会跳过它们（库里是旧内容）；",
+                        a.changed.len()
+                    );
+                    println!("      要拿到新内容只能 --reset 全量重建，或把它们单独导进一个新库。");
+                }
+            }
         }
         Cmd::Parts { db, drop, yes } => {
             let list = parts::read_parts(&db)?;
