@@ -234,6 +234,11 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// 隐私清理：删掉已封段 manifest.json 里的源文件名/路径，改写为 sources.idx（只留路径哈希+大小）
+    Scrub {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+    },
     /// 核对导入完整性：源目录里的文件和库里记录的文件逐条对齐，看有没有漏
     Files {
         #[arg(long, default_value = "db")]
@@ -919,14 +924,8 @@ fn main() -> Result<()> {
                     println!("      …… 还有 {} 个", a.changed.len() - show);
                 }
             }
-            if !a.gone.is_empty() {
-                println!("  - 源里已找不到：{} 个（被删或改名；库里的数据还在）", a.gone.len());
-                for p in a.gone.iter().take(show) {
-                    println!("      {}", p.display());
-                }
-                if a.gone.len() > show {
-                    println!("      …… 还有 {} 个", a.gone.len() - show);
-                }
+            if a.gone > 0 {
+                println!("  - 源里已找不到：{} 个（被删或改名；库里的数据还在；不再保留文件名）", a.gone);
                 if !a.missing.is_empty() {
                     println!(
                         "      注意：如果「找不到」的只是改了名，重导这份数据会让它的 hits 翻倍（判重只看路径）。"
@@ -990,6 +989,14 @@ fn main() -> Result<()> {
                     println!("已删除，释放 {:.1} MB；服务端会在 2 秒内自动切到剩余段", freed as f64 / 1e6);
                 }
             }
+        }
+        Cmd::Scrub { db } => {
+            let st = seg::scrub(&db)?;
+            println!(
+                "隐私清理完成：{} 个段已处理 · 补写 {} 个文件指纹 · 跳过 {} 个（无文件表）",
+                st.parts, st.files, st.skipped
+            );
+            println!("提示：未封段（没有 manifest.json、正在写的那一代）会自动跳过，等它封段后再跑一次即可。");
         }
         Cmd::Stats { db, seg } => {
             let v: serde_json::Value = if seg || is_seg_dir(&db) {
@@ -1394,62 +1401,21 @@ fn alive(pid: i32) -> bool {
 /// 数据覆盖：列库里的输入文件，并把给定目录里「还没入库」的文件挑出来。
 /// 目的：回答「我查不到，是解析丢了，还是这份文件根本没导入」。
 fn coverage(db: &std::path::Path, against: &[PathBuf], top: usize) -> Result<()> {
-    use std::collections::HashSet;
-
-    let cur = std::fs::read_to_string(db.join("CURRENT"))
-        .map_err(|e| anyhow::anyhow!("{} 不是 v2 段库（读不到 CURRENT）：{e}", db.display()))?;
-    let gen = cur.trim();
-    let mpath = db.join(gen).join("manifest.json");
-    let m: serde_json::Value = serde_json::from_slice(&std::fs::read(&mpath)?)?;
-    let inputs: Vec<String> = m["inputs"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-
+    // 已导入文件指纹（并集：所有已登记段）。只含路径哈希，不含明文文件名。
+    let done = seg::imported_files_sized(db)?;
+    if done.is_empty() {
+        anyhow::bail!(
+            "{} 里没有可校验的段（缺 sources.idx，或旧 manifest 也没有文件表）",
+            db.display()
+        );
+    }
     use std::io::Write;
-    println!("库：{}（{}）", db.display(), gen);
     println!(
-        "记录 {} · 输入 {} · 文件 {} 个",
-        m["records"].as_u64().unwrap_or(0),
-        stage::human_bytes(m["bytes_in"].as_u64().unwrap_or(0)),
-        inputs.len()
+        "库：{}（已记录 {} 个已导入文件指纹；不含明文文件名）",
+        db.display(),
+        done.len()
     );
-
     let _ = std::io::stdout().flush();
-
-    // 库记录的源文件现在还在不在（数据搬过盘、换了挂载点，这里会立刻暴露）
-    // 文件名 + 大小 当作"这份文件已入库"的指纹：数据从 /Downloads 搬到 /Volumes 也能对上，
-    // 而且不用为每个文件多做一次 canonicalize（网络盘上那是成倍的往返）
-    let mut canon: HashSet<String> = HashSet::new();
-    let mut miss: Vec<(String, &'static str)> = Vec::new();
-    for s in &inputs {
-        let p = std::path::Path::new(s);
-        match std::fs::metadata(p) {
-            Ok(md) => {
-                canon.insert(fingerprint(p, md.len()));
-                canon.insert(s.clone());
-            }
-            Err(_) => miss.push((s.clone(), "不在原位置")),
-        }
-    }
-    println!(
-        "源文件：仍在 {} 个 · 已不在/不可读 {} 个",
-        inputs.len().saturating_sub(miss.len()),
-        miss.len()
-    );
-    if !miss.is_empty() && against.is_empty() {
-        let mut dirs: std::collections::BTreeMap<String, usize> = Default::default();
-        for (s, _) in &miss {
-            let d = std::path::Path::new(s)
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            *dirs.entry(d).or_insert(0) += 1;
-        }
-        for (d, n) in dirs.iter().take(5) {
-            println!("  · 原目录 {d}：{n} 个文件已不在");
-        }
-    }
 
     for dir in against {
         if !dir.exists() {
@@ -1471,7 +1437,7 @@ fn coverage(db: &std::path::Path, against: &[PathBuf], top: usize) -> Result<()>
             let e = by_ext.entry(ext).or_insert((0, 0));
             e.0 += 1;
             e.1 += *b;
-            if canon.contains(&fingerprint(p, *b)) || canon.contains(&p.display().to_string()) {
+            if done.contains_key(&seg::path_fp(p)) {
                 seen += 1;
             } else {
                 missing.push((p.clone(), *b));
@@ -1511,16 +1477,11 @@ fn coverage(db: &std::path::Path, against: &[PathBuf], top: usize) -> Result<()>
                 dir.display()
             );
             println!(
-                "  ⚠️  每次 build 都以本次 --input 生成新的一代（旧一代保留可回滚），不会把上一批文件并进来；\n     要覆盖全部数据，请把所有目录一次性 --input 进来。"
+                "  ⚠️  每次 build 会新增一段并登记进 PARTS，查询时与旧段并集；\n     重跑上面的命令只会导入「还没入库」的文件（按路径哈希判重），不会重复。"
             );
         }
     }
     Ok(())
-}
-
-fn fingerprint(p: &std::path::Path, size: u64) -> String {
-    let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("{name}|{size}")
 }
 
 fn walk_files(dir: &std::path::Path, out: &mut Vec<(PathBuf, u64)>) -> Result<()> {

@@ -410,6 +410,9 @@ fn walk(
         let e = e?;
         let p = e.path();
         if p.is_dir() {
+            if junk_dir(&p) {
+                continue;
+            }
             walk(&p, out, t0, last)?;
         } else if p.is_file() {
             if supported(&p) {
@@ -430,7 +433,28 @@ fn walk(
 }
 
 /// 只收这些后缀；其余（图片、压缩包、可执行文件…）直接跳过，避免把二进制当文本解析
+/// 共享盘里混着的开发残留：整棵树跳过，别拿它当语料。
+/// 命中就跳过，不做"看一下内容"的猜测——这些目录里的东西对人名/电话没有一点价值。
+fn junk_dir(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return true; // .git / .m2 / .Trash / .Spotlight-V100 / $RECYCLE.BIN 之类
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "node_modules" | "__macosx" | "library" | "caches" | "vendor" | "target" | "dist" | "build"
+    )
+}
+
 fn supported(p: &Path) -> bool {
+    // 隐藏文件（.DS_Store / .localized / ._xxx 资源分支）不是语料
+    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+        if name.starts_with('.') {
+            return false;
+        }
+    }
     match p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()) {
         None => true, // 无扩展名的纯文本也收
         Some(e) => matches!(

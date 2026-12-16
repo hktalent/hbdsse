@@ -37,6 +37,16 @@ const REF_CKPT: usize = 1024;
 const ENT_CK: u64 = 1024;
 const IDX_MASK: u64 = (1u64 << 48) - 1;
 
+/// 段目录里记录「已导入文件指纹」的旁路文件：每行 `<路径 FNV64 哈希(16进制)>\t<字节数>`。
+/// 只存哈希，不落明文文件名/路径；用于跨次导入判重、按大小发现「导入后被改过」。
+pub const SOURCES: &str = "sources.idx";
+const FNV_BASIS: u64 = 0xcbf29ce484222325;
+
+/// 输入文件路径的稳定指纹：只存这个 64 位哈希，不落明文文件名/路径。
+pub fn path_fp(p: &Path) -> u64 {
+    crate::store::fnv1a64(FNV_BASIS, p.display().to_string().as_bytes())
+}
+
 pub fn pack_id(kind: u8, idx: u64) -> u64 {
     ((kind as u64) << 56) | (idx & IDX_MASK)
 }
@@ -1553,12 +1563,13 @@ fn ents_bytes(ents: &Vec<Ent>) -> u64 {
 
 /// 库里已经进过的文件（每个已封段的 manifest 里记着它吃掉了哪些文件）。
 /// 分批导入时用它跳过跑过的批次，重跑同一条命令不会重复导入。
-/// 已入库文件 → 当时记录的字节数（老段没这个字段就是 None）。
-/// 判重只看路径：同名文件重跑一律跳过，所以「导入后被改过」要靠这个数发现。
+/// 已入库文件指纹 → 当时记录的字节数（老段没这个字段就是 None）。
+/// 新段读旁路 `sources.idx`（只有 64 位路径哈希 + 大小，无明文文件名）；
+/// 旧段兼容读 manifest.json 里的 files / file_bytes，读取时现算哈希。
 pub fn imported_files_sized(
     dir: &Path,
-) -> Result<std::collections::HashMap<PathBuf, Option<u64>>> {
-    let mut out: std::collections::HashMap<PathBuf, Option<u64>> =
+) -> Result<std::collections::HashMap<u64, Option<u64>>> {
+    let mut out: std::collections::HashMap<u64, Option<u64>> =
         std::collections::HashMap::new();
     let mut gens: Vec<String> = crate::parts::read_parts(dir)?.into_iter().map(|(_, d)| d).collect();
     if gens.is_empty() {
@@ -1568,20 +1579,37 @@ pub fn imported_files_sized(
         }
     }
     for g in gens {
-        let mp = dir.join(&g).join("manifest.json");
+        let gd = dir.join(&g);
+        // 新格式：sources.idx（哈希 + 大小）
+        if let Ok(txt) = fs::read_to_string(gd.join(SOURCES)) {
+            for line in txt.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let mut it = line.split('\t');
+                let (Some(h), Some(sz)) = (it.next(), it.next()) else { continue };
+                if let Ok(hv) = u64::from_str_radix(h.trim(), 16) {
+                    out.insert(hv, sz.trim().parse::<u64>().ok());
+                }
+            }
+            continue;
+        }
+        // 旧格式：manifest.json 里还有明文文件名，读时现算哈希
+        let mp = gd.join("manifest.json");
         let Ok(txt) = fs::read_to_string(&mp) else { continue };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
         if let Some(arr) = v.get("files").and_then(|x| x.as_array()) {
             for f in arr {
                 if let Some(x) = f.as_str() {
-                    out.insert(PathBuf::from(x), None);
+                    out.insert(path_fp(Path::new(x)), None);
                 }
             }
         }
         if let Some(m) = v.get("file_bytes").and_then(|x| x.as_object()) {
             for (k, val) in m {
                 if let Some(n) = val.as_u64() {
-                    out.insert(PathBuf::from(k), Some(n));
+                    out.insert(path_fp(Path::new(k)), Some(n));
                 }
             }
         }
@@ -1611,6 +1639,98 @@ pub fn imported_files(dir: &Path) -> Result<std::collections::HashSet<PathBuf>> 
         }
     }
     Ok(out)
+}
+
+/// 隐私清理结果
+pub struct ScrubStats {
+    pub parts: usize,
+    pub files: usize,
+    pub skipped: usize,
+}
+
+/// 把已封段 `manifest.json` 里的源文件名/路径删掉，改写为旁路 `sources.idx`
+/// （只留路径哈希 + 大小，无明文）。幂等；只处理有 manifest.json 的已封段，
+/// 未封/正在写的那一代自动跳过。
+pub fn scrub(root: &Path) -> Result<ScrubStats> {
+    let mut st = ScrubStats { parts: 0, files: 0, skipped: 0 };
+    let rd = match fs::read_dir(root) {
+        Ok(r) => r,
+        Err(_) => return Ok(st),
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("gen-") {
+            continue;
+        }
+        let dir = e.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let mp = dir.join("manifest.json");
+        let Ok(txt) = fs::read_to_string(&mp) else { continue };
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            st.skipped += 1;
+            continue;
+        };
+        let raw_files: Vec<String> = v
+            .get("files")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let sizes: std::collections::HashMap<String, u64> = v
+            .get("file_bytes")
+            .and_then(|x| x.as_object())
+            .map(|m| m.iter().filter_map(|(k, val)| val.as_u64().map(|n| (k.clone(), n))).collect())
+            .unwrap_or_default();
+        // 没有旁路文件时，用 manifest 的文件表补写（大小未知就写 "-"，读侧会当成 None）
+        let sidecar = dir.join(SOURCES);
+        if !sidecar.exists() {
+            let mut items: Vec<(String, Option<u64>)> = Vec::new();
+            for f in &raw_files {
+                items.push((f.clone(), sizes.get(f).copied()));
+            }
+            if items.is_empty() {
+                for (f, sz) in &sizes {
+                    items.push((f.clone(), Some(*sz)));
+                }
+            }
+            if !items.is_empty() {
+                let mut s = String::new();
+                for (f, sz) in &items {
+                    let szs = match sz {
+                        Some(n) => n.to_string(),
+                        None => "-".to_string(),
+                    };
+                    s.push_str(&format!("{:016x}\t{}\n", path_fp(Path::new(f)), szs));
+                }
+                let tmp = dir.join(format!(".{SOURCES}.tmp"));
+                fs::write(&tmp, s.as_bytes())?;
+                fs::rename(&tmp, &sidecar)?;
+                st.files += items.len();
+            } else if v.get("files").is_some() || v.get("file_bytes").is_some() {
+                st.skipped += 1;
+            }
+        }
+        // 重写 manifest：去掉文件名相关字段，补 file_count
+        let had = v.get("inputs").is_some() || v.get("files").is_some() || v.get("file_bytes").is_some();
+        if had {
+            let cnt = v
+                .get("file_count")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(raw_files.len().max(sizes.len()) as u64);
+            if let Some(o) = v.as_object_mut() {
+                o.remove("inputs");
+                o.remove("files");
+                o.remove("file_bytes");
+                o.insert("file_count".to_string(), serde_json::Value::from(cnt));
+            }
+            let tmp = dir.join(".manifest.json.tmp");
+            fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
+            fs::rename(&tmp, &mp)?;
+        }
+        st.parts += 1;
+    }
+    Ok(st)
 }
 
 /// 把待导入的文件按体积切批（纯函数，便于单测）。
@@ -1652,7 +1772,7 @@ pub fn plan_batches(
     let mut skipped = 0usize;
     for p in all {
         let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        if let Some(was) = done.get(&p) {
+        if let Some(was) = done.get(&path_fp(&p)) {
             skipped += 1;
             // 只记了名字的老段（was=None）判断不了，跳过但不算"改过"
             if let Some(was) = was {
@@ -1696,8 +1816,8 @@ pub struct Audit {
     pub unknown: usize,
     /// 源里有、库里没有（新增或以前漏掉的；下次 build 会自动补）
     pub missing: Vec<(PathBuf, u64)>,
-    /// 库里有、源里已经没有（被删或改名；数据仍可查，只是无法再核对）
-    pub gone: Vec<PathBuf>,
+    /// 库里有、源里已经没有（被删或改名；数据仍可查）。只保留数量——manifest 不再存明文文件名
+    pub gone: usize,
 }
 
 pub fn audit(db: &Path, inputs: &[PathBuf]) -> Result<Audit> {
@@ -1710,27 +1830,24 @@ pub fn audit(db: &Path, inputs: &[PathBuf]) -> Result<Audit> {
         changed: Vec::new(),
         unknown: 0,
         missing: Vec::new(),
-        gone: Vec::new(),
+        gone: 0,
     };
-    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for p in all {
         let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         a.input_files += 1;
         a.input_bytes += sz;
-        seen.insert(p.clone());
-        match done.get(&p) {
+        let fp = path_fp(&p);
+        seen.insert(fp);
+        match done.get(&fp) {
             None => a.missing.push((p, sz)),
             Some(None) => a.unknown += 1,
             Some(Some(was)) if *was == sz => a.ok += 1,
             Some(Some(was)) => a.changed.push((p, *was, sz)),
         }
     }
-    for p in done.keys() {
-        if !seen.contains(p) {
-            a.gone.push(p.clone());
-        }
-    }
-    a.gone.sort();
+    // 库里有、源里已经没有：只统计数量（manifest 不再存明文文件名，无法再列出名字）
+    a.gone = done.keys().filter(|h| !seen.contains(*h)).count();
     Ok(a)
 }
 
@@ -3065,6 +3182,19 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     // ---- 这一段是第几段：多段拼装靠它给实体 ID 编码（kind|part|idx）
     let part_no = crate::parts::next_part_no(&opts.dir)?;
 
+    // 隐私：manifest.json 只留统计，绝不写源文件名/路径。
+    // 判重与审计所需的「已导入哪些文件」改存旁路 sources.idx：
+    //   每行 `<路径 FNV64 哈希(16进制)>\t<字节数>`，无明文文件名，
+    //   但仍能按路径判重、按大小发现「导入后被改过」。
+    let mut sources = String::new();
+    for p in &files {
+        let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        sources.push_str(&format!("{:016x}\t{}\n", path_fp(p), sz));
+    }
+    let src_tmp = out.join(format!(".{SOURCES}.tmp"));
+    fs::write(&src_tmp, sources.as_bytes())?;
+    fs::rename(&src_tmp, out.join(SOURCES))?;
+
     let manifest = json!({
         "version": 3,
         "part": part_no,
@@ -3072,16 +3202,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         "entities": per_kind,
         "edges": edges,
         "bytes_in": bytes_in,
-        "inputs": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-        "files": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-        // 每个文件当时的字节数：以后 audit 就能发现「同名文件导入后被改过」
-        "file_bytes": files
-            .iter()
-            .filter_map(|p| {
-                let n = fs::metadata(p).ok()?.len();
-                Some((p.display().to_string(), serde_json::Value::from(n)))
-            })
-            .collect::<serde_json::Map<String, serde_json::Value>>(),
+        "file_count": files.len(),
     });
     fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
 
