@@ -191,6 +191,16 @@ pub fn search(store: &dyn GraphStore, q: &str, kind: Option<Kind>, limit: usize)
             }
         }
     }
+    // 4) 同名去重：一个人可能同时以「姓名」和「经办人」两种身份入库（自己既是被记录人，
+    //    也在别人的记录里当经办人）。两边的值完全一样时只留一个种子——姓名排在经办人前面，
+    //    所以保留下来的是姓名节点。否则查「邓燕」会画出两个一模一样、互不相连的中心节点。
+    let mut name_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    out.retain(|n| {
+        if n.kind != Kind::Name.as_str() && n.kind != Kind::Agent.as_str() {
+            return true;
+        }
+        name_seen.insert(n.label.clone())
+    });
     out.sort_by(|a, b| b.hits.cmp(&a.hits));
     out.truncate(limit);
     Ok(out)

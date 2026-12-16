@@ -34,6 +34,9 @@
   #q{flex:1 1 auto;width:100%;min-width:0;height:32px;border-radius:8px;border:1px solid var(--line);
     background:#0a1018;color:var(--fg);padding:0 12px;outline:none}
   #q:focus{border-color:#2f6fbf;box-shadow:0 0 0 3px #2f6fbf22}
+  /* 查询进行中：输入框只读、按钮禁用，结果没回来之前不允许改词或重复提交 */
+  #q[readonly]{opacity:.7;cursor:progress}
+  #go:disabled{opacity:.5;cursor:progress}
   /* 空图（还没有查询结果）时：搜索框放大并上移到偏上位置；尺寸随窗口自适应缩放 */
   body.empty .searchbar{position:fixed;left:50vw;top:38vh;transform:translate(-50%,-50%);
     width:clamp(340px, 70vw, 1200px);flex:none;z-index:45}
@@ -53,7 +56,7 @@
   header button{flex:0 0 auto;white-space:nowrap}
   .brand{flex:0 0 auto;white-space:nowrap}
   /* 库概况：默认只留一个 ⓘ，悬停或点击才展开那段"记录/节点/边 + 各类型" */
-  .iwrap{position:relative;margin-left:auto;flex:0 0 auto}
+  .iwrap{position:relative;margin-left:0;flex:0 0 auto}
   .ibtn{width:24px;height:24px;padding:0;border-radius:50%;cursor:pointer;
     font:italic 600 13px/1 ui-monospace,SFMono-Regular,monospace;
     color:#8fa6c4;background:#141b28;border:1px solid var(--line)}
@@ -101,6 +104,12 @@
   .chatbtn{display:inline-flex;align-items:center;gap:4px;height:32px;padding:0 10px;border-radius:8px;
     border:1px solid var(--line);background:#182234;color:var(--fg);text-decoration:none;font-size:12px;white-space:nowrap;flex:0 0 auto}
   .chatbtn:hover{background:#1f2c42}
+  /* 顶栏右侧：💬 聊天 / ⓘ 库概况 / 语言 / ⚙，统一成同尺寸小按钮 */
+  #iBtn{width:32px;height:32px;border-radius:8px;font:600 14px/1 inherit;font-style:normal;
+    display:inline-flex;align-items:center;justify-content:center;
+    color:#cfe0f2;background:#182234;border:1px solid var(--line)}
+  #iBtn:hover,.iwrap:hover #iBtn,#iBtn.on{color:#eaf4ff;border-color:#2f6fbf;background:#1f2c42}
+  #iwrap #infoLabel{display:none}
   .navpop .kwrap,.navpop .iwrap{width:100%}
   .navpop .kwrap > button,.navpop .iwrap > button{display:flex;align-items:center;gap:8px;width:100%;text-align:left;
     padding:8px 10px;border:0;border-radius:7px;background:transparent;color:#cfe0f2;font-size:13px;box-sizing:border-box}
@@ -110,9 +119,9 @@
   .navpop .iwrap{margin-left:0}
   .navpop #filterPop,.navpop #kindsPop,.navpop #iPop{left:auto;right:calc(100% + 10px);top:0}
   .navpop #filterPop::before{left:auto;right:-12px;top:0;bottom:0;width:12px;height:auto}
-  .navpop #userbox{display:flex;flex-direction:column;align-items:stretch;gap:2px;white-space:normal}
-  .navpop #userbox .ub-head{display:flex;flex-direction:column;gap:2px;padding:4px 10px 6px}
-  .navpop #userbox .ub-role{color:var(--dim);font-size:11px}
+  .navpop .userbox{display:flex;flex-direction:column;align-items:stretch;gap:2px;white-space:normal}
+  .navpop .userbox .ub-head{display:flex;align-items:center;gap:8px;padding:4px 10px 6px;white-space:nowrap}
+  .navpop .userbox .ub-role{color:var(--dim);font-size:11px}
   /* 顶栏“菜单”下拉：适配 / 三维 / 左右栏 / 语言都收进来，避免一排按钮 */
   .navpop{left:auto;right:0;width:196px;padding:6px;display:flex;flex-direction:column;gap:2px}
   .navpop[hidden]{display:none}
@@ -121,6 +130,10 @@
   .navpop .navitem:hover{background:#1b2f4d;color:#eaf4ff}
   .navpop .navitem.on{background:#1b2f4d;color:#dbeaff}
   .navpop .navsep{height:1px;margin:4px 6px;background:var(--line)}
+  /* 菜单图标统一成同宽同高的方框（图形字符、emoji、⏻ 这类字形宽窄不一样），
+     这样每个图标占的宽度一致，图标到文字的间距也就一致了 */
+  .navpop .ic{flex:0 0 18px;width:18px;height:18px;display:inline-flex;align-items:center;
+    justify-content:center;font-size:14px;line-height:1;font-style:normal;overflow:hidden}
   .k.strict.on{background:#22190a;border-color:#5a4213;color:#ffd166}
   @media (max-width:1599px){.k .t{display:none}}
   /* 筛选面板：性别 chip + 最大年龄下拉，与「类型」面板同款弹层 */
@@ -256,7 +269,7 @@
   <header>
     <div class="brand">HBD<span>SSE</span></div>
     <div class="kwrap" id="filterWrap">
-      <button id="filterBtn" class="tgl" title="按性别 / 最大年龄筛选钻探结果（快捷键 f）">🎚 <span id="filterLabel">筛选</span> <span id="filterN"></span></button>
+      <button id="filterBtn" class="tgl" title="按性别 / 最大年龄筛选钻探结果（快捷键 f）"><span class="ic">🎚</span><span id="filterLabel">筛选</span><span id="filterN"></span></button>
       <div class="pop" id="filterPop" hidden>
         <div class="pop-h"><span id="filterTitle">筛选条件</span><button id="filterX" title="关闭">×</button></div>
         <div class="frow"><span class="flab" id="sexLab">性别</span>
@@ -288,7 +301,7 @@
       <button id="go">查询</button>
     </div>
     <div class="kwrap">
-      <button id="kindsBtn" class="tgl" title="选择显示哪些类型（快捷键 t）">🏷 <span id="kindsLabel">类型</span> <span id="kindsN">4</span></button>
+      <button id="kindsBtn" class="tgl" title="选择显示哪些类型（快捷键 t）"><span class="ic">🏷</span><span id="kindsLabel">类型</span><span id="kindsN">4</span></button>
       <div class="pop" id="kindsPop" hidden>
         <div class="pop-h"><span id="kindsTitle">显示哪些类型</span><button id="kindsX" title="关闭">×</button></div>
         <div class="kinds" id="kinds"></div>
@@ -296,27 +309,28 @@
       </div>
     </div>
     <a id="chatBtn" class="chatbtn" href="https://chat.51pwn.com/?cnId=HDBSSE&atRd=true&stChat=1" target="_blank" rel="noopener noreferrer" title="聊天 / chat" aria-label="聊天 / chat">💬</a>
-    <div class="kwrap" id="navWrap">
-      <button id="navBtn" class="tgl" title="系统设置 / Settings" aria-label="系统设置">⚙</button>
-      <div class="pop navpop" id="navPop" hidden>
-        <button id="fit" class="navitem">适配</button>
-        <button id="mode3d" class="navitem" title="切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放">🌐 3D</button>
-        <div class="navsep"></div>
-        <button id="tglLeft" class="navitem" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
-        <button id="tglRight" class="navitem" title="显示/隐藏右栏：节点详情（快捷键 ]）">详情 ◨</button>
-        <div class="navsep"></div>
-        <div id="navSubs"></div>
-        <div class="navsep"></div>
-        <button id="langBtn" class="navitem" title="切换语言 / Switch language">EN</button>
-        <div class="navsep"></div>
-        <div class="userbox" id="userbox"></div>
-      </div>
-    </div>
     <div class="iwrap" id="iwrap">
       <button class="ibtn" id="iBtn" title="库的规模与各类型数量" aria-label="库概况">ⓘ <span id="infoLabel">库概况</span></button>
       <div class="ipop" id="iPop" hidden>
         <div class="pop-h"><span id="infoTitle">库概况</span><button id="iX" title="关闭">×</button></div>
         <div class="stats" id="stats">加载中…</div>
+      </div>
+    </div>
+    <button id="langBtn" class="chatbtn" title="切换语言 / Switch language">EN</button>
+    <div class="kwrap" id="navWrap">
+      <button id="navBtn" class="tgl" title="系统设置 / Settings" aria-label="系统设置">⚙</button>
+      <div class="pop navpop" id="navPop" hidden>
+        <div class="userbox" id="userbox"></div>
+        <div class="navsep"></div>
+        <button id="fit" class="navitem"><span class="ic">⛶</span><span class="tx">适配</span></button>
+        <button id="mode3d" class="navitem" title="切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放"><span class="ic">🌐</span><span class="tx">3D</span></button>
+        <div class="navsep"></div>
+        <button id="tglLeft" class="navitem" title="显示/隐藏左栏：命中、图例（快捷键 [）"><span class="ic">◧</span><span class="tx">命中</span></button>
+        <button id="tglRight" class="navitem" title="显示/隐藏右栏：节点详情（快捷键 ]）"><span class="ic">◨</span><span class="tx">详情</span></button>
+        <div class="navsep"></div>
+        <div id="navSubs"></div>
+        <div class="navsep"></div>
+        <div class="userbox" id="userfoot"></div>
       </div>
     </div>
   </header>
@@ -435,7 +449,7 @@ let LANG = 'zh';
 const KIND_EN = { name:'Name', phone:'Phone', idcard:'ID Card', address:'Address', postal:'Postal', agent:'Agent' };
 const I18N = {
   zh: {
-    'go':'查询', 'fit':'适配', 'left':'◧ 命中', 'right':'详情 ◨',
+    'go':'查询', 'fit':'适配', 'left':'命中', 'right':'详情',
     'filter':'筛选', 'kinds':'类型', 'menu':'菜单', 'langSwitch':'EN',
     't.filter':'按性别 / 最大年龄筛选钻探结果（快捷键 f）',
     't.kinds':'选择显示哪些类型（快捷键 t）',
@@ -465,12 +479,12 @@ const I18N = {
     'f.level':'已到第 3 层，不再展开', 'f.expanded':'该节点已展开完毕',
     'f.copied':'已复制', 'f.copyFail':'复制失败：',
     'lg.title':'HBDSSE · 登录', 'lg.sub':'仅可查询管理员授权的身份证 / 手机号', 'lg.user':'帐号', 'lg.pass':'密码', 'lg.btn':'登录',
-    'u.admin':'管理员', 'u.allow':'授权 {n} 个号码', 'u.users':'帐号', 'u.security':'🛡 安全', 'u.logout':'退出',
+    'u.admin':'管理员', 'u.allow':'授权 {n} 个号码', 'u.users':'帐号', 'u.security':'安全', 'u.logout':'退出',
     'toast.empty':'没有命中「{kw}」换个写法试试：姓名用全名，电话用 11 位，身份证 18 位',
     'toast.undrawable':'「{kw}」画不出来',
   },
   en: {
-    'go':'Search', 'fit':'Fit', 'left':'◧ Hits', 'right':'Details ◨',
+    'go':'Search', 'fit':'Fit', 'left':'Hits', 'right':'Details',
     'filter':'Filter', 'kinds':'Types', 'menu':'Menu', 'langSwitch':'中',
     't.filter':'Filter drill-down results by sex / max age (shortcut f)',
     't.kinds':'Choose which types to show (shortcut t)',
@@ -500,7 +514,7 @@ const I18N = {
     'f.level':'Level 3 reached, cannot expand', 'f.expanded':'This node is fully expanded',
     'f.copied':'Copied', 'f.copyFail':'Copy failed: ',
     'lg.title':'HBDSSE · Sign in', 'lg.sub':'You may query only admin-authorized ID / phone numbers', 'lg.user':'Account', 'lg.pass':'Password', 'lg.btn':'Sign in',
-    'u.admin':'Admin', 'u.allow':'{n} numbers authorized', 'u.users':'Users', 'u.security':'🛡 Security', 'u.logout':'Sign out',
+    'u.admin':'Admin', 'u.allow':'{n} numbers authorized', 'u.users':'Users', 'u.security':'Security', 'u.logout':'Sign out',
     'toast.empty':'No match for 「{kw}」. Try a full name, an 11-digit phone, or an 18-digit ID',
     'toast.undrawable':'「{kw}」cannot be drawn',
   },
@@ -515,8 +529,8 @@ function applyI18n(){
   const S = (sel, txt) => { const el = document.querySelector(sel); if (el) el.textContent = txt; };
   const H = (sel, html) => { const el = document.querySelector(sel); if (el) el.innerHTML = html; };
   const T = (sel, title) => { const el = document.querySelector(sel); if (el) el.title = title; };
-  S('#go', t('go')); S('#fit', t('fit'));
-  S('#tglLeft', t('left')); S('#tglRight', t('right'));
+  S('#go', t('go')); S('#fit .tx', t('fit'));
+  S('#tglLeft .tx', t('left')); S('#tglRight .tx', t('right'));
   S('#kindsLabel', t('kinds')); S('#filterLabel', t('filter'));
   S('#infoLabel', t('info.title')); T('#navBtn', t('t.menu'));
   T('#chatBtn', '聊天 / chat');
@@ -721,6 +735,7 @@ const state = {
   seedId: null,           // 这一屏是从哪个节点查出来的
   seedKind: null,         // 它的类型（手机号 / 身份证时给关联线加箭头和流动）
   qseq: 0,                // 查询序号：新查询开始后，上一轮没返回的请求结果要作废
+  searching: false,       // 查询请求在路上：输入框只读、查询按钮禁用
   inflight: new Set(),    // 正在请求中的节点 id：同一个节点只发一次，避免并发重复拉取
   flow: 0,                // 流动虚线的相位      // ⓘ 库概况被点住没（点住后不随鼠标移开而收起）
   // 严格位数：身份证只认 18 位、电话只认 11 位（挡掉 9 位序号、14 位占位号这类噪声）
@@ -2147,17 +2162,54 @@ function cleanQuery(v){
     .trim();
 }
 
+/* 种子里同名的只留一个：同一个人既是「姓名」实体、又在别人的记录里当「经办人」实体，
+   接口会返回两个标签完全相同的中心节点，看起来就像重复数据。留命中数大的那个，
+   连带删掉挂在它身上的边，避免画出悬空的连线。 */
+function dedupeSeeds(g){
+  const keep = new Map();          // 标签 -> 保留的种子
+  const drop = new Set();
+  for (const n of g.nodes){
+    if ((n.level || 0) !== 0) continue;
+    if (n.kind !== 'name' && n.kind !== 'agent') continue;
+    const prev = keep.get(n.label);
+    if (!prev){ keep.set(n.label, n); continue; }
+    const winner = (prev.hits || 0) >= (n.hits || 0) ? prev : n;
+    const loser  = winner === prev ? n : prev;
+    keep.set(n.label, winner);
+    drop.add(loser.id);
+  }
+  if (!drop.size) return;
+  g.nodes = g.nodes.filter(n => !drop.has(n.id));
+  g.edges = g.edges.filter(e => !drop.has(e.source) && !drop.has(e.target));
+}
+
+/* 查询进行中：把输入框与查询按钮锁住。结果没回来之前既不能改词，也不能再点一次 */
+function setSearchBusy(on){
+  state.searching = !!on;
+  const box = document.getElementById('q');
+  const btn = document.getElementById('go');
+  if (box){ box.readOnly = !!on; box.setAttribute('aria-busy', on ? 'true' : 'false'); }
+  if (btn) btn.disabled = !!on;
+}
+
 async function doSearch(raw){
   const kw = cleanQuery(raw);
-  if (!kw) return;
+  if (!kw || state.searching) return;   // 上一包结果还没回来：忽略这次提交
   const seq = ++state.qseq;      // 新查询：上一轮还没返回的请求结果据此作废
   const box = document.getElementById('q');
   if (box && box.value !== kw) box.value = kw;   // 输入框里也清掉，让人看到实际查的是什么
   state.lastQuery = kw;
   clearGraph();
-  const kp = kindParam();
-  const g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
+  setSearchBusy(true);
+  let g;
+  try {
+    const kp = kindParam();
+    g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
+  } finally {
+    setSearchBusy(false);
+  }
   if (seq !== state.qseq) return;      // 请求途中又查了别的：这包结果作废，别混进新图
+  dedupeSeeds(g);                      // 同一人既是姓名又是经办人：只画一个中心节点
   if (!g.nodes.length){ clearGraph(); toastEmpty(kw); return; }
   mergeGraph(g);
   if (![...state.nodes.values()].some(shown)){
@@ -3224,10 +3276,13 @@ function renderUserbox(){
   const admin = ME.role === 'admin';
   const n = (ME.allow || []).length;
   box.innerHTML =
-    `<div class="ub-head"><span class="who">${esc(ME.name)}</span><span class="ub-role">${admin ? t('u.admin') : t('u.allow').replace('{n}', n)}</span></div>` +
-    (admin ? `<button id="btnUsers" class="navitem" title="${L('账号管理：新建账号、改密码、改授权、删除','Accounts: create, reset password, edit access, delete')}">${t('u.users')}</button>` : '') +
-    (admin ? `<button id="btnSecurity" class="navitem" title="${L('安全中心：查看与解封被拉黑的 IP','Security: view and unblock blocked IPs')}">${t('u.security')}</button>` : '') +
-    `<button id="btnLogout" class="navitem" title="${L('退出登录','Sign out')}">${t('u.logout')}</button>`;
+    `<div class="ub-head"><span class="ic">👤</span><span class="who">${esc(ME.name)}<span class="ub-role">(${admin ? t('u.admin') : t('u.allow').replace('{n}', n)})</span></span></div>` +
+    (admin ? `<button id="btnUsers" class="navitem" title="${L('账号管理：新建账号、改密码、改授权、删除','Accounts: create, reset password, edit access, delete')}"><span class="ic">👤</span><span class="tx">${t('u.users')}</span></button>` : '') +
+    (admin ? `<button id="btnSecurity" class="navitem" title="${L('安全中心：查看与解封被拉黑的 IP','Security: view and unblock blocked IPs')}"><span class="ic">🛡</span><span class="tx">${t('u.security')}</span></button>` : '');
+  // 退出固定放在菜单最后一项
+  const foot = document.getElementById('userfoot');
+  if (foot) foot.innerHTML =
+    `<button id="btnLogout" class="navitem" title="${L('退出登录','Sign out')}"><span class="ic">⏻</span><span class="tx">${t('u.logout')}</span></button>`;
   const bu = document.getElementById('btnUsers');
   if (bu) bu.onclick = openUsers;
   const bs = document.getElementById('btnSecurity');
@@ -3470,8 +3525,8 @@ document.addEventListener('click', ev => {
 });
 
 /* 顶栏“设置”下拉：点齿轮开合，点菜单项 / 空白处 / Esc 关闭。
-   筛选 / 类型 / 库概况 三块整体搬进菜单（保留原 id 与弹层，事件绑定不受影响），
-   它们各自的面板从菜单向左飞出。 */
+   筛选 / 类型 两块整体搬进菜单（保留原 id 与弹层，事件绑定不受影响），
+   它们各自的面板从菜单向左飞出；库概况、语言已移到顶栏，不再进菜单。 */
 (() => {
   const wrap = document.getElementById('navWrap');
   const btn = document.getElementById('navBtn');
@@ -3480,16 +3535,16 @@ document.addEventListener('click', ev => {
   const subs = document.getElementById('navSubs');
   if (subs){
     const kbtn = document.getElementById('kindsBtn');
-    [document.getElementById('filterWrap'), kbtn ? kbtn.closest('.kwrap') : null, document.getElementById('iwrap')]
+    [document.getElementById('filterWrap'), kbtn ? kbtn.closest('.kwrap') : null]
       .forEach(el => { if (el) subs.appendChild(el); });
   }
   const hideSubs = () => {
-    [['filterPop','filterBtn'], ['kindsPop','kindsBtn'], ['iPop','iBtn']].forEach(([p, b]) => {
+    [['filterPop','filterBtn'], ['kindsPop','kindsBtn']].forEach(([p, b]) => {
       const pe = document.getElementById(p), be = document.getElementById(b);
       if (pe) pe.hidden = true;
       if (be) be.classList.remove('on');
     });
-    state.filterPinned = false; state.infoPinned = false;
+    state.filterPinned = false;
   };
   const open = (show) => {
     pop.hidden = !show; btn.classList.toggle('on', !!show);
