@@ -44,6 +44,8 @@
     padding:0 clamp(14px, 1.8vw, 30px);border-radius:clamp(10px, 1.1vw, 16px)}
   body.empty .searchbar #go{height:clamp(46px, 6.4vh, 80px);padding:0 clamp(18px, 2.2vw, 40px);
     font-size:clamp(15px, 1.6vw, 24px);border-radius:clamp(10px, 1.1vw, 16px)}
+  body.empty .searchbar #filterBtn{height:clamp(46px, 6.4vh, 80px);padding:0 clamp(12px, 1.4vw, 24px);
+    font-size:clamp(13px, 1.4vw, 20px);border-radius:clamp(10px, 1.1vw, 16px)}
   body.empty #hint{display:none}
   button{background:#182234;color:var(--fg);border:1px solid var(--line);border-radius:8px;
     padding:6px 12px;cursor:pointer}
@@ -117,8 +119,7 @@
   .navpop .kwrap > button::after{display:none}
   .navpop .ibtn{width:auto;height:auto;border-radius:7px;font:13px/1 inherit;font-style:normal;color:#cfe0f2;background:transparent;border:0}
   .navpop .iwrap{margin-left:0}
-  .navpop #filterPop,.navpop #kindsPop,.navpop #iPop{left:auto;right:calc(100% + 10px);top:0}
-  .navpop #filterPop::before{left:auto;right:-12px;top:0;bottom:0;width:12px;height:auto}
+  .navpop #kindsPop,.navpop #iPop{left:auto;right:calc(100% + 10px);top:0}
   .navpop .userbox{display:flex;flex-direction:column;align-items:stretch;gap:2px;white-space:normal}
   .navpop .userbox .ub-head{display:flex;align-items:center;gap:8px;padding:4px 10px 6px;white-space:nowrap}
   .navpop .userbox .ub-role{color:var(--dim);font-size:11px}
@@ -132,17 +133,24 @@
   .navpop .navsep{height:1px;margin:4px 6px;background:var(--line)}
   /* 菜单图标统一成同宽同高的方框（图形字符、emoji、⏻ 这类字形宽窄不一样），
      这样每个图标占的宽度一致，图标到文字的间距也就一致了 */
-  .navpop .ic{flex:0 0 18px;width:18px;height:18px;display:inline-flex;align-items:center;
+  .navpop .ic,#filterWrap .ic{flex:0 0 18px;width:18px;height:18px;display:inline-flex;align-items:center;
     justify-content:center;font-size:14px;line-height:1;font-style:normal;overflow:hidden}
   .k.strict.on{background:#22190a;border-color:#5a4213;color:#ffd166}
   @media (max-width:1599px){.k .t{display:none}}
-  /* 筛选面板：性别 chip + 最大年龄下拉，与「类型」面板同款弹层 */
+  /* 筛选面板：性别 chip + 年龄范围 + 归属地关键词，与「类型」面板同款弹层 */
   .frow{display:flex;align-items:center;gap:8px;margin:6px 0}
+  .frow-end{justify-content:flex-end;margin-top:8px}
   .flab{flex:0 0 56px;font-size:12px;color:var(--dim)}
   .fchips{display:flex;gap:6px;flex-wrap:wrap}
-  .fsel{flex:1 1 auto;min-width:0;height:28px;border-radius:7px;border:1px solid var(--line);
+  .fnum{flex:0 0 62px;width:62px;height:28px;border-radius:7px;border:1px solid var(--line);
     background:#0a1018;color:var(--fg);padding:0 8px;outline:none;font:inherit}
-  .fsel:focus{border-color:#2f6fbf}
+  .fsep{color:var(--dim);font-size:12px}
+  .finput{flex:1 1 auto;min-width:0;height:28px;border-radius:7px;border:1px solid var(--line);
+    background:#0a1018;color:var(--fg);padding:0 8px;outline:none;font:inherit}
+  .fnum:focus,.finput:focus{border-color:#2f6fbf}
+  .fchk{flex:0 0 auto;width:14px;height:14px;margin:0;accent-color:#4f9dff;cursor:pointer}
+  .fnum:disabled{opacity:.45;cursor:not-allowed}
+  #filterWrap #filterBtn{display:inline-flex;align-items:center;gap:4px}
   #filterN.on-badge{color:#ffd166;font-weight:600}
   button.tgl.active{border-color:#5a4213;color:#ffd166;background:#22190a}
   /* 筛选面板悬停展开：用一块透明桥接垫住按钮与弹层之间的缝，
@@ -268,33 +276,31 @@
 <div id="app">
   <header>
     <div class="brand">HBD<span>SSE</span></div>
-    <div class="kwrap" id="filterWrap">
-      <button id="filterBtn" class="tgl" title="按性别 / 最大年龄筛选钻探结果（快捷键 f）"><span class="ic">🎚</span><span id="filterLabel">筛选</span><span id="filterN"></span></button>
-      <div class="pop" id="filterPop" hidden>
-        <div class="pop-h"><span id="filterTitle">筛选条件</span><button id="filterX" title="关闭">×</button></div>
-        <div class="frow"><span class="flab" id="sexLab">性别</span>
-          <div class="fchips" id="sexChips">
-            <button class="k on" data-sex="">不限</button>
-            <button class="k" data-sex="male">♂ 男</button>
-            <button class="k" data-sex="female">♀ 女</button>
-          </div>
-        </div>
-        <div class="frow"><span class="flab" id="ageLab">最大年龄</span>
-          <select id="maxAgeSel" class="fsel" title="只保留年龄不超过该值的人（按身份证生日算）">
-            <option value="">不限</option>
-            <option value="18">≤ 18</option><option value="20">≤ 20</option><option value="22">≤ 22</option>
-            <option value="25">≤ 25</option><option value="28">≤ 28</option><option value="30">≤ 30</option>
-            <option value="35">≤ 35</option><option value="40">≤ 40</option><option value="45">≤ 45</option>
-            <option value="50">≤ 50</option><option value="55">≤ 55</option><option value="60">≤ 60</option>
-            <option value="65">≤ 65</option><option value="70">≤ 70</option><option value="75">≤ 75</option>
-            <option value="80">≤ 80</option>
-          </select>
-          <button class="k" id="filterReset" title="清空性别与年龄筛选">重置</button>
-        </div>
-        <div class="pop-f" id="filterNote">只作用于展开出来的节点：性别 / 年龄按身份证号自动判定，不满足的人不上图；种子节点与还没判出性别的节点不受影响。</div>
-      </div>
-    </div>
     <div class="searchbar" id="searchBar">
+      <div class="kwrap" id="filterWrap">
+        <button id="filterBtn" class="tgl" title="按性别 / 年龄 / 归属地筛选钻探结果（快捷键 f）"><span class="ic">🎚</span><span id="filterLabel">筛选</span><span id="filterN"></span></button>
+        <div class="pop" id="filterPop" hidden>
+          <div class="pop-h"><span id="filterTitle">筛选条件</span><button id="filterX" title="关闭">×</button></div>
+          <div class="frow"><span class="flab" id="sexLab">性别</span>
+            <div class="fchips" id="sexChips">
+              <button class="k on" data-sex="">不限</button>
+              <button class="k" data-sex="male">♂ 男</button>
+              <button class="k" data-sex="female">♀ 女</button>
+            </div>
+          </div>
+          <div class="frow"><span class="flab" id="ageLab">年龄</span>
+            <input id="ageOn" class="fchk" type="checkbox" title="勾选后按年龄段过滤">
+            <input id="minAge" class="fnum" type="number" min="0" max="130" step="1" inputmode="numeric" placeholder="最小" title="最小年龄（含）" value="15">
+            <span class="fsep">~</span>
+            <input id="maxAge" class="fnum" type="number" min="0" max="130" step="1" inputmode="numeric" placeholder="最大" title="最大年龄（含）" value="25">
+          </div>
+          <div class="frow"><span class="flab" id="regLab">归属地</span>
+            <input id="regFilter" class="finput" type="text" autocomplete="off" placeholder="如：四川、新津、眉山">
+          </div>
+          <div class="frow frow-end"><button class="k" id="filterReset" title="清空性别、年龄与归属地筛选">重置</button></div>
+          <div class="pop-f" id="filterNote">只作用于展开出来的节点：性别 / 年龄 / 归属地按身份证号自动判定，不满足的人不上图；种子节点与还没判出性别的节点不受影响。</div>
+        </div>
+      </div>
       <div class="qwrap">
         <input id="q" name="q" autocomplete="off" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
       </div>
@@ -451,7 +457,7 @@ const I18N = {
   zh: {
     'go':'查询', 'fit':'适配', 'left':'命中', 'right':'详情',
     'filter':'筛选', 'kinds':'类型', 'menu':'菜单', 'langSwitch':'EN',
-    't.filter':'按性别 / 最大年龄筛选钻探结果（快捷键 f）',
+    't.filter':'按性别 / 年龄 / 身份证归属地筛选钻探结果（快捷键 f）',
     't.kinds':'选择显示哪些类型（快捷键 t）',
     't.menu':'系统设置',
     't.mode3d':'切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放',
@@ -459,8 +465,12 @@ const I18N = {
     't.right':'显示/隐藏右栏：节点详情（快捷键 ]）',
     't.info':'库的规模与各类型数量', 't.lang':'切换语言 / Switch language',
     'info.title':'库概况', 'info.loading':'加载中…',
-    'filter.title':'筛选条件', 'sex':'性别', 'age':'最大年龄', 'any':'不限', 'male':'♂ 男', 'female':'♀ 女', 'reset':'重置',
-    'filter.note':'只作用于展开出来的节点：性别 / 年龄按身份证号自动判定，不满足的人不上图；种子节点与还没判出性别的节点不受影响。',
+    'filter.title':'筛选条件', 'sex':'性别', 'age':'年龄', 'region':'归属地', 'any':'不限', 'male':'♂ 男', 'female':'♀ 女', 'reset':'重置',
+    'age.minPh':'最小', 'age.maxPh':'最大', 'region.ph':'如：四川、新津、眉山（多个用逗号分隔）',
+    't.minAge':'最小年龄（含），按身份证生日算', 't.maxAge':'最大年龄（含），按身份证生日算',
+    't.ageOn':'勾选后按年龄段过滤（默认 15~25）',
+    't.region':'身份证归属地模糊过滤：多个关键词用逗号或空格分隔，命中任意一个即保留',
+    'filter.note':'只作用于展开出来的节点：性别 / 年龄 / 归属地按身份证号自动判定，不满足的人不上图；年龄需先勾选才生效，归属地支持省份、城市、区县的关键词模糊匹配（多个用逗号或空格分隔，命中任一即可）；种子节点与还没判出性别的节点不受影响。',
     't.maxAge':'只保留年龄不超过该值的人（按身份证生日算）',
     'kinds.title':'显示哪些类型', 'strict':'± 位数',
     'kinds.note':'查到的节点永远显示。<b>电话只画手机号</b>（座机、400/800 不画）；<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。',
@@ -486,7 +496,7 @@ const I18N = {
   en: {
     'go':'Search', 'fit':'Fit', 'left':'Hits', 'right':'Details',
     'filter':'Filter', 'kinds':'Types', 'menu':'Menu', 'langSwitch':'中',
-    't.filter':'Filter drill-down results by sex / max age (shortcut f)',
+    't.filter':'Filter drill-down results by sex / age / ID region (shortcut f)',
     't.kinds':'Choose which types to show (shortcut t)',
     't.menu':'Settings',
     't.mode3d':'Toggle 3D sphere view (key 3): drag to rotate, wheel to zoom',
@@ -494,8 +504,12 @@ const I18N = {
     't.right':'Show/hide right panel: details (])',
     't.info':'Database size and counts by type', 't.lang':'切换语言 / Switch language',
     'info.title':'Overview', 'info.loading':'Loading…',
-    'filter.title':'Filters', 'sex':'Sex', 'age':'Max age', 'any':'Any', 'male':'♂ Male', 'female':'♀ Female', 'reset':'Reset',
-    'filter.note':'Applies only to expanded nodes: sex / age are derived from the ID number; non-matching people are hidden. The seed node and nodes without a determinable sex are unaffected.',
+    'filter.title':'Filters', 'sex':'Sex', 'age':'Age', 'region':'Region', 'any':'Any', 'male':'♂ Male', 'female':'♀ Female', 'reset':'Reset',
+    'age.minPh':'Min', 'age.maxPh':'Max', 'region.ph':'e.g. Sichuan, Xinjin (comma separated)',
+    't.minAge':'Minimum age (inclusive), from the ID birth date', 't.maxAge':'Maximum age (inclusive), from the ID birth date',
+    't.ageOn':'Check to filter by age range (default 15~25)',
+    't.region':'Fuzzy filter on ID region: multiple keywords separated by comma/space, keep if any matches',
+    'filter.note':'Applies only to expanded nodes: sex / age / region are derived from the ID number; non-matching people are hidden. Tick the age checkbox to enable the age range; region matches province, city or district keywords (multiple keywords separated by comma/space, any match keeps). The seed node and nodes without a determinable sex are unaffected.',
     't.maxAge':'Keep only people at or under this age (from ID birth date)',
     'kinds.title':'Types to show', 'strict':'± length',
     'kinds.note':'Matched nodes are always shown. <b>Only mobile numbers are drawn</b> (landlines, 400/800 excluded); <b>± length</b> filters out serial/placeholder numbers and implausible ID ages.',
@@ -543,13 +557,19 @@ function applyI18n(){
   S('#leftHitsSec', t('sec.hits')); S('#leftLegendSec', t('sec.legend'));
   S('#leftHowSec', t('sec.how')); S('#rightSec', t('sec.detail'));
   H('#howText', t('how'));
-  S('#filterTitle', t('filter.title')); S('#sexLab', t('sex')); S('#ageLab', t('age'));
+  S('#filterTitle', t('filter.title')); S('#sexLab', t('sex')); S('#ageLab', t('age')); S('#regLab', t('region'));
   document.querySelectorAll('#sexChips button').forEach(b=>{
     const s = b.dataset.sex;
     b.textContent = s === 'male' ? t('male') : (s === 'female' ? t('female') : t('any'));
   });
-  const ageSel = document.getElementById('maxAgeSel');
-  if (ageSel){ const o = ageSel.querySelector('option[value=""]'); if (o) o.textContent = t('any'); ageSel.title = t('t.maxAge'); }
+  const ageChk = document.getElementById('ageOn');
+  if (ageChk) ageChk.title = t('t.ageOn');
+  const mi = document.getElementById('minAge');
+  if (mi){ mi.placeholder = t('age.minPh'); mi.title = t('t.minAge'); }
+  const ma = document.getElementById('maxAge');
+  if (ma){ ma.placeholder = t('age.maxPh'); ma.title = t('t.maxAge'); }
+  const rg = document.getElementById('regFilter');
+  if (rg){ rg.placeholder = t('region.ph'); rg.title = t('t.region'); }
   S('#filterReset', t('reset'));
   H('#filterNote', t('filter.note'));
   S('#kindsTitle', t('kinds.title')); H('#kindsNote', t('kinds.note'));
@@ -740,9 +760,12 @@ const state = {
   flow: 0,                // 流动虚线的相位      // ⓘ 库概况被点住没（点住后不随鼠标移开而收起）
   // 严格位数：身份证只认 18 位、电话只认 11 位（挡掉 9 位序号、14 位占位号这类噪声）
   strict: true,
-  // 性别 / 最大年龄筛选：null 表示不限。只作用于 level≥1 的钻探结果，种子节点永远显示。
+  // 性别 / 年龄范围 / 身份证归属地筛选：null 表示不限。只作用于 level≥1 的钻探结果，种子节点永远显示。
   filterSex: null,        // null | 'male' | 'female'
-  filterMaxAge: null,     // null | 数字（岁）
+  filterAgeOn: false,     // 年龄过滤开关：勾选后年龄段才生效
+  filterMinAge: 15,       // 数字（岁，下限，含），默认 15
+  filterMaxAge: 25,       // 数字（岁，上限，含），默认 25
+  filterRegion: '',       // 身份证归属地关键词（逗号/空格分隔，任一命中即保留）
   gen: 0,               // 图结构版本：每次查询/展开/清空 +1，邻接缓存据此失效
   lastQuery: '',        // 最近一次搜索词：切换类型开关后按新类型重查
   selected: null,
@@ -1428,37 +1451,72 @@ const SEX_ICON = { male: '♂', female: '♀' };
 const SEX_COLOR = { male: '#5aa9ff', female: '#ff8fc7' };
 const SEX_TEXT = { male: '男', female: '女' };
 
-/* ---------- 性别 / 最大年龄筛选 ----------
+/* ---------- 性别 / 年龄范围 / 身份证归属地筛选 ----------
    筛选条件只作用于「向下钻探」出来的 level≥1 节点：种子（level 0）永远显示。
-   性别与年龄都从身份证号自动判定（idSex / idInfo），姓名节点的性别看它连着哪个身份证。
+   性别、年龄、归属地都从身份证号自动判定（idSex / idInfo / regionOf），
+   姓名节点的性别看它连着哪个身份证。
    判不出来（没有身份证邻居）的人先保留——不能因为还没钻到身份证就把人抹掉。 */
 const FILTER_KEY = 'pii.filter';
+/* 归属地关键词：逗号 / 顿号 / 分号 / 空格 都算分隔符，去掉空串 */
+function regionTokens(){
+  return String(state.filterRegion || '').split(/[,，、;；\s]+/).map(s => s.trim()).filter(Boolean);
+}
 function loadFilterPrefs(){
   try{
     const v = JSON.parse(localStorage.getItem(FILTER_KEY) || 'null');
     if (v){
       state.filterSex = v.sex === 'male' || v.sex === 'female' ? v.sex : null;
-      state.filterMaxAge = (typeof v.maxAge === 'number' && v.maxAge > 0 && v.maxAge <= 150) ? v.maxAge : null;
+      const okAge = x => (typeof x === 'number' && x >= 0 && x <= 150) ? Math.round(x) : null;
+      state.filterMinAge = okAge(v.minAge) ?? 15;
+      state.filterMaxAge = okAge(v.maxAge) ?? 25;
+      // 老版本没有 ageOn 字段：当时填了年龄就等于启用了过滤，这里顺延成勾选态
+      state.filterAgeOn = typeof v.ageOn === 'boolean'
+        ? v.ageOn
+        : (v.minAge != null || v.maxAge != null);
+      state.filterRegion = typeof v.region === 'string' ? v.region : '';
     }
-  }catch(e){ /* 隐私模式下 localStorage 不可用，用默认值（不限） */ }
+  }catch(e){ /* 隐私模式下 localStorage 不可用，用默认值（年龄 15~25、未勾选） */ }
 }
 function saveFilterPrefs(){
-  try{ localStorage.setItem(FILTER_KEY, JSON.stringify({sex: state.filterSex || null, maxAge: state.filterMaxAge || null})); }catch(e){}
+  try{
+    localStorage.setItem(FILTER_KEY, JSON.stringify({
+      sex: state.filterSex || null,
+      ageOn: !!state.filterAgeOn,
+      minAge: state.filterMinAge ?? null,
+      maxAge: state.filterMaxAge ?? null,
+      region: state.filterRegion || '',
+    }));
+  }catch(e){}
 }
-function filterActive(){ return !!state.filterSex || state.filterMaxAge != null; }
-function filterSig(){ return (state.filterSex || '') + '|' + (state.filterMaxAge ?? ''); }
+function ageFilterOn(){ return !!state.filterAgeOn && (state.filterMinAge != null || state.filterMaxAge != null); }
+function filterActive(){
+  return !!state.filterSex || ageFilterOn() || regionTokens().length > 0;
+}
+function filterSig(){
+  return (state.filterSex || '') + '|' + (state.filterAgeOn ? '1' : '0') + ':' + (state.filterAgeOn ? (state.filterMinAge ?? '') + '-' + (state.filterMaxAge ?? '') : '') + '|' + regionTokens().join(',');
+}
 function personFilterKey(){ return state.gen + '|' + filterSig(); }
 
-/* 一个身份证号是否满足当前性别 / 最大年龄筛选（号本身形态无效也视为不满足） */
+/* 一个身份证号是否满足当前筛选（号本身形态无效也视为不满足） */
 function idPassesFilter(label){
   if (!filterActive()) return true;
   if (state.filterSex){
     const sx = idSex(label);
     if (sx !== state.filterSex) return false;
   }
-  if (state.filterMaxAge != null){
+  const toks = regionTokens();
+  const needAge = ageFilterOn();
+  if (needAge || toks.length){
     const i = idInfo(label);
-    if (!i || i.age > state.filterMaxAge) return false;
+    if (!i) return false;
+    if (needAge){
+      if (state.filterMinAge != null && i.age < state.filterMinAge) return false;
+      if (state.filterMaxAge != null && i.age > state.filterMaxAge) return false;
+    }
+    if (toks.length){
+      const reg = i.region || '';
+      if (!toks.some(t => reg.includes(t))) return false;
+    }
   }
   return true;
 }
@@ -3105,7 +3163,7 @@ function renderKinds(){
   if (n) n.textContent = state.kinds.size;
 }
 
-/* 性别 / 最大年龄筛选面板：渲染顶栏徽标与弹层里的选中态 */
+/* 性别 / 年龄范围 / 归属地筛选面板：渲染顶栏徽标与弹层里的选中态 */
 function renderFilter(){
   const box = document.getElementById('sexChips');
   if (box){
@@ -3115,29 +3173,75 @@ function renderFilter(){
       b.classList.toggle('off', !on);
     });
   }
-  const sel = document.getElementById('maxAgeSel');
-  if (sel) sel.value = state.filterMaxAge == null ? '' : String(state.filterMaxAge);
+  const chk = document.getElementById('ageOn');
+  if (chk) chk.checked = !!state.filterAgeOn;
+  const mi = document.getElementById('minAge');
+  if (mi){
+    if (document.activeElement !== mi) mi.value = state.filterMinAge == null ? '' : String(state.filterMinAge);
+    mi.disabled = !state.filterAgeOn;
+  }
+  const ma = document.getElementById('maxAge');
+  if (ma){
+    if (document.activeElement !== ma) ma.value = state.filterMaxAge == null ? '' : String(state.filterMaxAge);
+    ma.disabled = !state.filterAgeOn;
+  }
+  const rg = document.getElementById('regFilter');
+  if (rg && document.activeElement !== rg) rg.value = state.filterRegion || '';
   const badge = document.getElementById('filterN');
   if (badge){
     let s = '';
     if (state.filterSex) s += (state.filterSex === 'male' ? '♂' : '♀');
-    if (state.filterMaxAge != null) s += (s ? ' ≤' : '≤') + state.filterMaxAge;
+    if (ageFilterOn()){
+      if (state.filterMinAge != null && state.filterMaxAge != null) s += (s ? ' ' : '') + state.filterMinAge + '-' + state.filterMaxAge;
+      else if (state.filterMinAge != null) s += (s ? ' ' : '') + '≥' + state.filterMinAge;
+      else if (state.filterMaxAge != null) s += (s ? ' ' : '') + '≤' + state.filterMaxAge;
+    }
+    const toks = regionTokens();
+    if (toks.length) s += (s ? ' ' : '') + '📍' + toks.join('/');
     badge.textContent = s;
     badge.classList.toggle('on-badge', filterActive());
   }
   const btn = document.getElementById('filterBtn');
   if (btn) btn.classList.toggle('active', filterActive());
 }
+/* 空串 / 非数字 / 负数都当「不限」；超过 130 岁按 130 封顶 */
+function parseAgeInput(v){
+  if (v === '' || v == null) return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.min(130, Math.round(n));
+}
 function setFilterSex(sex){
   state.filterSex = sex || null;
   saveFilterPrefs(); renderFilter(); draw();
 }
+function setFilterAgeOn(on){
+  state.filterAgeOn = !!on;
+  // 勾选时若年龄段被清空了，补回默认 15~25
+  if (state.filterAgeOn && state.filterMinAge == null && state.filterMaxAge == null){
+    state.filterMinAge = 15; state.filterMaxAge = 25;
+  }
+  saveFilterPrefs(); renderFilter(); draw();
+}
+function setFilterMinAge(v){
+  state.filterMinAge = parseAgeInput(v);
+  saveFilterPrefs(); renderFilter(); draw();
+}
 function setFilterMaxAge(v){
-  state.filterMaxAge = v === '' || v == null ? null : Math.max(0, +v);
+  state.filterMaxAge = parseAgeInput(v);
+  saveFilterPrefs(); renderFilter(); draw();
+}
+function setFilterRegion(v){
+  const next = String(v || '').trim();
+  if (next === (state.filterRegion || '')) return;
+  state.filterRegion = next;
   saveFilterPrefs(); renderFilter(); draw();
 }
 function resetFilter(){
-  state.filterSex = null; state.filterMaxAge = null;
+  state.filterSex = null;
+  state.filterAgeOn = false;
+  state.filterMinAge = 15; state.filterMaxAge = 25;
+  state.filterRegion = '';
   saveFilterPrefs(); renderFilter(); draw();
 }
 /* 筛选面板：悬停展开，点击钉住（钉住后鼠标移开也不收起）。
@@ -3525,8 +3629,8 @@ document.addEventListener('click', ev => {
 });
 
 /* 顶栏“设置”下拉：点齿轮开合，点菜单项 / 空白处 / Esc 关闭。
-   筛选 / 类型 两块整体搬进菜单（保留原 id 与弹层，事件绑定不受影响），
-   它们各自的面板从菜单向左飞出；库概况、语言已移到顶栏，不再进菜单。 */
+   类型 块在菜单里（保留原 id 与弹层，事件绑定不受影响），面板从菜单向左飞出；
+   筛选已固定在查询输入框前面，不再搬进菜单；库概况、语言在顶栏。 */
 (() => {
   const wrap = document.getElementById('navWrap');
   const btn = document.getElementById('navBtn');
@@ -3535,16 +3639,14 @@ document.addEventListener('click', ev => {
   const subs = document.getElementById('navSubs');
   if (subs){
     const kbtn = document.getElementById('kindsBtn');
-    [document.getElementById('filterWrap'), kbtn ? kbtn.closest('.kwrap') : null]
-      .forEach(el => { if (el) subs.appendChild(el); });
+    if (kbtn) subs.appendChild(kbtn.closest('.kwrap'));
   }
   const hideSubs = () => {
-    [['filterPop','filterBtn'], ['kindsPop','kindsBtn']].forEach(([p, b]) => {
+    [['kindsPop','kindsBtn']].forEach(([p, b]) => {
       const pe = document.getElementById(p), be = document.getElementById(b);
       if (pe) pe.hidden = true;
       if (be) be.classList.remove('on');
     });
-    state.filterPinned = false;
   };
   const open = (show) => {
     pop.hidden = !show; btn.classList.toggle('on', !!show);
@@ -3582,7 +3684,17 @@ async function startApp(){
   };
   document.getElementById('filterX').onclick = ()=>{ clearTimeout(_filterHideT); openFilter(false, false); };
   document.querySelectorAll('#sexChips button').forEach(b=>{ b.onclick = ()=> setFilterSex(b.dataset.sex); });
-  document.getElementById('maxAgeSel').onchange = (e)=> setFilterMaxAge(e.target.value);
+  document.getElementById('ageOn').onchange = (e)=> setFilterAgeOn(e.target.checked);
+  document.getElementById('minAge').onchange = (e)=> setFilterMinAge(e.target.value);
+  document.getElementById('maxAge').onchange = (e)=> setFilterMaxAge(e.target.value);
+  const regInput = document.getElementById('regFilter');
+  if (regInput){
+    let regT = 0;
+    const applyReg = ()=>{ clearTimeout(regT); regT = 0; setFilterRegion(regInput.value); };
+    regInput.addEventListener('input', ()=>{ clearTimeout(regT); regT = setTimeout(applyReg, 260); });
+    regInput.addEventListener('change', applyReg);
+    regInput.addEventListener('keydown', e=>{ if (e.key === 'Enter'){ e.preventDefault(); applyReg(); } });
+  }
   document.getElementById('filterReset').onclick = ()=> resetFilter();
   renderLegend();
   renderUserbox();
@@ -3633,6 +3745,12 @@ async function startApp(){
       if (kid) { await expand(kid.id); await new Promise(r => setTimeout(r, 350)); }
     }
   }
+  // 页面加载完默认聚焦查询输入框：等一帧布局稳定后再聚焦，且不触发页面滚动
+  requestAnimationFrame(()=>{
+    const box = document.getElementById('q');
+    if (!box) return;
+    try{ box.focus({preventScroll:true}); }catch(e){ box.focus(); }
+  });
 }
 
 (async () => {
