@@ -3305,6 +3305,11 @@ function resetAll(){
     u.searchParams.delete('seed');
     history.replaceState(null, '', u);
   }
+  // 清空后输入框会回到页面中央：等一帧布局落定再聚焦，避免跳动
+  requestAnimationFrame(()=>{
+    if (!box) return;
+    try{ box.focus({preventScroll:true}); }catch(e){ box.focus(); }
+  });
   flash('已清空');
 }
 document.addEventListener('keydown', ev=>{
