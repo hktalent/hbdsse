@@ -29,10 +29,19 @@
     backdrop-filter:saturate(150%) blur(10px);-webkit-backdrop-filter:saturate(150%) blur(10px)}
   .brand{font-weight:700;letter-spacing:.5px;color:#cfe3ff}
   .brand span{color:var(--name)}
-  .qwrap{position:relative;flex:1 1 220px;min-width:140px;max-width:460px;display:flex}
+  .searchbar{display:flex;align-items:center;gap:8px;flex:1 1 320px;min-width:0}
+  .qwrap{position:relative;flex:1 1 auto;min-width:120px;display:flex}
   #q{flex:1 1 auto;width:100%;min-width:0;height:32px;border-radius:8px;border:1px solid var(--line);
     background:#0a1018;color:var(--fg);padding:0 12px;outline:none}
   #q:focus{border-color:#2f6fbf;box-shadow:0 0 0 3px #2f6fbf22}
+  /* 空图（还没有查询结果）时：搜索框放大并上移到偏上位置；尺寸随窗口自适应缩放 */
+  body.empty .searchbar{position:fixed;left:50vw;top:38vh;transform:translate(-50%,-50%);
+    width:clamp(340px, 70vw, 1200px);flex:none;z-index:45}
+  body.empty .searchbar #q{height:clamp(46px, 6.4vh, 80px);font-size:clamp(15px, 1.6vw, 24px);
+    padding:0 clamp(14px, 1.8vw, 30px);border-radius:clamp(10px, 1.1vw, 16px)}
+  body.empty .searchbar #go{height:clamp(46px, 6.4vh, 80px);padding:0 clamp(18px, 2.2vw, 40px);
+    font-size:clamp(15px, 1.6vw, 24px);border-radius:clamp(10px, 1.1vw, 16px)}
+  body.empty #hint{display:none}
   button{background:#182234;color:var(--fg);border:1px solid var(--line);border-radius:8px;
     padding:6px 12px;cursor:pointer}
   button:hover{background:#1f2c42}
@@ -85,8 +94,25 @@
   .k.off{opacity:.42}
   .k .t{letter-spacing:0}
   .k.strict{color:#ffd166}
-  /* 顶栏瘦身：类型 / 筛选只留图标 + 计数，文字标签收起（悬停有说明） */
-  #kindsLabel,#filterLabel{display:none}
+  /* 顶栏只留查询与设置齿轮；筛选 / 类型 / 库概况作为设置菜单里的子项（点击/悬停向左飞出面板） */
+  #navWrap{margin-left:0}
+  #chatBtn{margin-left:auto}
+  #navBtn::after{display:none}
+  .chatbtn{display:inline-flex;align-items:center;gap:4px;height:32px;padding:0 10px;border-radius:8px;
+    border:1px solid var(--line);background:#182234;color:var(--fg);text-decoration:none;font-size:12px;white-space:nowrap;flex:0 0 auto}
+  .chatbtn:hover{background:#1f2c42}
+  .navpop .kwrap,.navpop .iwrap{width:100%}
+  .navpop .kwrap > button,.navpop .iwrap > button{display:flex;align-items:center;gap:8px;width:100%;text-align:left;
+    padding:8px 10px;border:0;border-radius:7px;background:transparent;color:#cfe0f2;font-size:13px;box-sizing:border-box}
+  .navpop .kwrap > button:hover,.navpop .iwrap > button:hover{background:#1b2f4d;color:#eaf4ff}
+  .navpop .kwrap > button::after{display:none}
+  .navpop .ibtn{width:auto;height:auto;border-radius:7px;font:13px/1 inherit;font-style:normal;color:#cfe0f2;background:transparent;border:0}
+  .navpop .iwrap{margin-left:0}
+  .navpop #filterPop,.navpop #kindsPop,.navpop #iPop{left:auto;right:calc(100% + 10px);top:0}
+  .navpop #filterPop::before{left:auto;right:-12px;top:0;bottom:0;width:12px;height:auto}
+  .navpop #userbox{display:flex;flex-direction:column;align-items:stretch;gap:2px;white-space:normal}
+  .navpop #userbox .ub-head{display:flex;flex-direction:column;gap:2px;padding:4px 10px 6px}
+  .navpop #userbox .ub-role{color:var(--dim);font-size:11px}
   /* 顶栏“菜单”下拉：适配 / 三维 / 左右栏 / 语言都收进来，避免一排按钮 */
   .navpop{left:auto;right:0;width:196px;padding:6px;display:flex;flex-direction:column;gap:2px}
   .navpop[hidden]{display:none}
@@ -202,6 +228,27 @@
   table.users td.why{max-width:320px;color:#b9c8da}
   table.users td.mono{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,monospace;color:#d7e5f5}
   table.users tr.empty td{color:var(--dim);text-align:center;padding:18px 0;border-bottom:none}
+  /* 鼠标悬停光影：所有输入框 / 链接 / 按钮统一发光描边，并做“呼吸”动效 */
+  a,button,input,select,textarea{
+    transition:box-shadow .18s ease, border-color .18s ease, background-color .18s ease, color .18s ease;
+  }
+  @keyframes piiGlow{
+    0%,100%{ box-shadow:0 0 0 1px rgba(96,170,255,.55), 0 0 8px rgba(96,170,255,.38), 0 0 16px rgba(96,170,255,.16); filter:brightness(1.03); }
+    50%{ box-shadow:0 0 0 1px rgba(96,170,255,.92), 0 0 16px rgba(96,170,255,.72), 0 0 38px rgba(96,170,255,.45); filter:brightness(1.13); }
+  }
+  a:hover,button:hover,input:hover,select:hover,textarea:hover{
+    animation:piiGlow 1.5s ease-in-out infinite;
+    border-color:#5aa4ff;
+  }
+  a:active,button:active,input:active,select:active,textarea:active{ animation:none; filter:brightness(.95) }
+  input:focus,select:focus,textarea:focus{
+    box-shadow:0 0 0 1px rgba(96,170,255,.85), 0 0 14px rgba(96,170,255,.7), 0 0 32px rgba(96,170,255,.4);
+    border-color:#5aa4ff;
+  }
+  @media (prefers-reduced-motion: reduce){
+    a:hover,button:hover,input:hover,select:hover,textarea:hover{ animation:none;
+      box-shadow:0 0 0 1px rgba(96,170,255,.7), 0 0 12px rgba(96,170,255,.55), 0 0 28px rgba(96,170,255,.3) }
+  }
 </style>
 </head>
 <body>
@@ -234,10 +281,12 @@
         <div class="pop-f" id="filterNote">只作用于展开出来的节点：性别 / 年龄按身份证号自动判定，不满足的人不上图；种子节点与还没判出性别的节点不受影响。</div>
       </div>
     </div>
-    <div class="qwrap">
-      <input id="q" name="q" autocomplete="off" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
+    <div class="searchbar" id="searchBar">
+      <div class="qwrap">
+        <input id="q" name="q" autocomplete="off" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
+      </div>
+      <button id="go">查询</button>
     </div>
-    <button id="go">查询</button>
     <div class="kwrap">
       <button id="kindsBtn" class="tgl" title="选择显示哪些类型（快捷键 t）">🏷 <span id="kindsLabel">类型</span> <span id="kindsN">4</span></button>
       <div class="pop" id="kindsPop" hidden>
@@ -246,8 +295,9 @@
         <div class="pop-f" id="kindsNote">查到的节点永远显示。<b>电话只画手机号</b>（座机、400/800 不画）；<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。</div>
       </div>
     </div>
+    <a id="chatBtn" class="chatbtn" href="https://chat.51pwn.com/?cnId=HDBSSE&atRd=true&stChat=1" target="_blank" rel="noopener noreferrer" title="聊天 / chat" aria-label="聊天 / chat">💬</a>
     <div class="kwrap" id="navWrap">
-      <button id="navBtn" class="tgl" title="视图、栏位与语言选项">☰ <span id="navLabel">菜单</span></button>
+      <button id="navBtn" class="tgl" title="系统设置 / Settings" aria-label="系统设置">⚙</button>
       <div class="pop navpop" id="navPop" hidden>
         <button id="fit" class="navitem">适配</button>
         <button id="mode3d" class="navitem" title="切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放">🌐 3D</button>
@@ -255,17 +305,20 @@
         <button id="tglLeft" class="navitem" title="显示/隐藏左栏：命中、图例（快捷键 [）">◧ 命中</button>
         <button id="tglRight" class="navitem" title="显示/隐藏右栏：节点详情（快捷键 ]）">详情 ◨</button>
         <div class="navsep"></div>
+        <div id="navSubs"></div>
+        <div class="navsep"></div>
         <button id="langBtn" class="navitem" title="切换语言 / Switch language">EN</button>
+        <div class="navsep"></div>
+        <div class="userbox" id="userbox"></div>
       </div>
     </div>
     <div class="iwrap" id="iwrap">
-      <button class="ibtn" id="iBtn" title="库的规模与各类型数量" aria-label="库概况">i</button>
+      <button class="ibtn" id="iBtn" title="库的规模与各类型数量" aria-label="库概况">ⓘ <span id="infoLabel">库概况</span></button>
       <div class="ipop" id="iPop" hidden>
         <div class="pop-h"><span id="infoTitle">库概况</span><button id="iX" title="关闭">×</button></div>
         <div class="stats" id="stats">加载中…</div>
       </div>
     </div>
-    <div class="userbox" id="userbox"></div>
   </header>
 
   <aside id="left">
@@ -386,7 +439,7 @@ const I18N = {
     'filter':'筛选', 'kinds':'类型', 'menu':'菜单', 'langSwitch':'EN',
     't.filter':'按性别 / 最大年龄筛选钻探结果（快捷键 f）',
     't.kinds':'选择显示哪些类型（快捷键 t）',
-    't.menu':'视图、栏位与语言选项',
+    't.menu':'系统设置',
     't.mode3d':'切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放',
     't.left':'显示/隐藏左栏：命中、图例（快捷键 [）',
     't.right':'显示/隐藏右栏：节点详情（快捷键 ]）',
@@ -421,7 +474,7 @@ const I18N = {
     'filter':'Filter', 'kinds':'Types', 'menu':'Menu', 'langSwitch':'中',
     't.filter':'Filter drill-down results by sex / max age (shortcut f)',
     't.kinds':'Choose which types to show (shortcut t)',
-    't.menu':'View, panels and language',
+    't.menu':'Settings',
     't.mode3d':'Toggle 3D sphere view (key 3): drag to rotate, wheel to zoom',
     't.left':'Show/hide left panel: hits, legend ([)',
     't.right':'Show/hide right panel: details (])',
@@ -465,9 +518,11 @@ function applyI18n(){
   S('#go', t('go')); S('#fit', t('fit'));
   S('#tglLeft', t('left')); S('#tglRight', t('right'));
   S('#kindsLabel', t('kinds')); S('#filterLabel', t('filter'));
-  S('#navLabel', t('menu')); T('#navBtn', t('t.menu'));
+  S('#infoLabel', t('info.title')); T('#navBtn', t('t.menu'));
+  T('#chatBtn', '聊天 / chat');
   T('#filterBtn', t('t.filter')); T('#kindsBtn', t('t.kinds'));
   T('#mode3d', t('t.mode3d')); T('#tglLeft', t('t.left')); T('#tglRight', t('t.right'));
+  T('#fit', L('适配视图：缩放到显示全部节点（也可双击空白）','Fit to view: zoom so all nodes are visible (or double-click empty space)'));
   T('#iBtn', t('t.info'));
   const lb = document.getElementById('langBtn'); if (lb){ lb.textContent = t('langSwitch'); lb.title = t('t.lang'); }
   const q = document.getElementById('q'); if (q) q.placeholder = t('q.placeholder');
@@ -1757,7 +1812,14 @@ function shapeSVG(kind, color, size){
   return iconHTML(kind, size || 13);
 }
 
+/* 空图时把搜索框放大居中（hero 模式），有查询结果后自动回到顶栏 */
+function updateSearchMode(){
+  const empty = state.nodes.size === 0;
+  if (document.body.classList.contains('empty') !== empty) document.body.classList.toggle('empty', empty);
+}
+
 function draw(){
+  updateSearchMode();
   if (state.mode === '3d') return draw3D();
   ctx.clearRect(0,0,W,H);
   _flowRingSeen = new Set();
@@ -3161,10 +3223,11 @@ function renderUserbox(){
   if (!ME) return;
   const admin = ME.role === 'admin';
   const n = (ME.allow || []).length;
-  box.innerHTML = `<span class="who">${esc(ME.name)}</span><span>${admin ? t('u.admin') : t('u.allow').replace('{n}', n)}</span>` +
-    (admin ? `<button id="btnUsers" title="${LANG==='en'?'Accounts':'帐号管理'}">${t('u.users')}</button>` : '') +
-    (admin ? `<button id="btnSecurity" title="${LANG==='en'?'Security center: view/unblock blocked IPs':'安全中心：查看与解封被拉黑的 IP'}">${t('u.security')}</button>` : '') +
-    `<button id="btnLogout" title="${LANG==='en'?'Sign out':'退出登录'}">${t('u.logout')}</button>`;
+  box.innerHTML =
+    `<div class="ub-head"><span class="who">${esc(ME.name)}</span><span class="ub-role">${admin ? t('u.admin') : t('u.allow').replace('{n}', n)}</span></div>` +
+    (admin ? `<button id="btnUsers" class="navitem" title="${L('账号管理：新建账号、改密码、改授权、删除','Accounts: create, reset password, edit access, delete')}">${t('u.users')}</button>` : '') +
+    (admin ? `<button id="btnSecurity" class="navitem" title="${L('安全中心：查看与解封被拉黑的 IP','Security: view and unblock blocked IPs')}">${t('u.security')}</button>` : '') +
+    `<button id="btnLogout" class="navitem" title="${L('退出登录','Sign out')}">${t('u.logout')}</button>`;
   const bu = document.getElementById('btnUsers');
   if (bu) bu.onclick = openUsers;
   const bs = document.getElementById('btnSecurity');
@@ -3406,13 +3469,32 @@ document.addEventListener('click', ev => {
   if (!document.getElementById('iwrap').contains(ev.target)) openInfo(false, false);
 });
 
-/* 顶栏“菜单”下拉：点按钮开合，点菜单项或空白处、按 Esc 关闭 */
+/* 顶栏“设置”下拉：点齿轮开合，点菜单项 / 空白处 / Esc 关闭。
+   筛选 / 类型 / 库概况 三块整体搬进菜单（保留原 id 与弹层，事件绑定不受影响），
+   它们各自的面板从菜单向左飞出。 */
 (() => {
   const wrap = document.getElementById('navWrap');
   const btn = document.getElementById('navBtn');
   const pop = document.getElementById('navPop');
   if (!wrap || !btn || !pop) return;
-  const open = (show) => { pop.hidden = !show; btn.classList.toggle('on', !!show); };
+  const subs = document.getElementById('navSubs');
+  if (subs){
+    const kbtn = document.getElementById('kindsBtn');
+    [document.getElementById('filterWrap'), kbtn ? kbtn.closest('.kwrap') : null, document.getElementById('iwrap')]
+      .forEach(el => { if (el) subs.appendChild(el); });
+  }
+  const hideSubs = () => {
+    [['filterPop','filterBtn'], ['kindsPop','kindsBtn'], ['iPop','iBtn']].forEach(([p, b]) => {
+      const pe = document.getElementById(p), be = document.getElementById(b);
+      if (pe) pe.hidden = true;
+      if (be) be.classList.remove('on');
+    });
+    state.filterPinned = false; state.infoPinned = false;
+  };
+  const open = (show) => {
+    pop.hidden = !show; btn.classList.toggle('on', !!show);
+    if (!show) hideSubs();
+  };
   btn.addEventListener('click', ev => { ev.stopPropagation(); open(pop.hidden); });
   pop.addEventListener('click', ev => { if (ev.target.closest('.navitem')) open(false); });
   document.addEventListener('click', ev => { if (!wrap.contains(ev.target)) open(false); });
@@ -3450,6 +3532,7 @@ async function startApp(){
   renderLegend();
   renderUserbox();
   resize();
+  updateSearchMode();
   if (ME.role !== 'admin'){
     document.getElementById('hint').innerHTML = L(
       '<b>输入被授权的号码</b>只能查询管理员指定的身份证 / 手机号（需完整号码）',
