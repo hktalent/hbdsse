@@ -1323,6 +1323,31 @@ fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+// #region debug-point A:D: report scoped build-stage lifecycle to evidence server
+fn debug_stage(event: &str, file: usize, segment: Option<usize>, detail: &str) {
+    let message = json!({
+        "event": event,
+        "file": file,
+        "segment": segment,
+        "detail": detail
+    }).to_string();
+    std::thread::spawn(move || {
+        let _ = std::net::TcpStream::connect_timeout(
+            &"127.0.0.1:7777".parse().unwrap(),
+            std::time::Duration::from_millis(200),
+        ).and_then(|mut stream| {
+            let body = json!({
+                "message": format!("[DEBUG] {message}"),
+                "hypothesisId": "A",
+                "runId": std::env::var("PII_DEBUG_RUN").unwrap_or_else(|_| "pre-fix".into())
+            }).to_string();
+            stream.set_write_timeout(Some(std::time::Duration::from_millis(200)))?;
+            stream.write_all(format!("POST /event HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes())
+        });
+    });
+}
+// #endregion debug-point A:D
+
 /// 一次分段任务：某个输入文件里的一段字节区间（`whole` = 整个文件交给一个线程）。
 struct Job {
     ord: usize,
@@ -1505,6 +1530,17 @@ fn try_resume(opts: &BuildOpts, key: u64) -> Option<Resume> {
         sig,
         stamp: pc.stamp,
     })
+}
+
+/// 一批实体的真实堆占用估计：Vec 容量 + 每条实体 key（Box<str>）的实际字节。
+/// 用它代替"条数 × 常数"：地址这类长键按 32 字节估会被低估一半以上，
+/// 账面上"才 2 GB"、实际已经 4 GB，内存上限就形同虚设。
+fn ents_bytes(ents: &Vec<Ent>) -> u64 {
+    let mut n = (ents.capacity() as u64).saturating_mul(std::mem::size_of::<Ent>() as u64);
+    for e in ents {
+        n = n.saturating_add(e.key.len() as u64);
+    }
+    n
 }
 
 pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
@@ -1728,6 +1764,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
 
     let mut chunk: Vec<Ent> = Vec::with_capacity(opts.chunk);
+    let mut chunk_bytes: u64 = 0;
     let mut runs: Vec<PathBuf> = Vec::new();
     let mut recno: u32 = 0;
     // 每条记录的来源：高 32 位文件序号、低 32 位行号。写进 orig.dat，
@@ -1750,6 +1787,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         }
         let t = std::time::Instant::now();
         let sorted = sort_parallel(std::mem::take(chunk), threads);
+        // #region debug-point B: observe sorted-run write
+        debug_stage("sort-complete", runs.len(), None, "");
+        // #endregion debug-point B
         let p = spool.join(format!("run-{:05}.bin", runs.len()));
         write_run(&p, &sorted)?;
         runs.push(p);
@@ -1862,6 +1902,32 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
 
     // ---- 实时进度：一个后台线程每秒打一行「在干什么 / 多快 / 到哪了 / 还剩多久」
+    // ---- 构建期的内存总预算，以及它是怎么分的。
+    //
+    // 只给"待合并队列"封顶是不够的：真正吃掉内存的有四块，队列只是其中一块。
+    // 之前只算队列（而且按 est*32 字节低估了每个键的堆开销），另外三块没人管：
+    //   ① 排序缓冲 chunk（攒到 --chunk 条实体才排序落 run，队列的账早释放了）
+    //   ② refs 批次（Ref 12 字节 × 最多 4800 万 = 576 MB）
+    //   ③ cnt/ck 定长数组 + 字典块缓冲（跟实体总数成正比，跑得越远越大）
+    // 结果就是：队列显示只有 138 MB，进程其实已经十几 GB，最后 malloc 在
+    // vm_map_enter 失败后报一句 "pointer being freed was not allocated"。
+    //
+    // 现在按比例切死：队列 55% + 排序缓冲 25% + refs 15%，剩下 5% 留给字典和栈。
+    let mem_limit: u64 = {
+        let gb = if opts.mem_gb > 0.0 {
+            opts.mem_gb
+        } else {
+            (crate::sys::ram_gb() / 8.0).clamp(1.0, 8.0)
+        };
+        (gb * 1e9) as u64
+    };
+    // RSS 兜底闸的门槛：物理内存的 80%。macOS 上超过这个数很快就轮到 swap/压缩，
+    // 再往上 malloc 就会在 vm_map_enter 上失败并报那句误导人的 "pointer being freed was not allocated"
+    let rss_soft_limit: u64 = (crate::sys::ram_gb() * 1e9 * 0.8) as u64;
+    let queue_limit: u64 = (mem_limit * 55 / 100).max(1 << 20);
+    let chunk_budget: u64 = (mem_limit * 25 / 100).max(1 << 20);
+    let refs_budget: u64 = (mem_limit * 15 / 100).max(64 << 10);
+
     struct Prog {
         jobs_done: AtomicUsize,
         bytes_done: AtomicU64,
@@ -1874,6 +1940,11 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         queue_bytes: AtomicU64,
         /// 其中已经落盘、等合并端按需读回的段数
         spilled_segs: AtomicUsize,
+        /// 排序缓冲 / refs 批次当前各占多少（预算的另两块，便于一眼看出谁在涨）
+        chunk_bytes: AtomicU64,
+        refs_bytes: AtomicU64,
+        /// 进程真实 RSS（打印线程每轮采一次），worker 用它判断要不要强制落盘
+        rss_now: AtomicU64,
         /// 严格校验丢掉的实体数（身份证 / 手机号）
         id_drop: AtomicU64,
         phone_drop: AtomicU64,
@@ -1900,6 +1971,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         queue_segs: AtomicUsize::new(0),
         queue_bytes: AtomicU64::new(0),
         spilled_segs: AtomicUsize::new(0),
+        chunk_bytes: AtomicU64::new(0),
+        refs_bytes: AtomicU64::new(0),
+        rss_now: AtomicU64::new(0),
         id_drop: AtomicU64::new(0),
         phone_drop: AtomicU64::new(0),
         phase: AtomicUsize::new(0),
@@ -1986,16 +2060,36 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     parse_part.push_str(&format!(" · 剩余约 {}", fmt_dur(eta)));
                 }
             }
-            // 内存账：还有多少段等着合并、占多少内存、其中多少已经落盘绕过内存
+            // 内存账：真实 RSS + 三块预算各自的占用。
+            // 只报"待合并"是不够的：队列 138 MB 的时候进程可能已经十几 GB 了，
+            // 排序缓冲、refs 批次、字典/cnt 数组都不在那笔账里。
             let qs = p.queue_segs.load(Ordering::Relaxed);
-            if qs > 0 {
-                let qb = p.queue_bytes.load(Ordering::Relaxed);
-                let sp = p.spilled_segs.load(Ordering::Relaxed);
-                let mut s = format!(" · 待合并 {} 段 {}", qs, crate::stage::human_bytes(qb));
-                if sp > 0 {
-                    s.push_str(&format!("（落盘 {sp}）"));
+            let qb = p.queue_bytes.load(Ordering::Relaxed);
+            let sp = p.spilled_segs.load(Ordering::Relaxed);
+            let rss = crate::sys::rss_bytes();
+            if rss > 0 {
+                p.rss_now.store(rss, Ordering::Relaxed);
+            }
+            if rss > 0 {
+                let mut s = format!(
+                    " · 内存 {}/{}（队列 {} · 块 {} · 引用 {} · 预算 {}）",
+                    crate::stage::human_bytes(rss),
+                    crate::stage::human_bytes(crate::sys::ram_bytes()),
+                    crate::stage::human_bytes(qb),
+                    crate::stage::human_bytes(p.chunk_bytes.load(Ordering::Relaxed)),
+                    crate::stage::human_bytes(p.refs_bytes.load(Ordering::Relaxed)),
+                    crate::stage::human_bytes(mem_limit)
+                );
+                if qs > 0 && sp > 0 {
+                    s.push_str(&format!(" · 待合并 {} 段（落盘 {}）", qs, sp));
                 }
                 parse_part.push_str(&s);
+            } else if qs > 0 {
+                parse_part.push_str(&format!(
+                    " · 待合并 {} 段 {}",
+                    qs,
+                    crate::stage::human_bytes(qb)
+                ));
             }
             parts.push(parse_part);
             eprintln!("  {}", parts.join(" · "));
@@ -2023,14 +2117,6 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     // 现在的策略：账满就把这段的解析结果落到断点文件（本来就是同一份格式），内存里只传
     // 一个 16 字节的占位，合并端需要时再读回来。全程不阻塞、不会和「等某一段才能前进」
     // 的合并顺序互相卡死。
-    let mem_limit: u64 = {
-        let gb = if opts.mem_gb > 0.0 {
-            opts.mem_gb
-        } else {
-            (crate::sys::ram_gb() / 8.0).clamp(1.0, 8.0)
-        };
-        (gb * 1e9) as u64
-    };
     struct ByteGate {
         m: std::sync::Mutex<u64>,
         limit: u64,
@@ -2060,7 +2146,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
     let mem_gate = ByteGate {
         m: std::sync::Mutex::new(0),
-        limit: mem_limit,
+        limit: queue_limit,
         peak: std::sync::atomic::AtomicU64::new(0),
     };
     let mem_gate_ref = &mem_gate;
@@ -2182,6 +2268,11 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     break;
                 }
                 let job = &jobs_ref[i];
+                // #region debug-point A:B: record segment before parsing
+                if i % 16 == 0 {
+                    debug_stage("segment-enter", job.file, Some(job.ord), if job.whole { "whole" } else { "range" });
+                }
+                // #endregion debug-point A:B
                 // 等到这个文件的本地副本就绪（或明确直读）
                 let staged = slots_ref[job.file].wait();
                 let path: &std::path::Path = match staged.as_deref() {
@@ -2314,6 +2405,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
 
                 // 这个文件的最后一个分段处理完 → 立刻删掉本地副本，给后面的文件腾地方
                 if remain_ref[job.file].fetch_sub(1, Ordering::SeqCst) == 1 {
+                    // #region debug-point D: observe local-copy cleanup
+                    debug_stage("file-complete", job.file, Some(job.ord), "");
+                    // #endregion debug-point D
                     if let Some(p) = slots_ref[job.file].take() {
                         let _ = fs::remove_file(&*p);
                         gate_ref.dec();
@@ -2332,13 +2426,15 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         crate::stage::human_bytes(sz)
                     );
                 }
-                // 实际占用 = 容量 × 结构体 + 每个键的堆开销
-                let mut bytes = ents.capacity() as u64 * std::mem::size_of::<Ent>() as u64
-                    + ents.len() as u64 * 32;
+                // 实际占用 = Vec 容量 × 结构体 + 每个键的真实字节
+                let mut bytes = ents_bytes(&ents);
                 // 内存账满了：把这段的结果写进断点文件（格式一样，续跑还能用），
                 // 内存里只留一个「已落盘」标记，合并端按顺序需要时再读回来。
                 let mut spilled = false;
-                if bytes > 0 && !mem_gate_ref.try_hold(bytes) {
+                // 第二道闸：预算只覆盖了队列/排序缓冲/refs 三块，字典和 cnt 数组还在长。
+                // RSS 真的逼近物理内存时，不管账面上还有多少余量，一律先落盘。
+                let rss_hot = prog_ref.rss_now.load(Ordering::Relaxed) > rss_soft_limit;
+                if bytes > 0 && (rss_hot || !mem_gate_ref.try_hold(bytes)) {
                     // 断点文件已经存在（回放段/已经缓存过）就不用再写一遍
                     let ok = fs::metadata(&jf).is_ok() || write_job(&jf, &ents, rows).is_ok();
                     if err.is_none() && ok {
@@ -2364,6 +2460,11 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 if tx.send((job.ord, ents, rows, err, bytes, spilled)).is_err() {
                     break;
                 }
+                // #region debug-point B: observe ownership transfer
+                if i % 16 == 0 {
+                    debug_stage("segment-sent", job.file, Some(job.ord), "");
+                }
+                // #endregion debug-point B
             });
         }
         drop(tx);
@@ -2423,8 +2524,16 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 }
                 recno += rows as u32;
                 chunk.extend(ents);
-                if chunk.len() >= opts.chunk {
+                // 排序缓冲自己也是一块几百 MB~GB 级的常驻内存，必须单独记账、单独设上限：
+                // 之前队列的账在这里立刻还回去了，但实体其实还躺在 chunk 里等排序
+                chunk_bytes += bytes;
+                prog.chunk_bytes.store(chunk_bytes, Ordering::Relaxed);
+                if chunk.len() >= opts.chunk || chunk_bytes >= chunk_budget {
                     flush_chunk(&mut chunk, &mut runs)?;
+    chunk_bytes = 0;
+    prog.chunk_bytes.store(0, Ordering::Relaxed);
+                    chunk_bytes = 0;
+                    prog.chunk_bytes.store(0, Ordering::Relaxed);
                 }
                 prog.recs.store(recno as u64, Ordering::Relaxed);
                 want += 1;
@@ -2498,10 +2607,12 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let ref_run_cap: usize = if opts.ref_run_rows > 0 {
         opts.ref_run_rows
     } else {
-        (mem_limit / 12 / 4).clamp(1 << 20, 48 << 20) as usize
+        // 按预算切：refs_budget / 每条 Ref 的字节数（12），不再固定 4800 万行
+        ((refs_budget as usize) / std::mem::size_of::<Ref>().max(1)).clamp(1 << 14, 48 << 20)
     };
     let mut refs: Vec<Ref> = Vec::new();
     let mut ref_runs: Vec<PathBuf> = Vec::new();
+    let prog_refs = prog.clone();
     let mut flush_refs = |refs: &mut Vec<Ref>, ref_runs: &mut Vec<PathBuf>| -> Result<()> {
         if refs.is_empty() {
             return Ok(());
@@ -2518,6 +2629,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         w.flush()?;
         ref_runs.push(p);
         refs.clear();
+        prog_refs.refs_bytes.store(0, Ordering::Relaxed);
         Ok(())
     };
     let mut per_kind = [0u64; KIND_COUNT];
@@ -2579,6 +2691,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             let idx = per_kind[cur_kind as usize];
             refs.push(Ref { rec: it.rec, kind: it.kind, idx: idx as u32 });
             if refs.len() >= ref_run_cap {
+                prog.refs_bytes.store(refs.len() as u64 * 12, Ordering::Relaxed);
                 flush_refs(&mut refs, &mut ref_runs)?;
             }
         }

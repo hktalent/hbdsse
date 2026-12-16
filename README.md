@@ -885,7 +885,28 @@ swap file. The allocator then failed inside `vm_map_enter` and aborted with the 
 `malloc: *** error for object ...: pointer being freed was not allocated` — a crash with no bug in
 the query/join code and no corrupted database.
 
-Now the in-memory backlog is capped by `--mem-gb` (default `0` = auto = physical RAM / 8, clamped
+The whole build now runs on one **split budget** (`--mem-gb`, default `0` = auto = physical RAM / 8,
+clamped to 1–8 GB): queue 55%, sort buffer 25%, refs batches 15%, the remaining 5% for dictionaries
+and stacks.
+
+Why split it: the first version only capped the merge queue, and the queue could read `138 MB` while
+the process was already at tens of GB — three other consumers were unaccounted for: the sort buffer
+(`chunk`, which holds entities long after their queue accounting was released; now byte-capped at
+25%), refs batches (12 bytes each, previously a fixed 48 M rows = 576 MB, now derived from budget),
+and `cnt`/`ck` plus dictionary blocks, which grow with the entity count (GBs at a billion entities).
+
+On top of that there is a **backstop**: the progress thread samples real RSS every tick and, once it
+exceeds 80% of physical RAM, every parsed segment is spilled to disk regardless of the budget. On
+macOS, once RSS approaches physical memory, malloc fails in `vm_map_enter` and reports the wildly
+misleading `pointer being freed was not allocated` — that is exhaustion, not a double free.
+
+The progress line now shows the real numbers:
+
+```
+  · mem 9.8 GB/32.0 GB (queue 2.1 GB · chunk 380.0 MB · refs 512.0 MB · budget 4.0 GB)
+```
+
+Old note (kept for context): the backlog is capped by `--mem-gb` (default `0` = auto = physical RAM / 8, clamped
 to 1–8 GB). When the cap is reached the finished task is written to its resume file
 (`<db>/<gen>/jobs/`, same format as the resume cache) and only a 16-byte "spilled" marker travels in
 memory; the merge thread reads it back when that task's turn comes. Nothing blocks, so the ordered

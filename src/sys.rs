@@ -103,3 +103,16 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 }
+
+/// 当前进程常驻内存（字节）。macOS/Linux 都用 `ps`：一次构建只打印几十次，够便宜，
+/// 比引入 libc/unsafe 去调 proc_pidinfo 更省事，也更好解释。
+pub fn rss_bytes() -> u64 {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output();
+    let Ok(o) = out else { return 0 };
+    let t = String::from_utf8_lossy(&o.stdout);
+    let kb: u64 = t.trim().parse().unwrap_or(0);
+    kb * 1024
+}
