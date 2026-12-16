@@ -116,3 +116,23 @@ pub fn rss_bytes() -> u64 {
     let kb: u64 = t.trim().parse().unwrap_or(0);
     kb * 1024
 }
+
+/// 目录所在卷的可用字节数。用 `df -k`：macOS / Linux 都自带，省一个平台分支。
+pub fn free_bytes(p: &std::path::Path) -> Option<u64> {
+    // 目标目录可能还没建（build 才创建），往上找第一个存在的祖先
+    let mut probe = p.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    let out = std::process::Command::new("df").arg("-k").arg(&probe).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let line = txt.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    // 两边第 4 列都是 Available（1024 字节块）
+    cols.get(3)?.parse::<u64>().ok().map(|kb| kb.saturating_mul(1024))
+}

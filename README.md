@@ -1164,15 +1164,24 @@ Query rules:
 One `build` seals exactly one part, and only at the very end: every file parsed, sorted, merged into
 dictionary/postings/refs. For an 800 GB corpus that means no queryable data for many hours, and the
 intermediates are sized for the whole corpus, which is what blows the disk. So `build` splits the input
-by `--part-bytes` (default 32 GB): each batch runs the full pipeline on its own and seals its own part,
+by `--part-bytes` (default 200 GB): each batch runs the full pipeline on its own and seals its own part,
 so data becomes queryable batch by batch and the disk peak depends on one batch only.
 
 ```
-batching: 27 batches · about 813.2 GB · at most 32.00 GB each (each seals its own part, queryable as soon as it finishes)
+batching: 5 batches · about 813.2 GB · at most 200.0 GB each (each seals its own part, queryable as soon as it finishes)
+  disk peak, upper bound: about 238.3 GB (= half of one batch + sealed parts, about 17% of the input)
+  403.0 GB free, that fits
 
-===== batch 1/27 · 412 files · 31.8 GB =====
+===== batch 1/5 · 2589 files · 199.6 GB =====
 part written: ./data/db4 (current generation gen-1797...)
 ```
+
+**How big should a batch be**: the peak is about half of one batch of input (intermediates measured at
+0.47x) plus the parts already sealed (about 0.17x of the whole input). The second term follows the total, so
+a smaller batch does not shrink the peak without limit - an 800 GB corpus ends up with ~140 GB of parts no
+matter how it is cut. 813 GB in 200 GB batches is 5 batches peaking around 238 GB; in 32 GB batches it is 26
+batches peaking around 150 GB. Smaller batches surface data earlier (a 32 GB batch seals in about 1.5 hours);
+larger batches mean fewer parts and fewer sort passes.
 
 Rules:
 

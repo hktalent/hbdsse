@@ -210,7 +210,7 @@ enum Cmd {
         /// 分批封段的批次上限（GB，可带小数；0 = 不分批，整批封一段）。
         /// 给大语料用：每批解析完就独立封成一段、登记进 PARTS，马上可查，
         /// 磁盘峰值只跟一批有关，不用等全量跑完才见到数据
-        #[arg(long, default_value_t = 32.0)]
+        #[arg(long, default_value_t = 200.0)]
         part_bytes: f64,
     },
     /// 停止正在运行的服务（读 <db>.pid，先 TERM，5 秒不退就 KILL）
@@ -711,12 +711,35 @@ fn main() -> Result<()> {
             let total = batches.len();
             if total > 1 {
                 let sum: u64 = batches.iter().map(|(_, b)| *b).sum();
+                let bmax = batches.iter().map(|(_, b)| *b).max().unwrap_or(0);
                 println!(
-                    "分批封段：共 {} 批 · 约 {} · 每批 ≤ {:.2} GB（每批独立封成一段，跑完即可查）",
+                    "分批封段：共 {} 批 · 约 {} · 每批 ≤ {}（每批独立封成一段，跑完即可查）",
                     total,
                     stage::human_bytes(sum),
-                    part_bytes
+                    if part_bytes > 0.0 {
+                        stage::human_bytes((part_bytes * 1e9) as u64)
+                    } else {
+                        "不限".to_string()
+                    }
                 );
+                // 峰值 ≈ 本批中间产物（约 0.5×批）+ 已封好的段（约 0.17×总量）。
+                // 批次调小并不无限省磁盘：段本身要留着，这一项跟总量走。
+                let est = bmax / 2 + sum * 17 / 100;
+                println!(
+                    "  预计磁盘峰值上限 ≈ {}（= 本批中间产物约一半 + 已封段约 17% 总量）",
+                    stage::human_bytes(est)
+                );
+                if let Some(free) = sys::free_bytes(&db) {
+                    if est > free {
+                        println!(
+                            "  ⚠️  {} 只剩 {}，可能不够：把 --part-bytes 调小，或分批在别的卷上建",
+                            db.display(),
+                            stage::human_bytes(free)
+                        );
+                    } else {
+                        println!("  当前可用 {}，够用", stage::human_bytes(free));
+                    }
+                }
             }
             for (i, (files, bytes)) in batches.iter().enumerate() {
                 let mut o = base.clone();
