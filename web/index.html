@@ -176,7 +176,7 @@
   .hit .ico{margin-right:4px}
   .li.off{opacity:.35}
   #stage{position:relative;overflow:hidden;min-width:0}
-  canvas{display:block;width:100%;height:100%;cursor:grab}
+  canvas{display:block;width:100%;height:100%;cursor:grab;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
   #hint{position:absolute;left:50%;top:46%;transform:translate(-50%,-50%);text-align:center;color:var(--dim)}
   /* 图上已经有节点时，提示条退到画布底部：压在中心会把刚画出来的种子节点盖住 */
   #hint.low{top:auto;bottom:14px;transform:translate(-50%,0);text-align:left;
@@ -358,7 +358,7 @@
       单击节点展开下一层，最多 3 层<br>
       带<b style="color:#7fd4ff">光粒</b>的连线标出向唯一号码（手机号 / 身份证 / 门牌地址）的钻探方向<br>
       <b>Ctrl / ⌘ + 单击</b> 复制节点文本 · <b>Alt + 单击</b> 从视图移除<br>
-      拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦<br>
+      拖拽时邻居牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦<br><b>手机上长按手机号节点</b>直接拨打（座机也行，400/800 不拨）<br>
       <b>🌐 3D</b>（快捷键 <b>3</b>）切换三维球形视图：拖动旋转、滚轮缩放，点击行为不变
     </div>
   </aside>
@@ -483,7 +483,7 @@ const I18N = {
     'q.placeholder':'搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）',
     'hint.initial':'<b>输入「赵六」试试</b>同名多少人、关联哪些电话/地址/身份证，再逐层点开',
     'how':'图标区分类别：<b>💙</b>姓名 · <b>🆔</b>身份证 · <b>☎️</b>电话 · <b>🏠</b>地址 · <b>✉️</b>邮编 · <b>⛄</b>经办人<br>节点标签后是<b>统计数</b>（人数 / 关联数）<br>带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点；<b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> 是身份证的性别<br>单击节点展开下一层，最多 3 层<br>带<b style="color:#7fd4ff">光粒</b>的连线标出向唯一号码（手机号 / 身份证 / 门牌地址）的钻探方向<br><b>Ctrl / ⌘ + 单击</b> 复制节点文本 · <b>Alt + 单击</b> 从视图移除<br>拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦<br><b>🌐 3D</b>（快捷键 <b>3</b>）切换三维球形视图：拖动旋转、滚轮缩放，点击行为不变',
-    'ctx.layout':'自动布局（减少交叉）', 'ctx.fit':'适配视图', 'ctx.fitKey':'双击空白',
+    'ctx.layout':'自动布局（拉开间距、减少交叉）', 'ctx.fit':'适配视图', 'ctx.fitKey':'双击空白',
     'ctx.saveimg':'保存图片（并复制到剪贴板）', 'ctx.savesvg':'保存 SVG（可拖拽节点）',
     'ctx.copy':'复制文本', 'ctx.copyKey':'⌘/Ctrl+点击', 'ctx.fold':'收起只连着它的子节点', 'ctx.expand':'展开下一层',
     'ctx.remove':'从视图移除', 'ctx.removeKey':'Alt+点击',
@@ -521,8 +521,8 @@ const I18N = {
     'hits.empty':'Type a keyword to start', 'detail.empty':'Click a node to see its stats and neighbors',
     'q.placeholder':'Search name / phone / ID / address, press Enter (e.g. 赵六)',
     'hint.initial':'<b>Try 「赵六」</b>see how many share the name and which phones/addresses/IDs they link to, then expand level by level',
-    'how':'Icons mark the type: <b>💙</b>Name · <b>🆔</b>ID Card · <b>☎️</b>Phone · <b>🏠</b>Address · <b>✉️</b>Postal · <b>⛄</b>Agent<br>The number after a label is the <b>count</b> (people / links)<br>Nodes with <b style="color:#ffd166">+N</b> still have hidden children; <b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> is the ID sex<br>Click a node to expand the next level, up to 3 levels<br>Edges with <b style="color:#7fd4ff">flowing light</b> point toward unique identifiers (mobile / ID / street address)<br><b>Ctrl / ⌘ + click</b> copy node text · <b>Alt + click</b> remove from view<br>Neighbors follow via springs while dragging and snap back on release; wheel to zoom, double-click to focus<br><b>🌐 3D</b> (key <b>3</b>) toggles the 3D sphere view: drag to rotate, wheel to zoom, clicks unchanged',
-    'ctx.layout':'Auto layout (reduce crossings)', 'ctx.fit':'Fit to view', 'ctx.fitKey':'double-click empty',
+    'how':'Icons mark the type: <b>💙</b>Name · <b>🆔</b>ID Card · <b>☎️</b>Phone · <b>🏠</b>Address · <b>✉️</b>Postal · <b>⛄</b>Agent<br>The number after a label is the <b>count</b> (people / links)<br>Nodes with <b style="color:#ffd166">+N</b> still have hidden children; <b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> is the ID sex<br>Click a node to expand the next level, up to 3 levels<br>Edges with <b style="color:#7fd4ff">flowing light</b> point toward unique identifiers (mobile / ID / street address)<br><b>Ctrl / ⌘ + click</b> copy node text · <b>Alt + click</b> remove from view<br>Neighbors follow via springs while dragging and snap back on release; wheel to zoom, double-click to focus<br>On a phone, <b>long-press a phone node</b> to dial it (landlines too; 400/800 excluded)<br><b>🌐 3D</b> (key <b>3</b>) toggles the 3D sphere view: drag to rotate, wheel to zoom, clicks unchanged',
+    'ctx.layout':'Auto layout (widen spacing, reduce crossings)', 'ctx.fit':'Fit to view', 'ctx.fitKey':'double-click empty',
     'ctx.saveimg':'Save image (and copy to clipboard)', 'ctx.savesvg':'Save SVG (draggable nodes)',
     'ctx.copy':'Copy text', 'ctx.copyKey':'⌘/Ctrl+click', 'ctx.fold':'Collapse children only linked to it', 'ctx.expand':'Expand next level',
     'ctx.remove':'Remove from view', 'ctx.removeKey':'Alt+click',
@@ -981,8 +981,8 @@ function reduceCrossings(iters){
    规则：同一圈上相邻两个子节点之间至少留 MIN_GAP 的弧（世界坐标，够放下图标 + 两行标签），
    一圈装不下就往外再开一圈，而不是把半径无限制拉长 —— 半径拉到天上，
    一按"适配"把整张图缩进窗口，屏幕上照样挤成一团，还白白浪费了可视区域。 */
-const MIN_GAP = 82;     // 同圈相邻子节点的最小弧长
-const RING0   = 118;    // 第一圈半径（父节点到子节点）
+const MIN_GAP = 100;    // 同圈相邻子节点的最小弧长（保证两个最大节点也不相碰）
+const RING0   = 128;    // 第一圈半径（父节点到子节点）
 const RING_MAX = 12;    // 最多往外铺几圈，防病态数据
 
 /* 第 idx 个子节点（从 0 开始）落在第几圈、该圈半径与容量 */
@@ -1003,13 +1003,17 @@ function tick(n){
   // 斥力
   for (let i=0;i<nodes.length;i++){
     const a = nodes[i];
+    const ra = nodeClearance(a);
     for (let j=i+1;j<nodes.length;j++){
       const b = nodes[j];
       let dx = b.x-a.x, dy = b.y-a.y;
       let d2 = dx*dx+dy*dy || 0.01;
       if (d2 > 250000) continue;
       const d = Math.sqrt(d2);
-      const f = 1400 / d2;
+      let f = 1400 / d2;
+      // 近距硬核：进到两节点安全半径之内时再叠一层强斥力，避免贴在一起
+      const need = ra + nodeClearance(b);
+      if (d < need) f += (need - d) * 0.10;
       const fx = dx/d*f, fy = dy/d*f;
       a.vx -= fx; a.vy -= fy;
       b.vx += fx; b.vy += fy;
@@ -1024,7 +1028,7 @@ function tick(n){
     const d = Math.sqrt(dx*dx+dy*dy) || 0.01;
     // 深的那头是子节点，它记着自己该待的圈半径（homeR）；子节点多，这条边就更长
     const deep = (a.level||0) >= (b.level||0) ? a : b;
-    const base = 110 + 40*Math.min(3, Math.log2(1+(e.weight||1)));
+    const base = 132 + 40*Math.min(3, Math.log2(1+(e.weight||1)));
     const target = Math.max(base, deep.homeR || 0);
     const f = (d - target) * 0.012;
     const fx = dx/d*f, fy = dy/d*f;
@@ -2756,6 +2760,14 @@ async function loadDetail(id){
     }
   }
 
+  // 电话：给一个能直接点的拨号链接（手机上是 tel:，桌面会交给 FaceTime/Phone 之类）
+  if (d.kind === 'phone'){
+    const tel = telOf(d.label);
+    html += tel
+      ? `<div class="kv"><span>${L('拨打','Call')}</span><b><a href="tel:${tel}" style="color:#7fd4ff;text-decoration:none">📞 ${esc(tel)}</a>${COARSE ? `<span style="color:var(--dim);font-weight:400"> · ${L('或长按节点','or long-press the node')}</span>` : ''}</b></div>`
+      : `<div class="kv"><span>${L('拨打','Call')}</span><b style="color:#ff8b8b">${L('不是可拨打的号码','Not a dialable number')}</b></div>`;
+  }
+
   for (const k of order){
     const cnt = d.counts[k] || 0;
     if (!cnt) continue;
@@ -2934,7 +2946,7 @@ cv.addEventListener('mousemove', ev=>{
     tip.style.top = (my+14)+'px';
     const dk = Object.entries(KIND).find(([k])=>k===n.kind);
     tip.innerHTML = `<b style="color:${dk?dk[1].color:'#fff'}">${esc(n.label)}</b><br>
-      命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}${n.hasMore?' · <span style="color:#ffd166">可展开</span>':''}${shapeNote(n)}`;
+      命中 ${fmt(n.hits)} · 关联 ${fmt(n.deg)}${n.hasMore?' · <span style="color:#ffd166">可展开</span>':''}${shapeNote(n)}${COARSE && n.kind === 'phone' && telOf(n.label) ? '<br><span style="color:#7fd4ff">长按拨打</span>' : ''}`;
   } else tip.style.display='none';
 });
 
@@ -2943,7 +2955,85 @@ cv.addEventListener('mouseleave', ()=>{
   document.getElementById('tip').style.display = 'none';
 });
 
+/* ---------- 移动端：长按手机号节点直接拨打 ----------
+   只绑 touch* 事件，桌面的鼠标完全不受影响；长按成功后浏览器会补发一次合成
+   mouseup，这里用 state.lpAt 把它拦掉，免得"拨号"顺带把节点选中/展开。 */
+const LP_MS = 550, LP_SLOP = 12;
+const COARSE = (() => { try { return matchMedia('(pointer: coarse)').matches; } catch(e){ return false; } })();
+let lp = null;
+
+/* 能拨的号码：手机 / 座机都要；400、800 是服务号，不拨 */
+function telOf(label){
+  const s = String(label || '').trim();
+  const k = phoneKind(s);
+  if (k === 'mobile' || k === 'landline') return s.replace(/[^0-9+]/g, '');
+  return null;
+}
+
+let lastDial = { id: null, at: 0 };
+function dialNode(id){
+  const n = state.nodes.get(id);
+  const tel = n && n.kind === 'phone' ? telOf(n.label) : null;
+  if (!tel) return false;
+  // 安卓长按会先甩一个 contextmenu（下面接住了）、iOS 走 550ms 计时器：
+  // 两条路可能先后触发，1.2s 内同一个节点只拨一次
+  if (lastDial.id === id && Date.now() - lastDial.at < 1200) return false;
+  lastDial = { id, at: Date.now() };
+  try { if (navigator.vibrate) navigator.vibrate(18); } catch(e){}
+  flash(L('正在拨打 ' + tel, 'Dialing ' + tel));
+  try { location.href = 'tel:' + tel; } catch(e){}
+  return true;
+}
+
+function lpCancel(){
+  if (lp && lp.timer) clearTimeout(lp.timer);
+  lp = null;
+}
+
+cv.addEventListener('touchstart', ev=>{
+  lpCancel();
+  if (ev.touches.length !== 1) return;
+  const t = ev.touches[0];
+  const r = cv.getBoundingClientRect();
+  const mx = t.clientX - r.left, my = t.clientY - r.top;
+  const n = state.mode === '3d' ? pick3(mx, my) : pick(mx, my);
+  if (!n || n.kind !== 'phone' || !telOf(n.label)) return;
+  lp = { x: t.clientX, y: t.clientY, id: n.id, fired: false, timer: 0 };
+  lp.timer = setTimeout(()=>{
+    if (!lp) return;
+    if (dialNode(lp.id)){
+      lp.fired = true;
+      state.lpAt = Date.now();
+      state.hover = null;
+      document.getElementById('tip').style.display = 'none';
+      draw();
+    }
+  }, LP_MS);
+}, { passive: true });
+
+cv.addEventListener('touchmove', ev=>{
+  if (!lp) return;
+  const t = ev.touches[0];
+  if (!t) { lpCancel(); return; }
+  // 手指一动就是拖图/缩放，不能当成"长按"
+  if (Math.hypot(t.clientX - lp.x, t.clientY - lp.y) > LP_SLOP) lpCancel();
+}, { passive: true });
+
+cv.addEventListener('touchend', ev=>{
+  if (lp && lp.fired) state.lpAt = Date.now();
+  lpCancel();
+}, { passive: true });
+cv.addEventListener('touchcancel', lpCancel, { passive: true });
+
 addEventListener('mouseup', ev=>{
+  // 长按已经拨出去了：拦掉浏览器补发的合成 mouseup，别顺手选中/展开节点
+  if (state.lpAt && Date.now() - state.lpAt < 900){
+    state.lpAt = 0;
+    state.drag = null;
+    state.panning = null;
+    cv.style.cursor = 'grab';
+    return;
+  }
   if (state.mode === '3d' && state.rot){
     const rt = state.rot;
     state.rot = null;
@@ -3057,13 +3147,14 @@ function optimizeFans(rounds){
 /* 时间盒退火：允许偶尔走更差的解，跳出"绕圈微调"卡住的局部最优。
    代价 = 交叉数；另外硬性禁止把节点叠到一起（否则"零交叉"只是把点堆成一团）。 */
 function annealCrossings(budgetMs){
-  const ns = [...state.nodes.values()];
+  const ns = [...state.nodes.values()].filter(shown);
   if (ns.length < 4 || state.edges.length > 200) return edgeCrossings();
-  const minD = 58;
+  // 不允许把节点挪进另一个节点的安全圈（按每个节点自己的半径算，大小节点都照顾到）
   const tooClose = (n) => {
+    const need0 = nodeClearance(n);
     for (const m of ns){
       if (m === n) continue;
-      if (Math.hypot(m.x-n.x, m.y-n.y) < minD) return true;
+      if (Math.hypot(m.x-n.x, m.y-n.y) < need0 + nodeClearance(m)) return true;
     }
     return false;
   };
@@ -3093,28 +3184,149 @@ function annealCrossings(budgetMs){
   return best;
 }
 
-/* 退火会把点推得很散，散到最后 fitView 只能缩到 30%，节点小得看不清。
-   这里从外往内收：只要交叉没变多、最近的两个点还留着 50px，就继续缩一圈。 */
-function minNodeGap(ns){
-  let m = Infinity;
-  for (let i=0;i<ns.length;i++) for (let j=i+1;j<ns.length;j++){
-    const d = Math.hypot(ns[i].x-ns[j].x, ns[i].y-ns[j].y);
-    if (d < m) m = d;
-  }
-  return m;
+/* 节点安全半径：图标本体 + 角标/标签的呼吸间距（世界坐标）。
+   自动布局要求：任意两节点中心距 ≥ 两者安全半径之和；连线不穿过非端点节点的安全圈。 */
+function nodeClearance(n){
+  return radius(n) + 28;
 }
+
+/* 点到线段的最短距离（用于判断连线是否压住节点） */
+function pointSegDist(px, py, ax, ay, bx, by){
+  const vx = bx-ax, vy = by-ay;
+  const L2 = vx*vx + vy*vy;
+  let t = L2 > 1e-9 ? ((px-ax)*vx + (py-ay)*vy) / L2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (ax + vx*t), py - (ay + vy*t));
+}
+
+/* 把压在一起的节点推开：按安全半径算最小间距，重叠越深推得越多，直到全部让开。 */
+function resolveOverlaps(rounds){
+  const ns = [...state.nodes.values()].filter(shown);
+  if (ns.length < 2) return;
+  const cap = rounds || 60;
+  for (let round = 0; round < cap; round++){
+    let moved = false;
+    for (let i=0;i<ns.length;i++){
+      const a = ns[i], ra = nodeClearance(a);
+      for (let j=i+1;j<ns.length;j++){
+        const b = ns[j];
+        let dx = b.x-a.x, dy = b.y-a.y;
+        let d = Math.hypot(dx, dy);
+        const need = ra + nodeClearance(b);
+        if (d >= need) continue;
+        if (d < 0.01){                        // 完全重合：给个确定性方向，避免永远推不开
+          const ang = (i*2.399 + j*1.618) % (Math.PI*2);
+          dx = Math.cos(ang); dy = Math.sin(ang); d = 1;
+        }
+        const push = (need - d) * 0.52;
+        const ux = dx/d, uy = dy/d;
+        a.x -= ux*push; a.y -= uy*push;
+        b.x += ux*push; b.y += uy*push;
+        a.vx = a.vy = b.vx = b.vy = 0;
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+}
+
+/* 连线不能从别的节点身上压过去：把压线的节点沿垂直连线方向推开，
+   每轮之后再做一次节点去重叠，避免推开时又贴到别的节点。 */
+function separateEdgesFromNodes(rounds){
+  const ns = [...state.nodes.values()].filter(shown);
+  if (ns.length < 3) return;
+  const es = state.edges.slice(0, 420);
+  const roundsMax = rounds || 8;
+  for (let round = 0; round < roundsMax; round++){
+    let moved = 0;
+    for (const e of es){
+      const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
+      if (!a || !b || !shown(a) || !shown(b)) continue;
+      const vx = b.x-a.x, vy = b.y-a.y;
+      const L2 = vx*vx + vy*vy;
+      if (L2 < 1e-6) continue;
+      const len = Math.sqrt(L2);
+      const nx = -vy/len, ny = vx/len;        // 连线法向
+      for (const m of ns){
+        if (m === a || m === b) continue;
+        const need = nodeClearance(m) + 6;
+        const t = Math.max(0, Math.min(1, ((m.x-a.x)*vx + (m.y-a.y)*vy) / L2));
+        const qx = a.x + vx*t, qy = a.y + vy*t;
+        let dx = m.x - qx, dy = m.y - qy;
+        const d = Math.hypot(dx, dy);
+        if (d >= need) continue;
+        let ux, uy;
+        if (d < 0.01){ ux = nx; uy = ny; }    // 正好压在线上：沿法向推开
+        else { ux = dx/d; uy = dy/d; }
+        const push = (need - d) * 0.55;
+        m.x += ux*push; m.y += uy*push;
+        m.vx = m.vy = 0;
+        moved++;
+      }
+    }
+    if (!moved) break;
+    resolveOverlaps(12);
+  }
+  resolveOverlaps(20);
+}
+
+/* 布局度量：节点重叠对数、连线压住非端点节点的条数、交叉数。
+   分数按「先消重叠/压线，再消交叉」加权，autoLayout 用它挑最优的一次重启。 */
+function layoutMetrics(){
+  const ns = [...state.nodes.values()].filter(shown);
+  let overlap = 0;
+  for (let i=0;i<ns.length;i++){
+    const a = ns[i], ra = nodeClearance(a);
+    for (let j=i+1;j<ns.length;j++){
+      const b = ns[j];
+      if (Math.hypot(b.x-a.x, b.y-a.y) + 0.5 < ra + nodeClearance(b)) overlap++;
+    }
+  }
+  let edgeHit = 0;
+  for (const e of state.edges){
+    const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
+    if (!a || !b || !shown(a) || !shown(b)) continue;
+    for (const m of ns){
+      if (m === a || m === b) continue;
+      if (pointSegDist(m.x, m.y, a.x, a.y, b.x, b.y) + 0.5 < nodeClearance(m) + 6) edgeHit++;
+    }
+  }
+  const cross = edgeCrossings();
+  return {overlap, edgeHit, cross, score: overlap*1e6 + edgeHit*1e4 + cross};
+}
+
+/* 退火会把点推得很散，散到最后 fitView 只能缩到 30%，节点小得看不清。
+   这里从外往内收：只要交叉没变多、节点安全间距和连线避让都还成立，就继续缩一圈。 */
 function tightenLayout(){
-  const ns = [...state.nodes.values()];
+  const ns = [...state.nodes.values()].filter(shown);
   if (ns.length < 3) return;
   const cx = ns.reduce((a,n)=>a+n.x, 0)/ns.length;
   const cy = ns.reduce((a,n)=>a+n.y, 0)/ns.length;
   const base = ns.map(n => ({n, x: n.x-cx, y: n.y-cy}));
   const put = (sc) => { for (const b of base){ b.n.x = cx + b.x*sc; b.n.y = cy + b.y*sc; b.n.vx = b.n.vy = 0; } };
+  const spacingOK = () => {
+    for (let i=0;i<ns.length;i++){
+      const a = ns[i], ra = nodeClearance(a);
+      for (let j=i+1;j<ns.length;j++){
+        const b = ns[j];
+        if (Math.hypot(b.x-a.x, b.y-a.y) < ra + nodeClearance(b)) return false;
+      }
+    }
+    for (const e of state.edges){
+      const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
+      if (!a || !b || !shown(a) || !shown(b)) continue;
+      for (const m of ns){
+        if (m === a || m === b) continue;
+        if (pointSegDist(m.x, m.y, a.x, a.y, b.x, b.y) < nodeClearance(m) + 4) return false;
+      }
+    }
+    return true;
+  };
   const cur = edgeCrossings();
   let keep = 1;
-  for (const sc of [0.95,0.9,0.85,0.8,0.75,0.7,0.65,0.6]){
+  for (const sc of [0.95,0.9,0.85,0.8,0.75,0.7]){
     put(sc);
-    if (minNodeGap(ns) < 50) break;
+    if (!spacingOK()) break;
     if (edgeCrossings() > cur) break;
     keep = sc;
   }
@@ -3123,32 +3335,47 @@ function tightenLayout(){
 
 function autoLayout(){
   autoFit = false;
-  const ns = [...state.nodes.values()];
+  const ns = [...state.nodes.values()].filter(shown);
   const save = () => ns.map(n => ({n, x: n.x, y: n.y}));
   const restore = (snap) => { for (const it of snap){ it.n.x = it.x; it.n.y = it.y; it.n.vx = it.n.vy = 0; } };
   const restarts = ns.length <= 80 ? 3 : (ns.length <= 200 ? 2 : 1);   // 小图多试几次，大图别卡
-  let bestCross = Infinity, bestPos = save();
+  let bestScore = Infinity, bestPos = save(), bestM = null;
   for (let r = 0; r < restarts; r++){
-    if (r){                                   // 重新撒点，跳出局部最优
-      for (const n of ns){
-        const a = Math.random()*Math.PI*2, rr = 70 + Math.random()*180;
+    if (r){                                   // 重新撒点，跳出局部最优（黄金角圆盘，比纯随机均匀）
+      const ga = Math.PI * (3 - Math.sqrt(5));
+      const R = 90 + 26 * Math.sqrt(ns.length);
+      ns.forEach((n, i) => {
+        const rr = R * Math.sqrt((i + 0.5) / Math.max(1, ns.length));
+        const a = i * ga;
         n.x = W/2 + Math.cos(a)*rr; n.y = H/2 + Math.sin(a)*rr; n.vx = n.vy = 0;
-      }
+      });
     }
     for (let i = 0; i < 240; i++) tick(6);   // 同步跑完，别等 rAF
+    resolveOverlaps(80);                     // 先把节点之间的安全间距撑开
     optimizeFans(2);
+    resolveOverlaps(40);                     // 扇形收放后可能又贴住了，再让开
     reduceCrossings(80);
     annealCrossings(ns.length <= 140 ? 110 : 45);   // 小图多给点时间
-    tightenLayout();                                 // 再把散开的点收拢，别让 fitView 缩成 30%
-    const c = edgeCrossings();
-    if (c < bestCross){ bestCross = c; bestPos = save(); }
-    if (!c) break;
+    separateEdgesFromNodes(8);               // 再把压在连线上的节点挪开
+    resolveOverlaps(60);
+    tightenLayout();                         // 再把散开的点收拢，别让 fitView 缩成 30%
+    resolveOverlaps(30);                     // 收拢/微调后的最终保险
+    const m = layoutMetrics();
+    if (m.score < bestScore){ bestScore = m.score; bestPos = save(); bestM = m; }
+    if (!m.score) break;
   }
   restore(bestPos);
   state.gen++;
   fitView();
   draw();
-  flash(bestCross > 0 ? `已重新布局（还剩 ${bestCross} 条交叉，节点太多时只能做到这一步）` : '已重新布局：关联线不再交叉');
+  const bad = bestM ? (bestM.overlap + bestM.edgeHit) : 0;
+  if (bad > 0){
+    flash(`已重新布局（仍有 ${bad} 处节点/连线过近，${bestM ? bestM.cross : 0} 条交叉；可再点一次或放大后微调）`);
+  } else if (bestM && bestM.cross > 0){
+    flash(`已重新布局：节点与连线间距充足（还剩 ${bestM.cross} 条交叉，节点太多时只能做到这一步）`);
+  } else {
+    flash('已重新布局：节点与连线间距充足，关联线不再交叉');
+  }
 }
 
 function openCtx(x, y, node){
@@ -3210,7 +3437,19 @@ addEventListener('blur', closeCtx);
 cv.addEventListener('contextmenu', ev=>{
   ev.preventDefault();
   const r = cv.getBoundingClientRect();
-  openCtx(ev.clientX, ev.clientY, pick(ev.clientX - r.left, ev.clientY - r.top));
+  const n = pick(ev.clientX - r.left, ev.clientY - r.top);
+  // 手机上长按：安卓会先甩一个 contextmenu 过来，此时要的是"拨打"，不是右键菜单
+  if (COARSE && n && n.kind === 'phone' && telOf(n.label)){
+    lpCancel();
+    if (dialNode(n.id)){
+      state.lpAt = Date.now();
+      state.hover = null;
+      document.getElementById('tip').style.display = 'none';
+      draw();
+    }
+    return;
+  }
+  openCtx(ev.clientX, ev.clientY, n);
 });
 
 cv.addEventListener('dblclick', ev=>{
