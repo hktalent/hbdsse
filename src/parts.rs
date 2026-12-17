@@ -199,12 +199,79 @@ impl PartsDb {
         self.parts.iter().find(|p| p.no == no)
     }
 
+    /// 跨段并发扇出：每个段丢一个线程同时查，结果按段号升序收回。
+    /// 收回顺序固定，调用方照样按段号从小到大合并，所以「代表 ID 取段号最小成员」的语义不变。
+    /// 段数很少（通常 2~8），用作用域线程即可，不依赖线程池/第三方库；
+    /// 某段线程 panic 会转成 Err，不会把整个 serve 带崩。
+    fn fanout<T, F>(&self, f: F) -> Vec<Result<T>>
+    where
+        T: Send,
+        F: Fn(&Part) -> Result<T> + Sync,
+    {
+        if self.parts.len() <= 1 {
+            return self.parts.iter().map(&f).collect();
+        }
+        std::thread::scope(|s| {
+            let hs: Vec<_> = self
+                .parts
+                .iter()
+                .map(|p| {
+                    let f = &f;
+                    s.spawn(move || f(p))
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("分段查询线程异常退出")))
+                })
+                .collect()
+        })
+    }
+
+    /// 只对给定成员（段号, 段内序号）并发扇出，结果顺序与传入顺序一致
+    fn fanout_members<T, F>(&self, members: &[(u8, u64)], f: F) -> Vec<Result<T>>
+    where
+        T: Send,
+        F: Fn(&Part, u64) -> Result<T> + Sync,
+    {
+        let live: Vec<(&Part, u64)> = members
+            .iter()
+            .filter_map(|(no, idx)| self.part(*no).map(|p| (p, *idx)))
+            .collect();
+        if live.len() <= 1 {
+            return live.iter().map(|(p, idx)| f(p, *idx)).collect();
+        }
+        std::thread::scope(|s| {
+            let hs: Vec<_> = live
+                .iter()
+                .map(|(p, idx)| {
+                    let f = &f;
+                    let p = *p;
+                    let idx = *idx;
+                    s.spawn(move || f(p, idx))
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("分段查询线程异常退出")))
+                })
+                .collect()
+        })
+    }
+
     /// 同一个 key 在各段里的成员（段号 → 段内序号）。用来把"跨段同一个人"合成一个节点。
     fn members(&self, kind: Kind, key: &str) -> Result<Vec<(u8, u64)>> {
+        let per = self.fanout(|p| {
+            Ok(p.db
+                .find_exact(kind, key)?
+                .map(|(local, _)| (p.no, seg::id_idx(local))))
+        });
         let mut out = Vec::new();
-        for p in &self.parts {
-            if let Some((local, _)) = p.db.find_exact(kind, key)? {
-                out.push((p.no, seg::id_idx(local)));
+        for r in per {
+            if let Some(m) = r? {
+                out.push(m);
             }
         }
         Ok(out)
@@ -212,11 +279,15 @@ impl PartsDb {
 
     /// 所有段里同一个 key 的命中数之和（"叫这个名字的人有多少条记录"）
     fn hits_of(&self, kind: Kind, key: &str) -> Result<u64> {
+        let per = self.fanout(|p| {
+            Ok(p.db
+                .find_exact(kind, key)?
+                .map(|(_, rec)| rec.hits)
+                .unwrap_or(0))
+        });
         let mut n = 0u64;
-        for p in &self.parts {
-            if let Some((_, rec)) = p.db.find_exact(kind, key)? {
-                n += rec.hits;
-            }
+        for r in per {
+            n += r?;
         }
         Ok(n)
     }
@@ -274,29 +345,38 @@ impl GraphStore for PartsDb {
     }
 
     fn find_exact(&self, kind: Kind, key: &str) -> Result<Option<(u64, NodeRec)>> {
-        let members = self.members(kind, key)?;
-        let Some(&(first_no, first_idx)) = members.first() else { return Ok(None) };
-        let Some(p) = self.part(first_no) else { return Ok(None) };
-        let Some(mut rec) = p.db.get_node(seg::pack_id(kind as u8, first_idx))? else {
-            return Ok(None);
-        };
+        // 每段并发查一次，按段号升序合并：段号最小的成员做代表，hits 累加
+        let per = self.fanout(|p| {
+            Ok(p.db
+                .find_exact(kind, key)?
+                .map(|(local, rec)| (p.no, seg::id_idx(local), rec)))
+        });
+        let mut first: Option<(u8, u64, NodeRec)> = None;
         let mut hits = 0u64;
-        for (no, idx) in &members {
-            if let Some(q) = self.part(*no) {
-                if let Some(r) = q.db.get_node(seg::pack_id(kind as u8, *idx))? {
-                    hits += r.hits;
+        for r in per {
+            if let Some((no, idx, rec)) = r? {
+                hits += rec.hits;
+                if first.is_none() {
+                    first = Some((no, idx, rec));
                 }
             }
         }
+        let Some((no, idx, mut rec)) = first else { return Ok(None) };
         rec.hits = hits.max(rec.hits);
-        Ok(Some((gid(kind as u8, first_no, first_idx), rec)))
+        Ok(Some((gid(kind as u8, no, idx), rec)))
     }
 
     fn prefix(&self, kind: Kind, prefix: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>> {
+        let per = self.fanout(|p| {
+            Ok(p.db
+                .prefix(kind, prefix, limit)?
+                .into_iter()
+                .map(|(local, rec)| (gid(kind as u8, p.no, seg::id_idx(local)), rec))
+                .collect::<Vec<_>>())
+        });
         let mut agg: HashMap<String, (u64, NodeRec)> = HashMap::new();
-        for p in &self.parts {
-            for (local, rec) in p.db.prefix(kind, prefix, limit)? {
-                let id = gid(kind as u8, p.no, seg::id_idx(local));
+        for r in per {
+            for (id, rec) in r? {
                 agg.entry(rec.value.clone())
                     .and_modify(|e| e.1.hits += rec.hits)
                     .or_insert((id, rec));
@@ -309,10 +389,16 @@ impl GraphStore for PartsDb {
     }
 
     fn contains(&self, kind: Kind, needle: &str, limit: usize) -> Result<Vec<(u64, NodeRec)>> {
+        let per = self.fanout(|p| {
+            Ok(p.db
+                .contains(kind, needle, limit)?
+                .into_iter()
+                .map(|(local, rec)| (gid(kind as u8, p.no, seg::id_idx(local)), rec))
+                .collect::<Vec<_>>())
+        });
         let mut agg: HashMap<String, (u64, NodeRec)> = HashMap::new();
-        for p in &self.parts {
-            for (local, rec) in p.db.contains(kind, needle, limit)? {
-                let id = gid(kind as u8, p.no, seg::id_idx(local));
+        for r in per {
+            for (id, rec) in r? {
                 agg.entry(rec.value.clone())
                     .and_modify(|e| e.1.hits += rec.hits)
                     .or_insert((id, rec));
@@ -336,22 +422,33 @@ impl GraphStore for PartsDb {
             };
         }
         // 多段：度数不能简单相加——同一个邻居在两段里都有，会被算两次。
-        // 这里按值去重后数唯一邻居，跟"展开后真正能看到几个节点"一致。
-        let mut seen: Vec<std::collections::HashSet<String>> =
-            (0..KIND_COUNT).map(|_| Default::default()).collect();
-        let mut capped = false;
-        for (no, i) in members {
-            let Some(p) = self.part(no) else { continue };
+        // 这里各段并发展开后按值去重统计唯一邻居，跟"展开后真正能看到几个节点"一致。
+        let per = self.fanout_members(&members, |p, i| {
             let local = seg::pack_id(kind, i);
             let (groups, _) = p.db.neighbors_grouped(local, cap.max(1), cap.max(1))?;
+            let mut sets: Vec<std::collections::HashSet<String>> =
+                (0..KIND_COUNT).map(|_| Default::default()).collect();
             for (k, v) in groups {
-                if let Some(set) = seen.get_mut(k as usize) {
+                if let Some(set) = sets.get_mut(k as usize) {
                     for nb in v {
                         set.insert(nb.value);
                     }
                 }
             }
-            if let Ok((d, c)) = p.db.deg_of(local, cap) {
+            let deg = p.db.deg_of(local, cap).ok();
+            Ok((sets, deg))
+        });
+        let mut seen: Vec<std::collections::HashSet<String>> =
+            (0..KIND_COUNT).map(|_| Default::default()).collect();
+        let mut capped = false;
+        for r in per {
+            let (sets, deg) = r?;
+            for (k, set) in sets.into_iter().enumerate() {
+                if let Some(dst) = seen.get_mut(k) {
+                    dst.extend(set);
+                }
+            }
+            if let Some((d, c)) = deg {
                 capped |= c;
                 for k in 0..KIND_COUNT {
                     if d[k] as usize >= cap {
@@ -375,15 +472,17 @@ impl GraphStore for PartsDb {
     ) -> Result<(HashMap<u8, Vec<Neighbor>>, u32)> {
         let (kind, part_no, idx) = split_id(id);
         let members = self.members_from(part_no, kind, idx)?;
+        let per = self.fanout_members(&members, |p, i| {
+            let local = seg::pack_id(kind, i);
+            let (groups, t) = p.db.neighbors_grouped(local, per_kind, scan_cap)?;
+            Ok((p.no, groups, t))
+        });
         let mut agg: HashMap<(u8, String), Neighbor> = HashMap::new();
         let mut total = 0u32;
-        for (no, i) in members {
-            if let Some(p) = self.part(no) {
-                let local = seg::pack_id(kind, i);
-                let (groups, t) = p.db.neighbors_grouped(local, per_kind, scan_cap)?;
-                total = total.max(t);
-                merge_grouped(&mut agg, no, groups);
-            }
+        for r in per {
+            let (no, groups, t) = r?;
+            total = total.max(t);
+            merge_grouped(&mut agg, no, groups);
         }
         let mut out: HashMap<u8, Vec<Neighbor>> = HashMap::new();
         for ((k, _), nb) in agg {
@@ -405,23 +504,25 @@ impl GraphStore for PartsDb {
     ) -> Result<(Vec<Neighbor>, u32)> {
         let (kind, part_no, idx) = split_id(id);
         let members = self.members_from(part_no, kind, idx)?;
+        let per = self.fanout_members(&members, |p, i| {
+            let (nbs, _) = p.db.neighbors(seg::pack_id(kind, i), None, 3000, 0)?;
+            Ok((p.no, nbs))
+        });
         let mut agg: HashMap<(u8, String), Neighbor> = HashMap::new();
-        for (no, i) in members {
-            if let Some(p) = self.part(no) {
-                let (nbs, _) = p.db.neighbors(seg::pack_id(kind, i), None, 3000, 0)?;
-                for nb in nbs {
-                    let k = (nb.kind, nb.value.clone());
-                    let g = gid(nb.kind, no, seg::id_idx(nb.id));
-                    match agg.get_mut(&k) {
-                        Some(e) => {
-                            e.hits = e.hits.saturating_add(nb.hits);
-                            e.weight = e.weight.saturating_add(nb.weight);
-                        }
-                        None => {
-                            let mut nb = nb;
-                            nb.id = g;
-                            agg.insert(k, nb);
-                        }
+        for r in per {
+            let (no, nbs) = r?;
+            for nb in nbs {
+                let k = (nb.kind, nb.value.clone());
+                let g = gid(nb.kind, no, seg::id_idx(nb.id));
+                match agg.get_mut(&k) {
+                    Some(e) => {
+                        e.hits = e.hits.saturating_add(nb.hits);
+                        e.weight = e.weight.saturating_add(nb.weight);
+                    }
+                    None => {
+                        let mut nb = nb;
+                        nb.id = g;
+                        agg.insert(k, nb);
                     }
                 }
             }
