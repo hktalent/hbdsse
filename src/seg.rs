@@ -32,9 +32,9 @@ use crate::model::{Kind, RawRow, KIND_COUNT};
 use crate::store::{Neighbor, NodeRec};
 
 const BLOCK: usize = 4096;
-const REF_CKPT: usize = 1024;
+pub(crate) const REF_CKPT: usize = 1024;
 /// post 段每多少个实体记一个真实字节偏移
-const ENT_CK: u64 = 1024;
+pub(crate) const ENT_CK: u64 = 1024;
 const IDX_MASK: u64 = (1u64 << 48) - 1;
 
 /// 段目录里记录「已导入文件指纹」的旁路文件：每行 `<路径 FNV64 哈希(16进制)>\t<字节数>`。
@@ -61,7 +61,7 @@ pub fn id_idx(id: u64) -> u64 {
 
 // ---------------------------------------------------------------- varint
 
-fn put_vu(out: &mut Vec<u8>, mut n: u64) {
+pub(crate) fn put_vu(out: &mut Vec<u8>, mut n: u64) {
     loop {
         let b = (n & 0x7f) as u8;
         n >>= 7;
@@ -114,7 +114,7 @@ fn get_vu_ck(b: &[u8], p: &mut usize) -> Option<u64> {
 
 // ---------------------------------------------------------------- 字典写
 
-struct DictWriter {
+pub(crate) struct DictWriter {
     dat: BufWriter<File>,
     idx: Vec<(u64, u32, String)>,
     block: Vec<u8>,
@@ -126,7 +126,7 @@ struct DictWriter {
 }
 
 impl DictWriter {
-    fn new(dir: &Path, kind: Kind) -> Result<Self> {
+    pub(crate) fn new(dir: &Path, kind: Kind) -> Result<Self> {
         let p = dir.join(format!("dict-{}.dat", kind.as_str()));
         Ok(DictWriter {
             dat: BufWriter::with_capacity(1 << 20, File::create(&p)?),
@@ -139,7 +139,7 @@ impl DictWriter {
         })
     }
 
-    fn push(&mut self, key: &str) -> Result<()> {
+    pub(crate) fn push(&mut self, key: &str) -> Result<()> {
         if self.block_first == u64::MAX {
             self.block_first = self.count;
             self.idx.push((self.off, self.count as u32, key.to_string()));
@@ -179,7 +179,7 @@ impl DictWriter {
         Ok(())
     }
 
-    fn finish(mut self, dir: &Path, kind: Kind) -> Result<u64> {
+    pub(crate) fn finish(mut self, dir: &Path, kind: Kind) -> Result<u64> {
         self.flush_block()?;
         self.dat.flush()?;
         let mut ib = Vec::with_capacity(self.idx.len() * 32);
@@ -204,7 +204,7 @@ pub struct Dict {
 }
 
 impl Dict {
-    fn open(dir: &Path, kind: Kind) -> Result<Self> {
+    pub(crate) fn open(dir: &Path, kind: Kind) -> Result<Self> {
         let dat = File::open(dir.join(format!("dict-{}.dat", kind.as_str())))?;
         let raw = fs::read(dir.join(format!("dict-{}.idx", kind.as_str())))?;
         let mut idx = Vec::with_capacity(raw.len() / 32 + 1);
@@ -288,6 +288,52 @@ impl Dict {
             }
         }
         Ok(None)
+    }
+
+    /// 字典块数（清理要按块顺序扫全量键，不能像查询那样二分跳块）
+    pub(crate) fn nblocks(&self) -> usize {
+        self.idx.len()
+    }
+
+    /// 第 i 块解出来的键（按实体序号升序）；块首键由 idx 里的 base 还原。
+    /// 注意 `read_block` 会多读 BLOCK+1024 字节，跨进下一块 —— 查询时无所谓，
+    /// 但清理要按块逐键数一遍，必须**卡死块边界**，否则同一批键会被数两遍。
+    pub(crate) fn block_keys(&self, i: usize) -> Result<Vec<String>> {
+        let Some((off, _, base)) = self.idx.get(i) else { return Ok(Vec::new()) };
+        let fend = self.dat.metadata().map(|m| m.len()).unwrap_or(0);
+        let end = self.idx.get(i + 1).map(|(o, _, _)| *o).unwrap_or(fend).min(fend);
+        if end <= *off {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; (end - *off) as usize];
+        let n = pread(&self.dat, &mut buf, *off)?;
+        buf.truncate(n);
+        let mut out = Vec::with_capacity(200);
+        let mut cur = base.to_string();
+        let mut p = 0usize;
+        while p < buf.len() {
+            let shared = buf[p] as usize;
+            p += 1;
+            let st = p;
+            while p < buf.len() && buf[p] != 0 {
+                p += 1;
+            }
+            if p >= buf.len() {
+                break;
+            }
+            let suffix = String::from_utf8_lossy(&buf[st..p]).into_owned();
+            p += 1;
+            let mut keep = shared.min(cur.len());
+            while keep > 0 && !cur.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            let mut s = String::with_capacity(keep + suffix.len());
+            s.push_str(&cur[..keep]);
+            s.push_str(&suffix);
+            cur = s.clone();
+            out.push(s);
+        }
+        Ok(out)
     }
 
     pub fn key_at(&self, idx: u64) -> Result<Option<String>> {
@@ -3218,6 +3264,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         "version": 3,
         "part": part_no,
         "records": nrec,
+        "max_record": max_rec,
         "entities": per_kind,
         "edges": edges,
         "bytes_in": bytes_in,
@@ -3290,6 +3337,9 @@ pub struct SegDb {
     /// (组字节偏移, 该组真实记录号)，每 REF_CKPT 组一条
     refck: Vec<(u64, u64)>,
     pub records: u64,
+    /// 最大记录号。clean 只留空档、不重排记录号，
+    /// 所以「记录数」≠「最大记录号+1」，越界判断要看它。
+    pub max_rec: u64,
     pub per_kind: [u64; KIND_COUNT],
     pub edges: u64,
     pub bytes_in: u64,
@@ -3512,6 +3562,9 @@ impl SegDb {
             );
         }
         let records = man["records"].as_u64().unwrap_or(0);
+        let max_rec = man["max_record"]
+            .as_u64()
+            .unwrap_or_else(|| records.saturating_sub(1));
         let edges = man["edges"].as_u64().unwrap_or(0);
         let bytes_in = man["bytes_in"].as_u64().unwrap_or(0);
         let mut per_kind = [0u64; KIND_COUNT];
@@ -3585,6 +3638,7 @@ impl SegDb {
             refs,
             refck,
             records,
+            max_rec,
             per_kind,
             edges,
             bytes_in,
@@ -3984,7 +4038,7 @@ impl SegDb {
                         match get_vu_ck(&data, &mut q) {
                             Some(d) => {
                                 prev += d;
-                                if prev >= self.records {
+                                if prev > self.max_rec {
                                     bad_range += 1;
                                 }
                                 if j > 0 && d == 0 {
@@ -4011,15 +4065,21 @@ impl SegDb {
             }
             if ents != self.counts[ki].len() || bad_order > 0 || bad_range > 0 {
                 println!(
-                    "  ❌ {} 段：解出 {}/{} 个实体，顺序异常 {}，记录号越界 {}",
+                    "  ❌ {} 段：解出 {}/{} 个实体，顺序异常 {}，记录号越界 {}（上限 {}）",
                     k.as_str(),
                     ents,
                     self.counts[ki].len(),
                     bad_order,
-                    bad_range
+                    bad_range,
+                    self.max_rec
                 );
             } else {
-                println!("  ✅ {} 段：{} 个实体，记录号全部递增且 < {}", k.as_str(), ents, self.records);
+                println!(
+                    "  ✅ {} 段：{} 个实体，记录号全部递增且 <= {}",
+                    k.as_str(),
+                    ents,
+                    self.max_rec
+                );
             }
             let _ = truncated;
         }
@@ -4074,7 +4134,7 @@ impl SegDb {
                     }
                     max_rec = max_rec.max(cur);
                     groups += 1;
-                    if cur >= self.records {
+                    if cur > self.max_rec {
                         bad += 1;
                     }
                     p = q;
@@ -4086,8 +4146,8 @@ impl SegDb {
             }
             if groups != self.records || bad > 0 {
                 println!(
-                    "  ❌ 记录表：{} 组（manifest 说 {}），记录号越界 {}，最大记录号 {}",
-                    groups, self.records, bad, max_rec
+                    "  ❌ 记录表：{} 组（manifest 说 {}），记录号越界 {}，最大记录号 {}（上限 {}）",
+                    groups, self.records, bad, max_rec, self.max_rec
                 );
             } else {
                 println!("  ✅ 记录表：{} 组，最大记录号 {}", groups, max_rec);

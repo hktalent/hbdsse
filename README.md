@@ -1265,6 +1265,57 @@ readers that still look at `CURRENT`), and removes any `gen-*` directory **not l
 from crashed or interrupted builds that nothing can query anyway. `--reset` is the "keep only this one" path:
 other parts are deleted and the manifest is reset to part 0.
 
+### Removing dirty values without a rebuild: `clean`
+
+The parse rules were fixed, but the dirty values already in the DB were written by the **old** rules:
+`[phone] 1000002961`, `[idcard] 51010000000000`. They are not one table's fault — the source really
+looks like that. Clearing them with `--reset` means another 800 GB pass, which is hours.
+
+`clean` works on the sealed parts directly: scan the dictionaries → drop keys that fail the rules →
+renumber entities → filter the record table → rewrite only the postings of the cleaned kinds.
+No source files touched, no re-parsing, no rebuild.
+
+```bash
+# dry run: dictionaries only, minutes, writes nothing
+./target/release/pii-graph clean --db ./data/db4 --dry-run
+
+# real run (default: idcard + phone; old parts are deleted on success)
+./target/release/pii-graph clean --db ./data/db4
+
+# one part only, keep the old copy for comparison
+./target/release/pii-graph clean --db ./data/db4 --part gen-1797138048662 --keep-old
+```
+
+The dry run also reports the shapes being dropped. `10 位·1 开头` / `9 位·0 开头` are numbers truncated
+by a fixed-width field: unusable as a phone, and they weld unrelated people onto one hub.
+
+```
+  · phone 字典 71323946 个值，要清掉 45284552
+      10 位·1 开头：30669498（68%）
+      9 位·0 开头：7634016（17%）
+```
+
+Rules (all in `src/clean.rs`):
+
+| Kind | Kept | Dropped |
+| --- | --- | --- |
+| `phone` | 11-digit mobile starting with 1; `0`-prefixed landline with a real area code; 7–8 digits that are not dates | 9–10 digits (truncated), 8-digit dates, soft-coded values |
+| `idcard` | 18 digits passing checksum + birthday + province; 15-digit folded to 18 first | 14-digit, zero-padded, bad checksum |
+| `name` | real names | digits inside, single char, field names and placeholders such as `身份证` / `汉族` / `null` (off by default; enable with `--kinds name,idcard,phone`) |
+
+Trade-offs worth knowing:
+
+- **Record numbers are preserved**; only holes are allowed. `refs.idx` stores (group offset, real record
+  number), so holes cannot desync readers, and `orig.dat` keeps working.
+- A record is dropped only when **no entity is left**; one survivor stays (a single-entity record has
+  0 edges and links nothing). That keeps the untouched kinds' postings copied verbatim instead of
+  rewritten six times.
+- Peak disk ≈ the size of the cleaned kinds (not the whole part): written to `.clean-<part>-<ts>/` on the
+  same volume, then two `rename` calls. Not enough space? It refuses unless you pass `--force`.
+- Part names stay the same and `serve` needs no restart: `parts_stamp` now includes each part's
+  `manifest.json` mtime + size, so the hot reload picks the cleaned part up within 2 seconds.
+- The part manifest records `"cleaned": true` and `"clean_dropped": {"phone": 45284552}`.
+
 ### Everything is text
 
 The corpus is text-only by contract — no column is ever interpreted as a number, and no key ever

@@ -152,6 +152,33 @@ pub fn parts_stamp(root: &Path) -> String {
         Ok(b) => {
             let mut h = 0xcbf29ce484222325u64;
             h = crate::store::fnv1a64(h, &b);
+            // 只哈希 PARTS 不够：clean 是"同一个段目录名就地换成新内容"，
+            // PARTS 一个字节都不变，serve 就永远用着旧段（甚至指向已删掉的 inode）。
+            // 所以把每个段 manifest.json 的大小和 mtime 也算进签名。
+            if let Ok(txt) = std::str::from_utf8(&b) {
+                for line in txt.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let name = line.split_whitespace().last().unwrap_or("");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let mp = root.join(name).join("manifest.json");
+                    if let Ok(md) = std::fs::metadata(&mp) {
+                        h = crate::store::fnv1a64(h, name.as_bytes());
+                        h = crate::store::fnv1a64(h, &md.len().to_le_bytes());
+                        let mt = md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        h = crate::store::fnv1a64(h, &mt.to_le_bytes());
+                    }
+                }
+            }
             format!("parts:{h:016x}")
         }
         Err(_) => seg::current_stamp(root),

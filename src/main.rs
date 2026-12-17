@@ -3,6 +3,7 @@
 mod api;
 mod audit;
 mod auth;
+mod clean;
 mod demo;
 mod graph;
 mod guard;
@@ -242,6 +243,26 @@ enum Cmd {
     Scrub {
         #[arg(long, default_value = "db")]
         db: PathBuf,
+    },
+    /// 清掉已入库的非法值（身份证/手机号/脏姓名）：不重解析源文件、不重建整库，只重写有问题的段
+    Clean {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        /// 只处理这些段（目录名，如 gen-1797444555026），可重复；默认所有已封段
+        #[arg(long = "part", num_args = 1..)]
+        part: Vec<String>,
+        /// 清哪几类：idcard,phone,name（默认 idcard,phone）
+        #[arg(long, default_value = "idcard,phone")]
+        kinds: String,
+        /// 只统计会清掉多少、占多少空间，不落盘
+        #[arg(long)]
+        dry_run: bool,
+        /// 保留旧段目录（默认成功后删除，回收磁盘）
+        #[arg(long)]
+        keep_old: bool,
+        /// 空间不够也硬写（可能写满盘）
+        #[arg(long)]
+        force: bool,
     },
     /// 核对导入完整性：源目录里的文件和库里记录的文件逐条对齐，看有没有漏
     Files {
@@ -1003,6 +1024,68 @@ fn main() -> Result<()> {
                 st.parts, st.files, st.skipped
             );
             println!("提示：未封段（没有 manifest.json、正在写的那一代）会自动跳过，等它封段后再跑一次即可。");
+        }
+        Cmd::Clean { db, part, kinds, dry_run, keep_old, force } => {
+            let kinds = clean::CleanOpts::kinds_from(&kinds)?;
+            let opts = clean::CleanOpts { db: db.clone(), parts: part, kinds, dry_run, keep_old, force };
+            let stats = clean::run(&opts)?;
+            let mut drop_keys = [0u64; model::KIND_COUNT];
+            for st in &stats {
+                for i in 0..model::KIND_COUNT {
+                    drop_keys[i] += st.dropped(i);
+                }
+            }
+            if dry_run {
+                println!("干跑（没落盘）：");
+            }
+            for st in &stats {
+                if let Some(why) = &st.skipped {
+                    println!("  {} · 跳过：{why}", st.part);
+                    continue;
+                }
+                if dry_run {
+                    println!(
+                        "  {} · 记录 {} · 边 {} · 盘上 {}（干跑只扫字典，倒排/记录表没动）",
+                        st.part,
+                        st.records_old,
+                        st.edges_old,
+                        stage::human_bytes(st.bytes_old)
+                    );
+                } else {
+                    println!(
+                        "  {} · 记录 {} → {} · 边 {} → {} · 盘上 {} → {} · {:.1}s",
+                        st.part,
+                        st.records_old,
+                        st.records_new,
+                        st.edges_old,
+                        st.edges_new,
+                        stage::human_bytes(st.bytes_old),
+                        stage::human_bytes(st.bytes_new.max(st.bytes_old.min(st.bytes_new))),
+                        st.secs
+                    );
+                }
+                for (i, k) in model::Kind::ALL.iter().enumerate() {
+                    if st.dropped(i) > 0 {
+                        println!("      {}：{} → {}（清掉 {}）", k.as_str(), st.keys_old[i], st.keys_new[i], st.dropped(i));
+                    }
+                }
+            }
+            let tot: u64 = drop_keys.iter().sum();
+            println!(
+                "{}：共清掉 {} 个不合格的值",
+                if dry_run { "预计" } else { "完成" },
+                tot
+            );
+            for (i, k) in model::Kind::ALL.iter().enumerate() {
+                if drop_keys[i] > 0 {
+                    println!("  {} {}", k.as_str(), drop_keys[i]);
+                }
+            }
+            if dry_run {
+                println!("提示：干跑只扫字典，倒排与记录表没动；去掉 --dry-run 才真正重写并换段。");
+            } else {
+                println!("提示：段已就地替换，web 无需重启（每 2 秒比对段清单，会自动加载）。");
+            }
         }
         Cmd::Stats { db, seg } => {
             let v: serde_json::Value = if seg || is_seg_dir(&db) {
