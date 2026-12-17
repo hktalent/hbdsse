@@ -1015,10 +1015,21 @@ pub fn precheck(
                     }
                 }
             } else {
-                let sample: Vec<String> = decode_bytes(&head)
+                let decoded = decode_bytes(&head);
+                // VCF 前几百 KB 可能全是折叠的 PHOTO base64 续行：样例行数放宽，
+                // 否则只看前 3000 行永远到不了 END:VCARD，会被误判成"认不出数据"
+                let looks_vcf = eff_fmt == Format::Vcf
+                    || (fmt == Format::Auto
+                        && decoded
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .take(8)
+                            .any(crate::parse::vcf::is_vcf_start));
+                let cap = if looks_vcf { 200_000 } else { 3000 };
+                let sample: Vec<String> = decoded
                     .lines()
                     .filter(|l| !l.trim().is_empty())
-                    .take(3000)
+                    .take(cap)
                     .map(|l| l.to_string())
                     .collect();
                 let plan = plan_from_sample(&sample, eff_fmt, pattern)?;
@@ -4434,6 +4445,20 @@ mod tests {
         assert!(ents.iter().any(|e| e.kind == 0 && &*e.key == "赵六"), "{:?}", ents.iter().map(|e| (e.kind, &*e.key)).collect::<Vec<_>>());
         assert!(ents.iter().any(|e| e.kind == 1 && &*e.key == "13800001111"));
         assert!(ents.iter().any(|e| e.kind == 3 && e.key.contains("四川省")));
+
+        // 首张卡片被超长 PHOTO（折叠 base64）撑满前 500KB：预检不能因为只看前 3000 行就误判不可用
+        let big = d.join("photo_first.vcf");
+        let mut s = String::from("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:吴九\r\nTEL:13700001234\r\nPHOTO;ENCODING=b;TYPE=JPEG:");
+        for i in 0..20_000 {
+            s.push_str("QUJDREVGR0g=");
+            if i % 5 == 4 {
+                s.push_str("\r\n ");
+            }
+        }
+        s.push_str("\r\nEND:VCARD\r\n");
+        fs::write(&big, s).unwrap();
+        let v2 = precheck(&big, Format::Auto, &None).unwrap();
+        assert!(v2.usable, "首张卡带超长 PHOTO 的 VCF 预检不应误杀：{}", v2.why);
 
         // 大 VCF 不能被按字节切段：用假造的大小（64MB）验证 build_jobs 只生成一个 whole job
         let plan = plan_for_file(&p, Format::Auto, &None).unwrap();
