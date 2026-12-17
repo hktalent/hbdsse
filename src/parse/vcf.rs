@@ -7,16 +7,19 @@
 //! - 折行：以 ` ` / `\t` 开头的行拼回上一行（去掉续行的那个空白字符）；
 //! - 二进制属性（PHOTO/LOGO/SOUND/KEY）整段丢弃，连续行一起跳，不把 base64 拼进内存；
 //! - 值里的 `\,` `\;` `\n` `\\` 反转义；`ENCODING=QUOTED-PRINTABLE` 做 QP 解码；
-//! - `N` 的 `姓;名;中间名;前缀;后缀` 只作兜底（有 FN 时优先用 FN）；
+//! - `N` 的 `姓;名;中间名;前缀;后缀` 只作兜底（有 FN 时优先用 FN）；拼姓名时若
+//!   「名里含姓」或「姓里含名」，谁被包含谁就放弃，直接把包含方当最终姓名；
 //! - `ADR` 的 7 段按「国家、省、市、街道、补充、邮箱、邮编」重排后落成地址；
-//! - `NOTE` 当自由文本交给 `field_to_entities(Unknown)`，能捞到里面夹带的电话/地址/证件号。
+//! - `TEL` 只收手机号（结构性校验见 `norm_phone`），座机/客服号一律丢弃；
+//! - 一张卡片里没有任何有效手机号时，整张卡片的全部数据都丢弃；
+//! - `NOTE` / `BDAY` / `ORG` / `EMAIL` 一律忽略，不做文本扫描也不落任何实体。
 //!
 //! 实体清洗/校验仍复用 `parse::field_to_entities`，与 csv/txt/sql 走完全相同的规则。
 
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::model::RawRow;
+use crate::model::{Kind, RawRow};
 use crate::parse::{decode_bytes, field_to_entities, Field};
 
 /// 值是二进制/超长 base64 的属性：整条（含折行续行）直接丢掉
@@ -209,9 +212,18 @@ impl VcfParser {
                 }
             }
             "TEL" => {
+                // 只收手机号：整格是手机就收整格；一格塞了多个号码就逐个筛，座机/客服号一律丢弃
                 let v = unescape_vcard(val_trim);
                 if !v.trim().is_empty() {
-                    self.fields.push((Field::Phone, v));
+                    if let Some((_, true)) = crate::normalize::norm_phone(&v) {
+                        self.fields.push((Field::Phone, v));
+                    } else {
+                        for part in crate::normalize::split_multi(&v) {
+                            if let Some((_, true)) = crate::normalize::norm_phone(part) {
+                                self.fields.push((Field::Phone, part.to_string()));
+                            }
+                        }
+                    }
                 }
             }
             "ADR" => {
@@ -223,13 +235,7 @@ impl VcfParser {
                     self.fields.push((Field::AddrHome, a));
                 }
             }
-            "NOTE" => {
-                let v = unescape_vcard(val_trim);
-                if !v.trim().is_empty() {
-                    self.fields.push((Field::Unknown, v));
-                }
-            }
-            // ORG/EMAIL/BDAY/TITLE/URL/X-* 等不是图谱实体，忽略
+            // NOTE / BDAY / ORG / EMAIL 按要求一律放弃；其它属性（TITLE/URL/X-* 等）也不是图谱实体
             _ => {}
         }
     }
@@ -242,7 +248,7 @@ impl VcfParser {
 
     fn emit_card(&mut self, f: &mut dyn FnMut(RawRow)) {
         let mut fields = std::mem::take(&mut self.fields);
-        // FN 优先；没有 FN（或全是空）时才用 N 拼出来的名字
+        // FN 优先；没有 FN（或全是空）时才用 N 合并出来的名字
         if self.fn_names.iter().any(|s| !s.trim().is_empty()) {
             for n in self.fn_names.drain(..) {
                 fields.push((Field::Name, n));
@@ -260,9 +266,13 @@ impl VcfParser {
         for (field, v) in fields {
             field_to_entities(field, &v, &mut ents);
         }
-        // 同一张卡片里同一个实体只留一份（TEL 与 NOTE 里经常重复出现同一个号码）
+        // 同一张卡片里同一个实体只留一份
         let mut seen: HashSet<(u8, String)> = HashSet::new();
         ents.retain(|e| seen.insert((e.kind as u8, e.key.clone())));
+        // 没有有效手机号的联系人整张丢弃（姓名、地址等全部不要）
+        if !ents.iter().any(|e| e.kind == Kind::Phone) {
+            return;
+        }
         if ents.len() >= 2 {
             f(RawRow { ents, src: 0, line: self.card_line.max(1) });
         }
@@ -344,7 +354,14 @@ fn unescape_vcard(s: &str) -> String {
     out
 }
 
-/// N 字段拼姓名：`姓;名;中间名;前缀;后缀`。含中文时「姓+名」直拼，否则按西文顺序用空格拼。
+/// N 字段拼姓名：`姓;名;中间名;前缀;后缀`。
+///
+/// 通讯录里常见「名里已经带了姓」（如 姓=张、名=张三），硬拼会得到「张张三」这种脏数据。
+/// 规则：谁被包含，谁就放弃，直接用包含方作为最终姓名——
+///   - 名里含姓 → 直接用「名」（放弃姓）
+///   - 姓里含名 → 直接用「姓」（放弃名）
+///   - 互不包含 → 含中文时「姓+名+中间名」直拼；西文按「前缀 名 中间名 姓 后缀」用空格拼。
+///   - 只有一段 → 直接用那一段。
 fn name_from_n(parts: &[String]) -> Option<String> {
     let at = |i: usize| {
         parts
@@ -357,6 +374,19 @@ fn name_from_n(parts: &[String]) -> Option<String> {
     let add = at(2);
     let prefix = at(3);
     let suffix = at(4);
+    // 包含判定：中文天然适用，西文统一转小写避免大小写差异导致漏判
+    if let (Some(f), Some(g)) = (family.as_ref(), given.as_ref()) {
+        let fl = f.to_lowercase();
+        let gl = g.to_lowercase();
+        if gl.contains(&fl) {
+            // 名里包含姓：放弃拼接，直接用完整的「名」
+            return Some(g.clone());
+        }
+        if fl.contains(&gl) {
+            // 姓里包含名：放弃名，直接用「姓」作为最终姓名
+            return Some(f.clone());
+        }
+    }
     let cjk = parts.iter().any(|p| p.chars().any(crate::normalize::is_cjk));
     let joined = if cjk {
         [family, given, add]
@@ -470,7 +500,6 @@ fn qp_decode(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Kind;
 
     fn parse_all(text: &str) -> Vec<RawRow> {
         let mut vp = VcfParser::new();
@@ -500,7 +529,7 @@ mod tests {
 
     #[test]
     fn folded_note_and_photo_are_handled() {
-        // NOTE 折行 + PHOTO 大片 base64 折行：都应正确处理，且不能把 base64 当实体
+        // NOTE 折行（按新规则整条放弃）+ PHOTO 大片 base64 折行（不能当实体）
         let mut vcf = String::new();
         vcf.push_str("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:钱七\r\n");
         vcf.push_str("TEL:13900002222\r\n");
@@ -514,13 +543,77 @@ mod tests {
         }
         vcf.push_str("\r\nBEGIN:VCARD\r\nFN:孙八\r\nTEL:13700004444\r\nEND:VCARD\r\n");
         let rows = parse_all(&vcf);
-        // 第一张卡没有 END:VCARD（被下一张 BEGIN 打断时会把上一张收尾？）
-        // 这里按实现：BEGIN 会重置卡片，第一张未闭合则被覆盖 —— 验证不 panic、第二张正常
+        assert_eq!(rows.len(), 2, "两张卡都有有效手机号，都应保留");
         assert!(rows.iter().any(|r| r.ents.iter().any(|e| e.kind == Kind::Name && e.key == "孙八")));
         for r in &rows {
             for e in &r.ents {
                 assert!(!e.key.contains("QUJD"), "base64 被当成了实体: {:?}", e);
+                // NOTE 已放弃：里面的号码不能被抽出来
+                assert!(e.key != "13900003333", "NOTE 里的号码不应进入实体: {:?}", e);
             }
+        }
+    }
+
+    #[test]
+    fn name_containment_avoids_bad_concatenation() {
+        // 名里含姓 → 直接用名；姓里含名 → 直接用姓；互不包含才正常拼
+        let vcf = concat!(
+            "BEGIN:VCARD\r\nN:张;张三;;;\r\nTEL:13800001111\r\nEND:VCARD\r\n",
+            "BEGIN:VCARD\r\nN:欧阳娜娜;娜娜;;;\r\nTEL:13800002222\r\nEND:VCARD\r\n",
+            "BEGIN:VCARD\r\nN:王;五;;;\r\nTEL:13800003333\r\nEND:VCARD\r\n",
+            "BEGIN:VCARD\r\nN:Doe;John;;;\r\nTEL:13800004444\r\nEND:VCARD\r\n",
+            "BEGIN:VCARD\r\nN:李;李;;;\r\nTEL:13800005555\r\nEND:VCARD\r\n",
+        );
+        let rows = parse_all(vcf);
+        assert_eq!(rows.len(), 5);
+        let names: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                let ns: Vec<&str> = r
+                    .ents
+                    .iter()
+                    .filter(|e| e.kind == Kind::Name)
+                    .map(|e| e.key.as_str())
+                    .collect();
+                assert_eq!(ns.len(), 1, "{:?}", ns);
+                ns[0].to_string()
+            })
+            .collect();
+        // 西文姓名经统一的 norm_name 归一化后空格会去掉（"John Doe" → "JohnDoe"），与其它格式一致
+        assert_eq!(names, vec!["张三", "欧阳娜娜", "王五", "JohnDoe", "李"], "{:?}", names);
+    }
+
+    #[test]
+    fn only_mobile_tel_kept_and_card_without_mobile_dropped() {
+        let vcf = concat!(
+            // 只有座机 → 整张卡（含姓名/地址）丢弃
+            "BEGIN:VCARD\r\nFN:陆甲\r\nTEL:028-88886666\r\nADR:;;示例路1号;成都市;四川省;610000;中国\r\nEND:VCARD\r\n",
+            // 座机 + 手机 → 保留，且只留手机
+            "BEGIN:VCARD\r\nFN:陆乙\r\nTEL:028-88886666\r\nTEL;type=CELL:13800003333\r\nEND:VCARD\r\n",
+            // 400 客服号不是手机 → 丢弃
+            "BEGIN:VCARD\r\nFN:陆丙\r\nTEL:4001234567\r\nEND:VCARD\r\n",
+            // 没有 TEL，只有 NOTE 里带号码（NOTE 已放弃）→ 丢弃
+            "BEGIN:VCARD\r\nFN:陆丁\r\nNOTE:电话 13900001111\r\nEND:VCARD\r\n",
+            // BDAY / ORG / EMAIL 即使有也不产出实体
+            "BEGIN:VCARD\r\nFN:陆戊\r\nTEL:13700005555\r\nBDAY:19900101\r\nORG:某公司\r\nEMAIL:a@example.com\r\nEND:VCARD\r\n",
+        );
+        let rows = parse_all(vcf);
+        let names: Vec<&str> = rows
+            .iter()
+            .flat_map(|r| r.ents.iter())
+            .filter(|e| e.kind == Kind::Name)
+            .map(|e| e.key.as_str())
+            .collect();
+        assert_eq!(names, vec!["陆乙", "陆戊"], "{:?}", names);
+        for r in &rows {
+            let phones: Vec<&str> = r
+                .ents
+                .iter()
+                .filter(|e| e.kind == Kind::Phone)
+                .map(|e| e.key.as_str())
+                .collect();
+            assert!(phones == vec!["13800003333"] || phones == vec!["13700005555"], "{:?}", phones);
+            assert!(r.ents.iter().all(|e| e.kind == Kind::Name || e.kind == Kind::Phone), "{:?}", r.ents);
         }
     }
 
