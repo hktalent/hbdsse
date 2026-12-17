@@ -437,6 +437,34 @@ impl GraphStore for PartsDb {
         Ok(out)
     }
 
+    fn scan_matching(
+        &self,
+        kind: Kind,
+        prefix: Option<&str>,
+        limit: usize,
+        matcher: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Vec<(u64, NodeRec)>> {
+        let per = self.fanout(|p| {
+            Ok(p.db
+                .scan_matching(kind, prefix, limit, matcher)?
+                .into_iter()
+                .map(|(local, rec)| (gid(kind as u8, p.no, seg::id_idx(local)), rec))
+                .collect::<Vec<_>>())
+        });
+        let mut agg: HashMap<String, (u64, NodeRec)> = HashMap::new();
+        for r in per {
+            for (id, rec) in r? {
+                agg.entry(rec.value.clone())
+                    .and_modify(|e| e.1.hits = e.1.hits.saturating_add(rec.hits))
+                    .or_insert((id, rec));
+            }
+        }
+        let mut out: Vec<(u64, NodeRec)> = agg.into_values().collect();
+        out.sort_by(|a, b| b.1.hits.cmp(&a.1.hits));
+        out.truncate(limit);
+        Ok(out)
+    }
+
     fn deg_of(&self, id: u64, cap: usize) -> Result<([u32; KIND_COUNT], bool)> {
         let (kind, part_no, idx) = split_id(id);
         let members = self.members_from(part_no, kind, idx)?;

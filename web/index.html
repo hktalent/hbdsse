@@ -461,7 +461,7 @@ const I18N = {
   zh: {
     'go':'查询', 'fit':'适配', 'left':'命中', 'right':'详情',
     'filter':'筛选', 'kinds':'类型', 'menu':'菜单', 'langSwitch':'EN',
-    't.filter':'按性别 / 年龄 / 身份证归属地筛选钻探结果（快捷键 f）',
+    't.filter':'按性别 / 年龄 / 身份证归属地筛选（后台合成身份证正则过滤；快捷键 f）',
     't.kinds':'选择显示哪些类型（快捷键 t）',
     't.menu':'系统设置',
     't.mode3d':'切换三维球形关系图（快捷键 3）：拖动旋转，滚轮缩放',
@@ -474,13 +474,13 @@ const I18N = {
     't.minAge':'最小年龄（含），按身份证生日算', 't.maxAge':'最大年龄（含），按身份证生日算',
     't.ageOn':'勾选后按年龄段过滤（默认 15~25）',
     't.region':'身份证归属地模糊过滤：多个关键词用逗号或空格分隔，命中任意一个即保留',
-    'filter.note':'只作用于展开出来的节点：性别 / 年龄 / 归属地按身份证号自动判定，不满足的人不上图；年龄需先勾选才生效，归属地支持省份、城市、区县的关键词模糊匹配（多个用逗号或空格分隔，命中任一即可）；种子节点与还没判出性别的节点不受影响。',
+    'filter.note':'条件会发到后台，与查询框一起合成为身份证正则（查询和展开都由后台过滤，不把不满足条件的身份证送到浏览器）：年龄需先勾选才生效；归属地支持省/市/区县关键词模糊匹配（多个用逗号或空格分隔，命中任一即可）；查询框支持正则（如 ^510524\\d{8}\\d{2}[02468][0-9Xx]$）或 6 位地区前缀（510524）。',
     't.maxAge':'只保留年龄不超过该值的人（按身份证生日算）',
     'kinds.title':'显示哪些类型', 'strict':'± 位数',
     'kinds.note':'查到的节点永远显示。<b>电话只画手机号</b>（座机、400/800 不画）；<b>± 位数</b> 会挡掉行号、占位号码和年龄不合常理的证号。',
     'sec.hits':'命中实体', 'sec.legend':'图例（点击可隐藏）', 'sec.how':'读图方式', 'sec.detail':'节点详情',
     'hits.empty':'输入关键词开始', 'detail.empty':'点一个节点看它的统计与邻居',
-    'q.placeholder':'搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）',
+    'q.placeholder':'搜姓名 / 电话 / 身份证 / 地址，或身份证正则（如 ^510524），回车查询',
     'hint.initial':'<b>输入「赵六」试试</b>同名多少人、关联哪些电话/地址/身份证，再逐层点开',
     'how':'图标区分类别：<b>💙</b>姓名 · <b>🆔</b>身份证 · <b>☎️</b>电话 · <b>🏠</b>地址 · <b>✉️</b>邮编 · <b>⛄</b>经办人<br>节点标签后是<b>统计数</b>（人数 / 关联数）<br>带 <b style="color:#ffd166">+N</b> 的节点还有没展开的子节点；<b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> 是身份证的性别<br>单击节点展开下一层，最多 3 层<br>带<b style="color:#7fd4ff">光粒</b>的连线标出向唯一号码（手机号 / 身份证 / 门牌地址）的钻探方向<br><b>Ctrl / ⌘ + 单击</b> 复制节点文本 · <b>Alt + 单击</b> 从视图移除<br>拖拽时邻居被弹簧牵着跟过来，松手自动回弹；滚轮缩放，双击聚焦<br><b>🌐 3D</b>（快捷键 <b>3</b>）切换三维球形视图：拖动旋转、滚轮缩放，点击行为不变',
     'ctx.layout':'自动布局（拉开间距、减少交叉）', 'ctx.fit':'适配视图', 'ctx.fitKey':'双击空白',
@@ -500,7 +500,7 @@ const I18N = {
   en: {
     'go':'Search', 'fit':'Fit', 'left':'Hits', 'right':'Details',
     'filter':'Filter', 'kinds':'Types', 'menu':'Menu', 'langSwitch':'中',
-    't.filter':'Filter drill-down results by sex / age / ID region (shortcut f)',
+    't.filter':'Filter by sex / age / ID region (server-side synthesized ID regex; shortcut f)',
     't.kinds':'Choose which types to show (shortcut t)',
     't.menu':'Settings',
     't.mode3d':'Toggle 3D sphere view (key 3): drag to rotate, wheel to zoom',
@@ -513,13 +513,13 @@ const I18N = {
     't.minAge':'Minimum age (inclusive), from the ID birth date', 't.maxAge':'Maximum age (inclusive), from the ID birth date',
     't.ageOn':'Check to filter by age range (default 15~25)',
     't.region':'Fuzzy filter on ID region: multiple keywords separated by comma/space, keep if any matches',
-    'filter.note':'Applies only to expanded nodes: sex / age / region are derived from the ID number; non-matching people are hidden. Tick the age checkbox to enable the age range; region matches province, city or district keywords (multiple keywords separated by comma/space, any match keeps). The seed node and nodes without a determinable sex are unaffected.',
+    'filter.note':'Conditions are sent to the server and merged with the query into an ID-card regex (both search and expansion are filtered server-side; non-matching IDs are never sent to the browser). Tick the age checkbox to enable the age range; region matches province/city/district keywords (comma or space separated, any match keeps). The query box supports regex (e.g. ^510524\\d{8}\\d{2}[02468][0-9Xx]$) or a 6-digit region prefix (510524).',
     't.maxAge':'Keep only people at or under this age (from ID birth date)',
     'kinds.title':'Types to show', 'strict':'± length',
     'kinds.note':'Matched nodes are always shown. <b>Only mobile numbers are drawn</b> (landlines, 400/800 excluded); <b>± length</b> filters out serial/placeholder numbers and implausible ID ages.',
     'sec.hits':'Hit entities', 'sec.legend':'Legend (click to hide)', 'sec.how':'How to read', 'sec.detail':'Node details',
     'hits.empty':'Type a keyword to start', 'detail.empty':'Click a node to see its stats and neighbors',
-    'q.placeholder':'Search name / phone / ID / address, press Enter (e.g. 赵六)',
+    'q.placeholder':'Search name / phone / ID / address, or an ID regex (e.g. ^510524), press Enter',
     'hint.initial':'<b>Try 「赵六」</b>see how many share the name and which phones/addresses/IDs they link to, then expand level by level',
     'how':'Icons mark the type: <b>💙</b>Name · <b>🆔</b>ID Card · <b>☎️</b>Phone · <b>🏠</b>Address · <b>✉️</b>Postal · <b>⛄</b>Agent<br>The number after a label is the <b>count</b> (people / links)<br>Nodes with <b style="color:#ffd166">+N</b> still have hidden children; <b style="color:#5aa9ff">♂</b>/<b style="color:#ff8fc7">♀</b> is the ID sex<br>Click a node to expand the next level, up to 3 levels<br>Edges with <b style="color:#7fd4ff">flowing light</b> point toward unique identifiers (mobile / ID / street address)<br><b>Ctrl / ⌘ + click</b> copy node text · <b>Alt + click</b> remove from view<br>Neighbors follow via springs while dragging and snap back on release; wheel to zoom, double-click to focus<br>On a phone, <b>long-press a phone node</b> to dial it (landlines too; 400/800 excluded)<br><b>🌐 3D</b> (key <b>3</b>) toggles the 3D sphere view: drag to rotate, wheel to zoom, clicks unchanged',
     'ctx.layout':'Auto layout (widen spacing, reduce crossings)', 'ctx.fit':'Fit to view', 'ctx.fitKey':'double-click empty',
@@ -1464,10 +1464,10 @@ const SEX_COLOR = { male: '#5aa9ff', female: '#ff8fc7' };
 const SEX_TEXT = { male: '男', female: '女' };
 
 /* ---------- 性别 / 年龄范围 / 身份证归属地筛选 ----------
-   筛选条件只作用于「向下钻探」出来的 level≥1 节点：种子（level 0）永远显示。
-   性别、年龄、归属地都从身份证号自动判定（idSex / idInfo / regionOf），
-   姓名节点的性别看它连着哪个身份证。
-   判不出来（没有身份证邻居）的人先保留——不能因为还没钻到身份证就把人抹掉。 */
+   筛选条件会随查询/展开/详情请求发到后台：由后台把性别、年龄（出生日期区间）、
+   归属地合成一条身份证正则，在字典里扫描过滤；不满足条件的身份证不会返回给浏览器，
+   前端不再拿数据自己判断年龄和性别（idSex / idInfo 只用于展示）。
+   姓名/经办人节点由后台按是否连着符合条件的身份证联动保留。 */
 const FILTER_KEY = 'pii.filter';
 /* 归属地关键词：逗号 / 顿号 / 分号 / 空格 都算分隔符，去掉空串 */
 function regionTokens(){
@@ -1504,68 +1504,17 @@ function ageFilterOn(){ return !!state.filterAgeOn && (state.filterMinAge != nul
 function filterActive(){
   return !!state.filterSex || ageFilterOn() || regionTokens().length > 0;
 }
-function filterSig(){
-  return (state.filterSex || '') + '|' + (state.filterAgeOn ? '1' : '0') + ':' + (state.filterAgeOn ? (state.filterMinAge ?? '') + '-' + (state.filterMaxAge ?? '') : '') + '|' + regionTokens().join(',');
-}
-function personFilterKey(){ return state.gen + '|' + filterSig(); }
-
-/* 一个身份证号是否满足当前筛选（号本身形态无效也视为不满足） */
-function idPassesFilter(label){
-  if (!filterActive()) return true;
-  if (state.filterSex){
-    const sx = idSex(label);
-    if (sx !== state.filterSex) return false;
+/* 拼到 /api/graph、/api/node 上的筛选查询参数：后台据此合成身份证正则 */
+function filterQueryParams(){
+  const parts = [];
+  if (state.filterSex) parts.push('sex=' + encodeURIComponent(state.filterSex));
+  if (ageFilterOn()){
+    if (state.filterMinAge != null) parts.push('ageMin=' + encodeURIComponent(state.filterMinAge));
+    if (state.filterMaxAge != null) parts.push('ageMax=' + encodeURIComponent(state.filterMaxAge));
   }
   const toks = regionTokens();
-  const needAge = ageFilterOn();
-  if (needAge || toks.length){
-    const i = idInfo(label);
-    if (!i) return false;
-    if (needAge){
-      if (state.filterMinAge != null && i.age < state.filterMinAge) return false;
-      if (state.filterMaxAge != null && i.age > state.filterMaxAge) return false;
-    }
-    if (toks.length){
-      const reg = i.region || '';
-      if (!toks.some(t => reg.includes(t))) return false;
-    }
-  }
-  return true;
-}
-
-/* 缓存：当前筛选下「应该显示的人」节点 id 集合（仅 level≥1）。
-   null 表示没启用筛选，全部放行。gen 或筛选条件变了就重算。
-   姓名 / 经办人：只要有任意一个「应显示的身份证」邻居就保留；一个身份证邻居都没有
-   （暂时判不出性别）也保留；连着的身份证全被筛掉时才剔除。 */
-let _pfKey = '', _pfKeep = null;
-function keptPersons(){
-  const key = personFilterKey();
-  if (key === _pfKey) return _pfKeep;
-  if (!filterActive()){ _pfKey = key; _pfKeep = null; return null; }
-  // 应显示的身份证：level 0 是种子（永远显示，可支撑姓名），level≥1 要过 idPassesFilter
-  const idOk = new Set();
-  for (const n of state.nodes.values()){
-    if (n.kind === 'idcard' && ((n.level||0) === 0 || idPassesFilter(n.label))) idOk.add(n.id);
-  }
-  const keep = new Set();
-  for (const n of state.nodes.values()){
-    if ((n.level||0) < 1) continue;
-    if (n.kind === 'idcard'){
-      if (idPassesFilter(n.label)) keep.add(n.id);
-    } else if (n.kind === 'name' || n.kind === 'agent'){
-      let anyId = false, ok = false;
-      for (const e of state.edges){
-        const o = e.source === n.id ? e.target : (e.target === n.id ? e.source : null);
-        if (o === null) continue;
-        if (idOk.has(o)){ anyId = true; ok = true; break; }
-        const m = state.nodes.get(o);
-        if (m && m.kind === 'idcard') anyId = true;
-      }
-      if (!anyId || ok) keep.add(n.id);
-    }
-  }
-  _pfKey = key; _pfKeep = keep;
-  return keep;
+  if (toks.length) parts.push('region=' + encodeURIComponent(toks.join(',')));
+  return parts.length ? '&' + parts.join('&') : '';
 }
 
 /* 电话：11 位必须是 1[3-9] 开头的手机号；座机必须区号 + 7/8 位号码 */
@@ -1586,7 +1535,7 @@ function phoneKind(label){
    地址就变成一个孤零零的点，看不出它为什么在那儿。种子节点不受这条限制。 */
 let _degKey = '', _degMap = new Map();
 function visibleDegree(){
-  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0) + '|' + filterSig();
+  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0);
   if (key === _degKey) return _degMap;
   const deg = new Map();
   for (const e of state.edges){
@@ -1661,13 +1610,9 @@ function shapeReason(kind, label){
 function visible(n){
   // 用户对这个节点点了「形态外的也画出来」：按人头放行一次
   if (state.reveal.has(n.id)) return true;
-  // 性别 / 最大年龄筛选：只挡 level≥1 的钻探结果，种子（level 0）永远显示
-  if ((n.level||0) >= 1){
-    const kp = keptPersons();
-    if (kp && (n.kind === 'idcard' || n.kind === 'name' || n.kind === 'agent') && !kp.has(n.id)) return false;
-  }
+  // 性别/年龄/归属地已由后台按合成正则过滤，这里不再在浏览器里判断
   if (!shapeOK(n.kind, n.label, n.level)) return false;
-  if (n.level === 0) return true;   // 其余类型的种子节点永远显示
+  if (n.level === 0) return true;   // 种子节点永远显示
   if (!state.kinds.has(n.kind)) return false;
   return true;
 }
@@ -1766,7 +1711,7 @@ let _flowRingSeen = new Set();
    流动箭头靠它判方向：谁离根近谁当起点，所以第 2、3 层的连线也能带箭头。 */
 let _depKey = '', _depMap = null;
 function flowDepths(){
-  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0) + '|' + filterSig();
+  const key = state.gen + '|' + [...state.kinds].sort().join(',') + '|' + (state.strict ? 1 : 0);
   if (key === _depKey) return _depMap;
   const d = new Map();
   if (state.seedId && state.nodes.has(state.seedId)){
@@ -2225,7 +2170,12 @@ function mergeGraph(g, rootId){
 async function api(path){
   const r = await fetch(path);
   if (r.status === 401){ showLogin(); throw new Error('未登录或登录已过期'); }
-  if (!r.ok) throw new Error(await r.text());
+  if (!r.ok){
+    const txt = await r.text();
+    let msg = txt;
+    try{ const j = JSON.parse(txt); if (j && j.error) msg = j.error; }catch(e){}
+    throw new Error(msg);
+  }
   return r.json();
 }
 
@@ -2324,7 +2274,14 @@ async function doSearch(raw){
   let g;
   try {
     const kp = kindParam();
-    g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
+    const fp = filterQueryParams();
+    g = await api(`/api/graph?q=${encodeURIComponent(kw)}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}${fp}`);
+  } catch (e) {
+    if (seq === state.qseq){
+      clearGraph();
+      flash(L('查询失败：','Query failed: ') + esc(e.message || e));
+    }
+    return;
   } finally {
     setSearchBusy(false);
   }
@@ -2356,9 +2313,11 @@ async function doSearch(raw){
   renderHits(seed);
   if (seed.match && seed.match !== 'exact'){
     const roots = g.nodes.filter(n => n.level === 0).length;
+    const mzh = seed.match === 'regex' ? '正则匹配到' : seed.match === 'prefix' ? '前缀匹配到' : '包含匹配到';
+    const men = seed.match === 'regex' ? 'regex matches' : seed.match === 'prefix' ? 'prefix matches' : 'substring matches';
     flash(LANG==='en'
-      ? ('No exact match for 「' + kw + '」; showing ' + roots + ' ' + (seed.match==='prefix' ? 'prefix' : 'substring') + ' matches')
-      : `没有「${kw}」的精确命中，下面是${seed.match==='prefix'?'前缀相近':'包含'}它的 ${roots} 个`);
+      ? ('Showing ' + roots + ' ' + men + ' for 「' + kw + '」; click a node to expand its neighbors')
+      : `${mzh} ${roots} 个身份证节点（点击任一节点展开邻居）`);
   }
   layout();
   loadDetail(seed.id);
@@ -2440,7 +2399,8 @@ async function expand(id){
   let g;
   try {
     const kp = kindParam();
-    g = await api(`/api/graph?seed=${id}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}`);
+    const fp = filterQueryParams();
+    g = await api(`/api/graph?seed=${id}&depth=1&fanout=40${kp?`&kinds=${kp}`:''}${fp}`);
   } finally {
     state.inflight.delete(id);
   }
@@ -2737,7 +2697,7 @@ function flash(msg){
 
 /* ---------- 右侧详情 ---------- */
 async function loadDetail(id){
-  const d = await api(`/api/node/${id}`);
+  const d = await api(`/api/node/${id}?${filterQueryParams().replace(/^&/, '')}`);
   if (d.error) return;
   const c = (KIND[d.kind]||{}).color || '#888';
   const order = ['name','phone','idcard','address','postal','agent'];
@@ -2779,27 +2739,18 @@ async function loadDetail(id){
       return shapeOK(k, it.label, n ? n.level : 1);
     });
     if (!arr.length) continue;
-    // 与画布筛选保持一致：身份证按性别 / 最大年龄过滤
-    let idFiltered = false;
-    if (k === 'idcard' && filterActive()){
-      const before = arr.length;
-      arr = arr.filter(it => idPassesFilter(it.label));
-      idFiltered = arr.length !== before;
-      if (!arr.length) continue;
-    }
+    // 身份证邻居已由后台按筛选条件过滤（/api/node 带筛选参数），前端不再判断性别/年龄
     const kl = kindLabel(k);
     const head = k === 'phone'
       ? `${kl} · ${fmt(arr.length)}<span style="color:var(--dim);font-weight:400"> · ${L('仅手机','mobile only')}</span>`
-      : (idFiltered
-        ? `${kl} · ${fmt(arr.length)}<span style="color:var(--dim);font-weight:400"> · ${L('已筛选','filtered')}</span>`
-        : `${kl} · ${cnt}`);
+      : `${kl} · ${cnt}`;
     html += `<div class="grp" style="color:${(KIND[k]||{}).color}">${head}</div>`;
     for (const it of arr){
       html += `<div class="nbr" data-id="${it.id}">
         <span class="l">${esc(it.label)}${it.family?' <span style="color:#ffd166">'+L('家庭','family')+'</span>':''}</span>
         <span class="c">${fmt(it.hits)}</span></div>`;
     }
-    if (k !== 'phone' && !idFiltered && cnt > arr.length) html += `<div class="grp">… ${L('另有 '+fmt(cnt-arr.length)+' 个未显示', fmt(cnt-arr.length)+' more not shown')}</div>`;
+    if (k !== 'phone' && cnt > arr.length) html += `<div class="grp">… ${L('另有 '+fmt(cnt-arr.length)+' 个未显示', fmt(cnt-arr.length)+' more not shown')}</div>`;
   }
   // 「关联 2 个」但画布上空的：把被形态规则挡掉的邻居点名，并给一键放行。
   // 以前这类邻居在电话一栏是直接 continue 掉的，人只能看到"关联 2 个"却说不出为什么没有图。
@@ -2831,8 +2782,11 @@ async function loadDetail(id){
 function renderHits(n){
   const c = (KIND[n.kind]||{}).color || '#888';
   const apx = n.match && n.match !== 'exact'
-    ? `<div class="m" style="color:#ffd166">${L('近似结果：库里没有值完全等于查询词的节点，这是' + (n.match==='prefix'?'前缀相近':'包含') + '的',
-        'Approximate: no node equals the query exactly; showing ' + (n.match==='prefix'?'prefix':'substring') + ' matches')}</div>` : '';
+    ? `<div class="m" style="color:#ffd166">${L(
+        n.match === 'regex' ? '正则/前缀匹配结果（后台按条件合成正则查询）'
+          : n.match === 'prefix' ? '前缀匹配结果（后台按条件合成正则查询）' : '包含匹配结果',
+        n.match === 'regex' || n.match === 'prefix' ? 'Regex / prefix match (computed on the server)'
+          : 'Substring match')}</div>` : '';
   document.getElementById('hits').innerHTML =
     `<div class="hit" title="${L('Ctrl / ⌘ + 单击复制','Ctrl / ⌘ + click to copy')}"><div class="t" style="color:${c}">${shapeSVG(n.kind, c, 12)} ${esc(n.label)}</div>
       <div class="m">${kindLabel(n.kind) || n.kind} · ${L('命中','Hits')} ${fmt(n.hits)} · ${L('关联','Links')} ${fmt(n.deg)}</div>${apx}</div>`;
@@ -3581,9 +3535,14 @@ function parseAgeInput(v){
   if (!Number.isFinite(n) || n < 0) return null;
   return Math.min(130, Math.round(n));
 }
+/* 筛选条件变了：条件由后台执行，当前有查询词就带新条件重查一次；没查询词时只需重画 */
+function refreshForFilterChange(){
+  if (state.lastQuery && state.lastQuery.trim()) doSearch(state.lastQuery);
+  else draw();
+}
 function setFilterSex(sex){
   state.filterSex = sex || null;
-  saveFilterPrefs(); renderFilter(); draw();
+  saveFilterPrefs(); renderFilter(); refreshForFilterChange();
 }
 function setFilterAgeOn(on){
   state.filterAgeOn = !!on;
@@ -3591,28 +3550,28 @@ function setFilterAgeOn(on){
   if (state.filterAgeOn && state.filterMinAge == null && state.filterMaxAge == null){
     state.filterMinAge = 15; state.filterMaxAge = 25;
   }
-  saveFilterPrefs(); renderFilter(); draw();
+  saveFilterPrefs(); renderFilter(); refreshForFilterChange();
 }
 function setFilterMinAge(v){
   state.filterMinAge = parseAgeInput(v);
-  saveFilterPrefs(); renderFilter(); draw();
+  saveFilterPrefs(); renderFilter(); refreshForFilterChange();
 }
 function setFilterMaxAge(v){
   state.filterMaxAge = parseAgeInput(v);
-  saveFilterPrefs(); renderFilter(); draw();
+  saveFilterPrefs(); renderFilter(); refreshForFilterChange();
 }
 function setFilterRegion(v){
   const next = String(v || '').trim();
   if (next === (state.filterRegion || '')) return;
   state.filterRegion = next;
-  saveFilterPrefs(); renderFilter(); draw();
+  saveFilterPrefs(); renderFilter(); refreshForFilterChange();
 }
 function resetFilter(){
   state.filterSex = null;
   state.filterAgeOn = false;
   state.filterMinAge = 15; state.filterMaxAge = 25;
   state.filterRegion = '';
-  saveFilterPrefs(); renderFilter(); draw();
+  saveFilterPrefs(); renderFilter(); refreshForFilterChange();
 }
 /* 筛选面板：悬停展开，点击钉住（钉住后鼠标移开也不收起）。
    open 省略时按当前可见状态取反；pin=true/false 可显式改「钉住」状态。 */

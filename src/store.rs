@@ -484,6 +484,18 @@ pub trait GraphStore: Send + Sync {
     fn contains(&self, _kind: Kind, _needle: &str, _limit: usize) -> Result<Vec<(u64, NodeRec)>> {
         Ok(Vec::new())
     }
+
+    /// 按匹配条件扫描某类型字典（正则/条件合成查询用）。
+    /// 给出 `prefix` 时只扫该前缀区间，否则全扫；v1 旧库默认不实现。
+    fn scan_matching(
+        &self,
+        _kind: Kind,
+        _prefix: Option<&str>,
+        _limit: usize,
+        _matcher: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Vec<(u64, NodeRec)>> {
+        Ok(Vec::new())
+    }
     fn deg_of(&self, id: u64, cap: usize) -> Result<([u32; KIND_COUNT], bool)>;
     fn neighbors_grouped(
         &self,

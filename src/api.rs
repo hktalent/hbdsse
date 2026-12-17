@@ -538,15 +538,27 @@ async fn graph_handler(
     };
     // 首屏只给两层（中心 + 一层邻居）：搜索一律 depth=1，展开靠用户逐次点击。
     let is_search = q.get("seed").is_none();
-    let depth: u32 = if is_search {
+    let mut depth: u32 = if is_search {
         1
     } else {
         q.get("depth").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 2)
     };
     let fanout: usize = q.get("fanout").and_then(|v| v.parse().ok()).unwrap_or(30).clamp(1, 500);
 
+    // 前端筛选面板条件：性别 / 年龄范围 / 归属地关键词 → 后台合成身份证正则
+    let id_filter = graph::IdFilter::parse(
+        q.get("sex").map(String::as_str),
+        q.get("ageMin").map(String::as_str),
+        q.get("ageMax").map(String::as_str),
+        q.get("region").map(String::as_str),
+    );
+    let id_matcher = match graph::IdMatcher::compile(id_filter) {
+        Ok(m) => Arc::new(m),
+        Err(e) => return err(e),
+    };
+
     let mut seeds: Vec<u64> = Vec::new();
-    // 种子的命中方式（exact / prefix / contains），用来在返回的图上标注
+    // 种子的命中方式（exact / prefix / contains / regex），用来在返回的图上标注
     let mut seed_match: std::collections::HashMap<u64, &'static str> =
         std::collections::HashMap::new();
     if let Some(seed) = q.get("seed") {
@@ -562,6 +574,7 @@ async fn graph_handler(
         }
     }
 
+    let mut id_pattern_search = false;
     if seeds.is_empty() {
         let kw = clean_q(q.get("q"));
         if kw.is_empty() {
@@ -570,37 +583,72 @@ async fn graph_handler(
         let allow = sess.allow.clone();
         let admin = sess.is_admin();
         let s = st.store.read().unwrap().clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<Vec<graph::NodeView>> {
+        let matcher = id_matcher.clone();
+        // 管理员查询框里是正则 / 6 位地区码时，走身份证条件查询（后台合成筛选正则并扫描字典）
+        let id_pattern = admin && (graph::is_regex_query(&kw) || graph::is_region_prefix_query(&kw));
+        let res = tokio::task::spawn_blocking(move || -> Result<(Vec<graph::NodeView>, bool)> {
             if admin {
-                graph::search(&*s, &kw, None, 8)
+                if id_pattern {
+                    let mut hits = graph::search_id(&*s, &kw, Some(&matcher), 50)?;
+                    if !hits.is_empty() {
+                        return Ok((hits, true));
+                    }
+                    // 正则查无结果就是没命中；6 位纯数字没命中身份证时退回普通搜索（兼容邮编）
+                    if graph::is_regex_query(&kw) {
+                        return Ok((Vec::new(), true));
+                    }
+                    let mut normal = graph::search(&*s, &kw, None, 8)?;
+                    if matcher.active() {
+                        normal.retain(|h| h.kind != "idcard" || matcher.allows_id(&h.label));
+                    }
+                    return Ok((normal, false));
+                }
+                let mut hits = graph::search(&*s, &kw, None, 8)?;
+                if matcher.active() {
+                    hits.retain(|h| h.kind != "idcard" || matcher.allows_id(&h.label));
+                }
+                Ok((hits, false))
             } else {
-                search_allowed(&*s, &allow, &kw, 8)
+                // 普通帐号只按授权号码精确查，不通配/正则，也不绕过按号码授权
+                let hits = search_allowed(&*s, &allow, &kw, 8)?;
+                Ok((hits, false))
             }
         })
         .await;
         match res {
-            Ok(Ok(hits)) => {
+            Ok(Ok((hits, is_pat))) => {
+                id_pattern_search = is_pat;
                 if !admin {
                     grant_nodes(&st, &token, &hits);
                 }
-                // 有精确命中就只画精确的：查「李刚」不该把「李刚甲」「李刚乙」一起当根节点。
-                // 只有库里根本没有这个值（一个字都没精确命中）时，才退回前缀/子串结果。
-                let has_exact = hits.iter().any(|h| h.match_ == graph::MATCH_EXACT);
-                // 近似结果最多画 3 个当起点：再多就是一片互不相连的中心，反而看不清
-                let mut loose = 0usize;
-                for h in hits {
-                    if h.match_ != graph::MATCH_EXACT {
-                        if has_exact {
-                            continue;
+                if id_pattern_search {
+                    // 身份证正则/前缀命中全部作为种子（最多 50 个），每个都是独立的身份证节点
+                    for h in hits {
+                        if let Some(id) = unhex(&h.id) {
+                            seeds.push(id);
+                            seed_match.insert(id, h.match_);
                         }
-                        if loose >= 3 {
-                            continue;
-                        }
-                        loose += 1;
                     }
-                    if let Some(id) = unhex(&h.id) {
-                        seeds.push(id);
-                        seed_match.insert(id, h.match_);
+                } else {
+                    // 有精确命中就只画精确的：查「李刚」不该把「李刚甲」「李刚乙」一起当根节点。
+                    // 只有库里根本没有这个值（一个字都没精确命中）时，才退回前缀/子串结果。
+                    let has_exact = hits.iter().any(|h| h.match_ == graph::MATCH_EXACT);
+                    // 近似结果最多画 3 个当起点：再多就是一片互不相连的中心，反而看不清
+                    let mut loose = 0usize;
+                    for h in hits {
+                        if h.match_ != graph::MATCH_EXACT {
+                            if has_exact {
+                                continue;
+                            }
+                            if loose >= 3 {
+                                continue;
+                            }
+                            loose += 1;
+                        }
+                        if let Some(id) = unhex(&h.id) {
+                            seeds.push(id);
+                            seed_match.insert(id, h.match_);
+                        }
                     }
                 }
             }
@@ -610,6 +658,11 @@ async fn graph_handler(
     }
     if seeds.is_empty() {
         return Json(json!({"nodes": [], "edges": [], "truncated": false})).into_response();
+    }
+    // 身份证正则/前缀查询可能命中很多个：先只把匹配到的身份证作为种子返回，点击某个再展开邻居，
+    // 避免一次把几十个身份证各自的邻居全拉回来把图画爆。
+    if id_pattern_search {
+        depth = 0;
     }
 
     // kinds=name,idcard,phone,address：只让这些类型参与取邻居，
@@ -627,8 +680,16 @@ async fn graph_handler(
     });
 
     let s = st.store.read().unwrap().clone();
+    let matcher = id_matcher.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
-        let mut g = graph::subgraph(&*s, &seeds, depth, fanout, allow.as_ref())?;
+        let mut g = graph::subgraph_filtered(
+            &*s,
+            &seeds,
+            depth,
+            fanout,
+            allow.as_ref(),
+            Some(&*matcher),
+        )?;
         // 子图里的节点默认都是 exact，种子要把前缀/子串的来源带出去，
         // 否则前端会把「近似结果」当成精确命中
         for n in g.nodes.iter_mut() {
@@ -666,6 +727,7 @@ async fn node_detail(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let (token, sess) = match session_of(&st, &headers) {
         Some(v) => v,
@@ -678,13 +740,29 @@ async fn node_detail(
     if !sess.is_admin() && !st.auth.can_access(&token, nid) {
         return forbidden("无权访问该节点");
     }
+    // 详情里的身份证邻居也由后台按筛选条件过滤，前端不再自己判断年龄/性别
+    let id_filter = graph::IdFilter::parse(
+        q.get("sex").map(String::as_str),
+        q.get("ageMin").map(String::as_str),
+        q.get("ageMax").map(String::as_str),
+        q.get("region").map(String::as_str),
+    );
+    let id_matcher = match graph::IdMatcher::compile(id_filter) {
+        Ok(m) => Some(Arc::new(m)),
+        Err(e) => return err(e),
+    };
     let s = st.store.read().unwrap().clone();
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
         let rec = match s.get_node(nid)? {
             Some(r) => r,
             None => return Ok(json!({"error": "not found"})),
         };
-        let (nbrs, _total) = s.neighbors(nid, None, 2000, 0)?;
+        let (mut nbrs, _total) = s.neighbors(nid, None, 2000, 0)?;
+        if let Some(m) = id_matcher.as_ref() {
+            if m.active() {
+                nbrs.retain(|n| Kind::from_u8(n.kind) != Kind::IdCard || m.allows_id(&n.value));
+            }
+        }
         let mut groups: HashMap<&'static str, Vec<serde_json::Value>> = HashMap::new();
         for n in &nbrs {
             groups
@@ -699,10 +777,18 @@ async fn node_detail(
                     "family": n.flags & crate::model::FLAG_FAMILY != 0,
                 }));
         }
-        let counts: HashMap<&'static str, u32> = Kind::ALL
+        let mut counts: HashMap<&'static str, u32> = Kind::ALL
             .iter()
             .map(|k| (k.as_str(), rec.deg[*k as usize]))
             .collect();
+        if id_matcher.as_ref().map_or(false, |m| m.active()) {
+            // 身份证组的数量按后台筛选后的实际条数显示
+            let idc = nbrs
+                .iter()
+                .filter(|n| Kind::from_u8(n.kind) == Kind::IdCard)
+                .count() as u32;
+            counts.insert(Kind::IdCard.as_str(), idc);
+        }
         Ok(json!({
             "id": hex(nid),
             "kind": Kind::from_u8(rec.kind).as_str(),

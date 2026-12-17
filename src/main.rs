@@ -12,6 +12,7 @@ mod model;
 mod normalize;
 mod parse;
 mod parts;
+mod region;
 mod scan;
 mod seg;
 mod stage;

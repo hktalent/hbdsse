@@ -399,6 +399,48 @@ impl Dict {
         }
         Ok(out)
     }
+
+    /// 找出满足 `matcher` 的键：给了 `prefix` 就只扫该前缀区间（有序字典二分起步），
+    /// 否则从头扫全字典；两者都有条数上限和毫秒预算兜底，避免大库上正则扫表卡死。
+    pub fn scan_matching(
+        &self,
+        prefix: Option<&str>,
+        limit: usize,
+        budget_ms: u64,
+        matcher: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Vec<(u64, String)>> {
+        let mut out = Vec::new();
+        if self.idx.is_empty() || limit == 0 {
+            return Ok(out);
+        }
+        let pref = prefix.unwrap_or("");
+        let mut bi = if pref.is_empty() { 0 } else { self.block_for_key(pref) };
+        let t0 = std::time::Instant::now();
+        while bi < self.idx.len() && out.len() < limit {
+            if t0.elapsed().as_millis() as u64 > budget_ms {
+                break;
+            }
+            let (off, no, base) = &self.idx[bi];
+            for (i, k) in self.read_block(*off, base)?.into_iter().enumerate() {
+                if !pref.is_empty() {
+                    if !k.starts_with(pref) {
+                        if k.as_str() > pref {
+                            return Ok(out);
+                        }
+                        continue; // 起始块里排在前缀之前的键
+                    }
+                }
+                if matcher(&k) {
+                    out.push((*no as u64 + i as u64, k));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            bi += 1;
+        }
+        Ok(out)
+    }
 }
 
 // ---------------------------------------------------------------- 构建
@@ -4020,6 +4062,32 @@ impl SegDb {
         let d = &self.dicts[kind as usize];
         let mut out = Vec::new();
         for (idx, key) in d.prefix(p, limit * 8)? {
+            let id = pack_id(kind as u8, idx);
+            let hits = self.counts[kind as usize].get(idx as usize).copied().unwrap_or(0) as u64;
+            out.push((
+                id,
+                NodeRec { kind: kind as u8, hits, deg: [0; KIND_COUNT], value: key },
+            ));
+        }
+        out.sort_by(|a, b| b.1.hits.cmp(&a.1.hits));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// 按任意条件扫描字典（正则/前缀+筛选合成的判断都走这里）。
+    /// 给定 `prefix` 时走有序字典的前缀区间；否则全字典扫并有时间预算。
+    pub fn scan_matching(
+        &self,
+        kind: Kind,
+        prefix: Option<&str>,
+        limit: usize,
+        matcher: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Vec<(u64, NodeRec)>> {
+        let d = &self.dicts[kind as usize];
+        let cap = limit.max(1).saturating_mul(8).max(64);
+        let keys = d.scan_matching(prefix, cap, 1500, matcher)?;
+        let mut out: Vec<(u64, NodeRec)> = Vec::with_capacity(keys.len());
+        for (idx, key) in keys {
             let id = pack_id(kind as u8, idx);
             let hits = self.counts[kind as usize].get(idx as usize).copied().unwrap_or(0) as u64;
             out.push((
