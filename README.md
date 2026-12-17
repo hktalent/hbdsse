@@ -122,6 +122,9 @@ What you get on screen, in words:
 - **3-layer graph API + zero-dependency UI** — one HTML file, hand-written canvas
   force-directed layout, per-kind colours, collision-free labels, `+N` badges, live stats, and a
   **2D ⇄ 3D toggle** that blows the same graph up into a rotatable, wheel-zoomable sphere.
+- **Long-press to call on a phone** — on a touch screen, **hold a phone node** and the dialler
+  opens with that number (landlines too, `400`/`800` service numbers excluded); same gesture in
+  2D and inside the 3D sphere, and the desktop mouse is untouched.
 - **Operational tooling** — `stats`, `size-scan` (real bytes per table), `compact`
   (reclaim B-tree holes), `bench-kv` (raw engine throughput).
 
@@ -606,6 +609,7 @@ physical device, not globally.
 | click a node | expand one more level (hard stop at 3) |
 | `+N` badge | how many children are still collapsed |
 | hover a node | it lights up together with its **1-hop neighbours**: each neighbour gets a coloured halo, the edges to it thicken, everything else fades — the fastest way to see "what else is bound to this phone" without clicking |
+| **long-press a phone node** (touch screen) | opens the dialler with that number, in 2D and in the 3D sphere alike; `400`/`800` service numbers are not dialled (see the next section) |
 | drag a node | only the grabbed node is pinned under the cursor; its 1-hop neighbours are **pulled by the springs**, so the cluster stretches and settles instead of sliding as one rigid sheet. On release the edges snap back over a few frames |
 | `Alt + click` a node | removes that node and its edges **from the current view** — a reading aid, not a delete: nothing in the database changes and it comes back on the next search or reload |
 | **right-click** (empty canvas or a node) | a context menu: `自动布局` (auto-layout), `适配视图` (fit view), and on a node also `复制文本` / `展开下一层` / `从视图移除`. `Esc` or a click elsewhere closes it |
@@ -708,6 +712,25 @@ silently. The `nodes / edges` counter in the corner only counts what is actually
 The `+N` badge on a ring node is the number of children still collapsed, so you can tell at a glance
 whether a branch is worth opening. Each click on a node adds exactly one more ring; the hard stop is
 three rings total.
+
+#### Long-press a phone node to call it
+
+Reading a graph on a phone and wanting to call the number you just found are the same moment. So **hold
+down on a phone node** for about 0.55 s and the system dialler opens with that number already stripped to
+digits (no spaces, dashes or `+86`).
+
+| Detail | Behaviour |
+|---|---|
+| Trigger | pressed and **held for 550 ms** without moving more than **12 px**; any movement is a pan/zoom, not a call |
+| What can be dialled | phone nodes only, and only in a dialable shape: an 11-digit mobile number starting `1[3-9]`, or a landline whose area code is `010` / `02x` / `0[3-9]xx` followed by 7–8 digits that neither start with `0` nor repeat one digit (e.g. `02886661232`). `400`/`800` service numbers and truncated leftovers are never dialled |
+| 2D / 3D | the same hit test (`pick` / `pick3`) backs both views, so long-press works inside the sphere too |
+| Android | the system fires a `contextmenu` first; that is taken as "call this", not as a request for the right-click menu |
+| iOS | goes through the 550 ms timer; when both paths fire, a 1.2 s dedupe keeps it to **one** call |
+| After dialling | the synthetic `mouseup` / `click` the browser sends afterwards is swallowed for 900 ms, so the node is not selected or expanded by accident |
+| Prefer a button | the detail panel shows `拨打 📞 13900001234` on a phone node; when the value is not dialable it says `不是可拨打的号码` in red instead |
+| Hover tip | on a touch device the tooltip gains a `长按拨打` line so you can tell a node is callable |
+| Desktop | only `touch*` events are bound, so mouse dragging, the right-click menu and copy are unchanged |
+| Canvas | the long-press magnifier and text selection are disabled (`-webkit-touch-callout` / `user-select`), so iOS does not pop a selection handle first |
 
 #### Three-dimensional sphere view
 
