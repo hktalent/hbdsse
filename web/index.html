@@ -290,6 +290,56 @@
     #app #left,#app #right{display:none}
     #app:not(.hide-left) #left{display:block;position:fixed;left:0;top:var(--header-h);bottom:var(--footer-h);width:min(78vw,280px);z-index:25;box-shadow:8px 0 24px #000a}
     #app:not(.hide-right) #right{display:block;position:fixed;right:0;top:var(--header-h);bottom:var(--footer-h);width:min(82vw,320px);z-index:25;box-shadow:-8px 0 24px #000a}
+    /* 小屏弹层与输入框：别超出视口，触屏点击目标放大 */
+    body.empty .searchbar{width:min(calc(100vw - 24px), 1200px)}
+    header button{height:32px}
+    .pop,.ipop{width:min(320px, calc(100vw - 16px));max-width:calc(100vw - 16px)}
+    #tip{max-width:min(340px, calc(100vw - 24px))}
+    #hint.low{max-width:92vw}
+    .panel-card{max-height:86dvh}
+    .fnum,.finput{height:32px}
+    button,.k,.nbr,.hit,.li{-webkit-tap-highlight-color:transparent}
+  }
+  @media (max-width:420px){
+    header{padding:4px 6px;gap:4px 5px}
+    header > .searchbar{gap:6px}
+    #q{font-size:16px}                 /* 避免 iOS 聚焦输入框时自动放大页面 */
+    body.empty .searchbar #q{font-size:clamp(16px, 4.6vw, 22px)}
+    .fnum,.finput,.field input,.adduser input{font-size:16px}
+    /* 弹层铺满可视宽度，别跑出屏幕 */
+    .pop,.ipop,.navpop #kindsPop,.navpop #iPop{
+      position:fixed;left:8px;right:8px;width:auto;top:calc(var(--header-h) + 4px);
+      max-height:calc(100dvh - var(--header-h) - var(--footer-h) - 16px);overflow:auto;
+    }
+    .navpop{right:8px;max-height:calc(100dvh - var(--header-h) - var(--footer-h) - 16px);overflow:auto}
+    #hint{font-size:12px;width:92%}
+    .k{padding:6px 9px}
+    .kinds{gap:7px}
+    .fnum{flex:0 0 58px;width:58px}
+    .ctxmenu{min-width:160px;font-size:14px}
+    .ctxmenu .it{padding:10px 12px}
+  }
+  /* 触屏没有鼠标悬停：关掉悬停呼吸光效和粘滞态，改用按下去的即时反馈 */
+  @media (hover: none), (pointer: coarse){
+    a:hover,button:hover,input:hover,select:hover,textarea:hover{animation:none;filter:none;box-shadow:none;border-color:var(--line)}
+    button:hover{background:#182234}
+    button.tgl:hover{background:#182234;border-color:var(--line)}
+    button.tgl.on:hover{background:#1b2f4d;border-color:#2f6fbf}
+    .chatbtn:hover{background:#182234}
+    .k:hover{border-color:#1d2a3a;background:#0a1018}
+    .k.on:hover{background:#121b28;border-color:#2b3d55}
+    .hit:hover,.li:hover,.nbr:hover{background:transparent;border-color:transparent}
+    .foot-links a:hover{color:var(--dim);background:transparent}
+    .foot-extras a:hover{color:var(--dim)}
+    .ctxmenu .it:hover{background:transparent;color:#cfe0f2}
+    .ctxmenu .it.danger:hover{background:transparent;color:#ffd7dd}
+    .iwrap:hover .ibtn,.ibtn:hover{color:#8fa6c4;border-color:var(--line);background:#141b28}
+    .iwrap:hover #iBtn,#iBtn:hover{color:#cfe0f2;border-color:var(--line);background:#182234}
+    .navpop .navitem:hover{background:transparent;color:#cfe0f2}
+    .navpop .kwrap > button:hover,.navpop .iwrap > button:hover{background:transparent;color:#cfe0f2}
+    button:active,.k:active,.hit:active,.li:active,.nbr:active,.ctxmenu .it:active,.navitem:active{background:#1b2f4d}
+    .navpop .navitem.on:active{background:#1b2f4d;color:#dbeaff}
+    input:focus,select:focus,textarea:focus{box-shadow:0 0 0 1px rgba(96,170,255,.85),0 0 14px rgba(96,170,255,.7);border-color:#5aa4ff}
   }
 </style>
 </head>
@@ -798,6 +848,7 @@ const state = {
   panning: null,
   pinch: null,        // 触屏双指缩放：{d, mx, my, k, wx, wy, zoom}
   pinchAt: 0,         // 双指手势结束时刻：吞掉随后浏览器补发的合成鼠标事件
+  touchAt: 0,         // 单指触摸手势结束时刻：同样吞掉合成鼠标事件
   hover: null,
   // 三维球形视图：mode='3d' 时用球面坐标；yaw/pitch 是旋转角，zoom 是滚轮缩放
   mode: '2d',
@@ -2108,6 +2159,20 @@ function fmt(n){
 }
 
 /* ---------- 数据合并 ---------- */
+/* 同一实体在不同段 / 不同展开层级可能拿到不同节点 ID（例如同一身份证同时存在于多个段）。
+   界面以「类型 + 文本」认定身份；姓名与经办人同名也视为同一人（沿用原有种子去重规则）。 */
+function nodeKey(n){
+  const kind = n.kind === 'agent' ? 'name' : n.kind;
+  return kind + '\u0000' + (n.label || '');
+}
+function canonicalIdFor(kind, label, fallback){
+  const k = nodeKey({kind, label});
+  for (const n of state.nodes.values()){
+    if (nodeKey(n) === k) return n.id;
+  }
+  return fallback;
+}
+
 // rootId：这次合并的根节点（展开时传被展开的节点）。子图里的 level 是「相对根的深度」，
 // 展开第 1 层节点时它的孩子要落到第 2 层，而不是跟着子图重新从 0 开始数。
 function mergeGraph(g, rootId){
@@ -2115,8 +2180,31 @@ function mergeGraph(g, rootId){
   const rootOld = rootId ? state.nodes.get(rootId) : null;
   const base = rootOld ? (rootOld.level || 0) : 0;
   const lvlOf = n => (n.level || 0) + base;
+
+  // 先把所有返回节点按身份归并成同一个 ID：已在图上的优先保留原 ID；
+  // 同一批里的重复节点选 level 最低、命中数最大的那个当代表。
+  const keyId = new Map();
+  for (const n of state.nodes.values()){
+    const k = nodeKey(n);
+    if (!keyId.has(k)) keyId.set(k, n.id);
+  }
+  const order = [...g.nodes].sort((a, b) =>
+    (a.level || 0) - (b.level || 0) || (b.hits || 0) - (a.hits || 0));
+  const alias = new Map();
+  for (const n of order){
+    if (n.id == null) continue;
+    const k = nodeKey(n);
+    let cid = keyId.get(k);
+    if (cid == null){ cid = n.id; keyId.set(k, cid); }
+    alias.set(n.id, cid);
+  }
+  const canon = id => alias.has(id) ? alias.get(id) : id;
+  const edges = (g.edges || []).map(e => ({
+    ...e, source: canon(e.source), target: canon(e.target)
+  })).filter(e => e.source !== e.target);
+
   const parentOf = new Map();
-  for (const e of g.edges){
+  for (const e of edges){
     if (state.nodes.has(e.source) && !state.nodes.has(e.target)) parentOf.set(e.target, e.source);
     else if (state.nodes.has(e.target) && !state.nodes.has(e.source)) parentOf.set(e.source, e.target);
   }
@@ -2143,20 +2231,36 @@ function mergeGraph(g, rootId){
   };
   // 初次查询时整张图都是新的：没有"已存在的端点"可当父节点，
   // 就统一挂到 level 0 的种子下面，同样按圈排，避免首屏一圈全叠在一起
-  const hub = g.nodes.find(n => (n.level||0) === 0) || null;
-  const order = hub ? [...g.nodes].sort((a, b) => (a.level||0) - (b.level||0)) : g.nodes;
+  const hubRaw = g.nodes.find(n => (n.level||0) === 0) || null;
+  const hubId = hubRaw ? canon(hubRaw.id) : null;
+  const done = new Set();
   for (const n of order){
-    const old = state.nodes.get(n.id);
+    const cid = canon(n.id);
+    if (done.has(cid)){
+      const old = state.nodes.get(cid);
+      if (old){
+        old.hits = Math.max(old.hits || 0, n.hits || 0);
+        old.deg = Math.max(old.deg || 0, n.deg || 0);
+        if (n.deg_by_kind) old.degByKind = n.deg_by_kind;
+        old.childrenShown = Math.max(old.childrenShown||0, n.children_shown||0);
+        old.hasMore = old.hasMore || !!n.has_more;
+        old.expanded = old.expanded || !!n.children_shown;
+      }
+      continue;
+    }
+    done.add(cid);
+    const nn = { ...n, id: cid };
+    const old = state.nodes.get(cid);
     if (old){
-      old.hits = n.hits; old.deg = n.deg; old.degByKind = n.deg_by_kind;
-      old.childrenShown = Math.max(old.childrenShown||0, n.children_shown||0);
-      old.hasMore = n.has_more;
-      old.level = Math.min(old.level ?? 99, lvlOf(n));
-      old.expanded = old.expanded || !!n.children_shown;
+      old.hits = nn.hits; old.deg = nn.deg; old.degByKind = nn.deg_by_kind;
+      old.childrenShown = Math.max(old.childrenShown||0, nn.children_shown||0);
+      old.hasMore = nn.has_more;
+      old.level = Math.min(old.level ?? 99, lvlOf(nn));
+      old.expanded = old.expanded || !!nn.children_shown;
     } else {
-      const pid = parentOf.get(n.id);
+      const pid = parentOf.get(cid);
       let p = pid ? state.nodes.get(pid) : null;
-      if (!p && hub && hub.id !== n.id && (n.level||0) > 0) p = state.nodes.get(hub.id) || null;
+      if (!p && hubId != null && hubId !== cid && (nn.level||0) > 0) p = state.nodes.get(hubId) || null;
       const bx = p ? p.x : W/2, by = p ? p.y : H/2;
       let ang, rad = 0;
       if (p){
@@ -2169,18 +2273,19 @@ function mergeGraph(g, rootId){
       } else {
         // 种子（没有父节点的那一个）就放正中间
         ang = Math.random()*Math.PI*2;
-        rad = (hub && hub.id === n.id) ? 0 : 100 + Math.random()*40;
+        rad = (hubId != null && hubId === cid) ? 0 : 100 + Math.random()*40;
       }
-      state.nodes.set(n.id, {
-        id:n.id, kind:n.kind, label:n.label, hits:n.hits, deg:n.deg,
-        degByKind:n.deg_by_kind, level:lvlOf(n), childrenShown:n.children_shown||0,
-        hasMore:n.has_more, expanded:false, match:n.match||'exact',
+      state.nodes.set(cid, {
+        id: cid, kind: nn.kind, label: nn.label, hits: nn.hits, deg: nn.deg,
+        degByKind: nn.deg_by_kind, level: lvlOf(nn), childrenShown: nn.children_shown||0,
+        hasMore: nn.has_more, expanded: false, match: nn.match||'exact',
         homeR: rad,                       // 力学里这条父子边该拉多长
         x: bx + Math.cos(ang)*rad, y: by + Math.sin(ang)*rad, vx:0, vy:0
       });
     }
   }
-  for (const e of g.edges){
+  for (const e of edges){
+    if (!state.nodes.has(e.source) || !state.nodes.has(e.target)) continue;
     const key = e.source < e.target ? e.source+'|'+e.target : e.target+'|'+e.source;
     if (state.edgeSet.has(key)) {
       const ex = state.edges.find(x => (x.source<x.target?x.source+'|'+x.target:x.target+'|'+x.source) === key);
@@ -2259,27 +2364,6 @@ function cleanQuery(v){
     .trim();
 }
 
-/* 种子里同名的只留一个：同一个人既是「姓名」实体、又在别人的记录里当「经办人」实体，
-   接口会返回两个标签完全相同的中心节点，看起来就像重复数据。留命中数大的那个，
-   连带删掉挂在它身上的边，避免画出悬空的连线。 */
-function dedupeSeeds(g){
-  const keep = new Map();          // 标签 -> 保留的种子
-  const drop = new Set();
-  for (const n of g.nodes){
-    if ((n.level || 0) !== 0) continue;
-    if (n.kind !== 'name' && n.kind !== 'agent') continue;
-    const prev = keep.get(n.label);
-    if (!prev){ keep.set(n.label, n); continue; }
-    const winner = (prev.hits || 0) >= (n.hits || 0) ? prev : n;
-    const loser  = winner === prev ? n : prev;
-    keep.set(n.label, winner);
-    drop.add(loser.id);
-  }
-  if (!drop.size) return;
-  g.nodes = g.nodes.filter(n => !drop.has(n.id));
-  g.edges = g.edges.filter(e => !drop.has(e.source) && !drop.has(e.target));
-}
-
 /* 查询进行中：把输入框与查询按钮锁住。结果没回来之前既不能改词，也不能再点一次 */
 function setSearchBusy(on){
   state.searching = !!on;
@@ -2313,9 +2397,8 @@ async function doSearch(raw){
     setSearchBusy(false);
   }
   if (seq !== state.qseq) return;      // 请求途中又查了别的：这包结果作废，别混进新图
-  dedupeSeeds(g);                      // 同一人既是姓名又是经办人：只画一个中心节点
   if (!g.nodes.length){ clearGraph(); toastEmpty(kw); return; }
-  mergeGraph(g);
+  mergeGraph(g);                       // 同身份节点（姓名/经办人同名、跨段同值）在这里统一去重合并
   if (![...state.nodes.values()].some(shown)){
     const s0 = g.nodes.find(n => n.level === 0) || g.nodes[0] || {};
     const why = s0.kind === 'idcard'
@@ -2330,7 +2413,8 @@ async function doSearch(raw){
     toastEmpty(kw, why);
     return;
   }
-  const seed = g.nodes.find(n => n.level === 0) || g.nodes[0];
+  const seedRaw = g.nodes.find(n => n.level === 0) || g.nodes[0];
+  const seed = state.nodes.get(canonicalIdFor(seedRaw.kind, seedRaw.label, seedRaw.id)) || seedRaw;
   // 搜索已经把中心节点的一层邻居画出来了，等于"已经拉过数据"：
   // 第一次点它就应该是收起，而不是再发一遍同样的请求
   for (const n of state.nodes.values()) if (n.level === 0) n.expanded = true;
@@ -2339,7 +2423,7 @@ async function doSearch(raw){
   state.seedKind = seed.kind;
   renderHits(seed);
   if (seed.match && seed.match !== 'exact'){
-    const roots = g.nodes.filter(n => n.level === 0).length;
+    const roots = [...state.nodes.values()].filter(n => n.level === 0).length;
     const mzh = seed.match === 'regex' ? '正则匹配到' : seed.match === 'prefix' ? '前缀匹配到' : '包含匹配到';
     const men = seed.match === 'regex' ? 'regex matches' : seed.match === 'prefix' ? 'prefix matches' : 'substring matches';
     flash(LANG==='en'
@@ -2715,11 +2799,13 @@ function saveGraphSVG(){
   flash(t('f.savedSvg'));
 }
 
+let flashT = 0;
 function flash(msg){
   const t = document.getElementById('tip');
+  clearTimeout(flashT);
   t.style.display='block'; t.style.left='50%'; t.style.top='16px'; t.style.transform='translateX(-50%)';
   t.innerHTML = `<b>${msg}</b>`;
-  setTimeout(()=>{ t.style.display='none'; }, 1400);
+  flashT = setTimeout(()=>{ t.style.display='none'; t.style.transform=''; }, 1400);
 }
 
 /* ---------- 右侧详情 ---------- */
@@ -2773,7 +2859,8 @@ async function loadDetail(id){
       : `${kl} · ${cnt}`;
     html += `<div class="grp" style="color:${(KIND[k]||{}).color}">${head}</div>`;
     for (const it of arr){
-      html += `<div class="nbr" data-id="${it.id}">
+      const cid = canonicalIdFor(k, it.label, it.id);   // 图上已有同身份节点时点过去用同一个 ID
+      html += `<div class="nbr" data-id="${cid}">
         <span class="l">${esc(it.label)}${it.family?' <span style="color:#ffd166">'+L('家庭','family')+'</span>':''}</span>
         <span class="c">${fmt(it.hits)}</span></div>`;
     }
@@ -2829,17 +2916,19 @@ function pick(px, py){
   if (state.mode === '3d') return pick3(px, py);
   const p = toWorld(px, py);
   let best = null, bd = 1e9;
+  // 触屏手指比鼠标指针粗：给节点多留一点点击容差
+  const slop = 8 + (COARSE ? 12 : 0);
   for (const n of state.nodes.values()){
     if (!shown(n)) continue;
     const d = Math.hypot(n.x-p.x, n.y-p.y);
-    const tol = Math.max(radius(n), extentOf(n.kind, radius(n))) + 8/Math.max(state.view.k, 0.2);
+    const tol = Math.max(radius(n), extentOf(n.kind, radius(n))) + slop/Math.max(state.view.k, 0.2);
     if (d < tol && d < bd){ bd = d; best = n; }
   }
   return best;
 }
 
 cv.addEventListener('mousedown', ev=>{
-  if (state.pinch || Date.now() - (state.pinchAt || 0) < 600) return;   // 双指缩放后吞掉合成鼠标事件
+  if (state.pinch || Date.now() - (state.pinchAt || 0) < 600 || Date.now() - (state.touchAt || 0) < 700) return;   // 触摸/双指手势后吞掉合成鼠标事件
   const r = cv.getBoundingClientRect();
   const mx = ev.clientX-r.left, my = ev.clientY-r.top;
   if (state.mode === '3d'){
@@ -2870,7 +2959,7 @@ cv.addEventListener('mousedown', ev=>{
 });
 
 cv.addEventListener('mousemove', ev=>{
-  if (state.pinch) return;
+  if (state.pinch || Date.now() - (state.touchAt || 0) < 700) return;
   const r = cv.getBoundingClientRect();
   const mx = ev.clientX-r.left, my = ev.clientY-r.top;
   const tip = document.getElementById('tip');
@@ -2890,6 +2979,8 @@ cv.addEventListener('mousemove', ev=>{
     if (state.hover !== nextHover){ state.hover = nextHover; draw(); }
     cv.style.cursor = nb ? 'pointer' : 'grab';
     if (nb && Date.now() - lastClickAt > 600){
+      clearTimeout(flashT);
+      tip.style.transform = '';
       tip.style.display = 'block';
       tip.style.left = Math.min(mx+14, W-300)+'px';
       tip.style.top = (my+14)+'px';
@@ -2924,6 +3015,8 @@ cv.addEventListener('mousemove', ev=>{
   if (state.hover !== nextHover){ state.hover = nextHover; draw(); }
   cv.style.cursor = n ? 'pointer' : 'grab';
   if (n && Date.now() - lastClickAt > 600){
+    clearTimeout(flashT);
+    tip.style.transform = '';
     tip.style.display='block';
     tip.style.left = Math.min(mx+14, W-300)+'px';
     tip.style.top = (my+14)+'px';
@@ -2973,6 +3066,31 @@ function lpCancel(){
   lp = null;
 }
 
+/* 触屏上没有鼠标悬停：手指按住/滑过节点时显示同样的邻居高亮与提示框 */
+function showNodeTip(n, mx, my){
+  if (!n) return;
+  const tip = document.getElementById('tip');
+  clearTimeout(flashT);
+  tip.style.transform = '';
+  const dk = KIND[n.kind] || {};
+  tip.innerHTML = `<b style="color:${dk.color||'#fff'}">${esc(n.label)}</b><br>`
+    + `${L('命中','Hits')} ${fmt(n.hits)} · ${L('关联','Links')} ${fmt(n.deg)}`
+    + `${n.hasMore ? ' · <span style="color:#ffd166">'+L('可展开','expandable')+'</span>' : ''}${shapeNote(n)}`
+    + `${COARSE && n.kind === 'phone' && telOf(n.label) ? '<br><span style="color:#7fd4ff">'+L('长按拨打','Long-press to dial')+'</span>' : ''}`;
+  tip.style.display = 'block';
+  const tw = tip.offsetWidth || 220, th = tip.offsetHeight || 60;
+  tip.style.left = Math.max(6, Math.min(mx + 14, Math.max(6, W - tw - 6))) + 'px';
+  tip.style.top = Math.max(6, Math.min(my + 14, Math.max(6, H - th - 6))) + 'px';
+}
+
+let touchG = null;
+function touchCancelG(){
+  if (touchG){
+    if (touchG.holdTimer) clearTimeout(touchG.holdTimer);
+    touchG = null;
+  }
+}
+
 /* ---------- 触屏双指缩放：以两指中点为锚放大/缩小，同时跟随中点平移 ---------- */
 function pinchInit(ev){
   const r = cv.getBoundingClientRect();
@@ -2981,6 +3099,7 @@ function pinchInit(ev){
   const my = (a.clientY + b.clientY) / 2 - r.top;
   const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
   lpCancel();
+  touchCancelG();
   state.drag = null;
   state.panning = null;
   state.rot = null;
@@ -2998,29 +3117,51 @@ function pinchInit(ev){
 
 cv.addEventListener('touchstart', ev=>{
   if (ev.touches.length >= 2){
-    if (ev.cancelable) ev.preventDefault();          // 不让浏览器接管成页面缩放
+    // 画布已有 touch-action:none + touchmove 里 preventDefault，这里不再 preventDefault：
+    // 某些移动浏览器会因此吞掉后续 touchmove，导致捏合手势失效
     if (!state.pinch) pinchInit(ev);
     return;
   }
   if (state.pinch) return;         // 双指松开一根后，剩下的手指不当作新手势
   lpCancel();
+  touchCancelG();
   if (ev.touches.length !== 1) return;
   const t = ev.touches[0];
   const r = cv.getBoundingClientRect();
   const mx = t.clientX - r.left, my = t.clientY - r.top;
   const n = state.mode === '3d' ? pick3(mx, my) : pick(mx, my);
-  if (!n || n.kind !== 'phone' || !telOf(n.label)) return;
-  lp = { x: t.clientX, y: t.clientY, id: n.id, fired: false, timer: 0 };
-  lp.timer = setTimeout(()=>{
-    if (!lp) return;
-    if (dialNode(lp.id)){
-      lp.fired = true;
-      state.lpAt = Date.now();
-      state.hover = null;
-      document.getElementById('tip').style.display = 'none';
-      draw();
-    }
-  }, LP_MS);
+  // 单指：按节点=悬停预览/拖节点，按空白=平移画布（三维里单指旋转）
+  touchG = {
+    sx: t.clientX, sy: t.clientY, lx: mx, ly: my,
+    id: n ? n.id : null, node: n || null,
+    moved: false, held: false, holdTimer: 0,
+    ox: state.view.x, oy: state.view.y,
+    yaw: state.r3.yaw, pitch: state.r3.pitch,
+  };
+  if (n){
+    state.hover = n.id;
+    showNodeTip(n, mx, my);
+    draw();
+    touchG.holdTimer = setTimeout(()=>{
+      if (!touchG || touchG.moved) return;
+      touchG.held = true;             // 按住不放＝悬停预览，松手不触发点击
+      try { if (navigator.vibrate) navigator.vibrate(8); } catch(e){}
+    }, 420);
+  }
+  if (n && n.kind === 'phone' && telOf(n.label)){
+    lp = { x: t.clientX, y: t.clientY, id: n.id, fired: false, timer: 0 };
+    lp.timer = setTimeout(()=>{
+      if (!lp) return;
+      if (dialNode(lp.id)){
+        lp.fired = true;
+        state.lpAt = Date.now();
+        if (touchG) touchG.held = true;
+        state.hover = null;
+        document.getElementById('tip').style.display = 'none';
+        draw();
+      }
+    }, LP_MS);
+  }
 }, { passive: false });
 
 cv.addEventListener('touchmove', ev=>{
@@ -3044,10 +3185,59 @@ cv.addEventListener('touchmove', ev=>{
     draw();
     return;
   }
+  if (touchG){
+    const t = ev.touches[0];
+    if (!t) return;
+    const r = cv.getBoundingClientRect();
+    const mx = t.clientX - r.left, my = t.clientY - r.top;
+    const dx = t.clientX - touchG.sx, dy = t.clientY - touchG.sy;
+    if (!touchG.moved && Math.hypot(dx, dy) > 6){
+      touchG.moved = true;
+      if (touchG.holdTimer){ clearTimeout(touchG.holdTimer); touchG.holdTimer = 0; }
+      lpCancel();
+      if (touchG.node && state.mode !== '3d'){
+        const w = toWorld(touchG.lx, touchG.ly);
+        touchG.node.vx = touchG.node.vy = 0;
+        state.drag = {
+          id: touchG.id, moved: true,
+          offX: touchG.node.x - w.x, offY: touchG.node.y - w.y,
+          tx: touchG.node.x, ty: touchG.node.y, sx: touchG.lx, sy: touchG.ly,
+        };
+      } else if (state.mode !== '3d'){
+        state.panning = { x: touchG.lx, y: touchG.ly, ox: touchG.ox, oy: touchG.oy };
+        state.fitted = false;
+        state.hover = null;
+      }
+      document.getElementById('tip').style.display = 'none';
+      draw();
+      if (state.drag && !animating) loop();
+    }
+    if (!touchG.moved) return;
+    if (ev.cancelable) ev.preventDefault();
+    if (state.mode === '3d'){
+      state.r3.yaw = touchG.yaw + dx * 0.008;
+      state.r3.pitch = Math.max(-1.35, Math.min(1.35, touchG.pitch - dy * 0.008));
+      draw();
+    } else if (state.drag){
+      const n = state.nodes.get(state.drag.id);
+      if (n){
+        const w = toWorld(mx, my);
+        state.drag.tx = w.x + state.drag.offX;
+        state.drag.ty = w.y + state.drag.offY;
+        n.vx = n.vy = 0;
+        if (!animating) loop();
+      }
+    } else if (state.panning){
+      state.view.x = touchG.ox + dx;
+      state.view.y = touchG.oy + dy;
+      draw();
+    }
+    return;
+  }
   if (!lp) return;
   const t = ev.touches[0];
   if (!t) { lpCancel(); return; }
-  // 手指一动就是拖图/缩放，不能当成"长按"
+  // 手指一动就是拖图/缩放/拖动节点，不能当成"长按"
   if (Math.hypot(t.clientX - lp.x, t.clientY - lp.y) > LP_SLOP) lpCancel();
 }, { passive: false });
 
@@ -3057,17 +3247,54 @@ cv.addEventListener('touchend', ev=>{
   if (state.pinch && ev.touches.length < 2){
     state.pinch = null;
     state.pinchAt = Date.now();
+    state.touchAt = Date.now();
+    return;
   }
+  if (touchG){
+    const tg = touchG;
+    touchCancelG();
+    document.getElementById('tip').style.display = 'none';
+    if (state.drag){
+      const moved = state.drag.moved;
+      const id = state.drag.id;
+      state.drag = null;
+      if (moved){
+        simLeft = Math.max(simLeft, 24);
+        if (!animating) loop();
+      } else if (!tg.held && id != null){
+        selectNode(id);
+      }
+    } else if (state.panning){
+      state.panning = null;
+    } else if (!tg.moved && !tg.held && tg.id != null){
+      selectNode(tg.id);
+    }
+    // 触摸结束后清掉悬停高亮与提示（触屏没有 mouseleave，不能让它粘在屏幕上）
+    if (state.hover){ state.hover = null; }
+    state.touchAt = Date.now();
+    draw();
+    return;
+  }
+  state.touchAt = Date.now();
+  if (state.pinch){ state.pinch = null; state.pinchAt = Date.now(); }
 }, { passive: false });
 cv.addEventListener('touchcancel', ev=>{
   lpCancel();
+  touchCancelG();
+  state.drag = null;
+  state.panning = null;
   if (state.pinch){
     state.pinch = null;
     state.pinchAt = Date.now();
   }
+  if (state.hover) state.hover = null;
+  document.getElementById('tip').style.display = 'none';
+  state.touchAt = Date.now();
+  draw();
 }, { passive: false });
 // Safari 的非标准手势事件也拦掉，避免页面整体缩放
 cv.addEventListener('gesturestart', ev=>ev.preventDefault(), { passive: false });
+cv.addEventListener('gesturechange', ev=>ev.preventDefault(), { passive: false });
 
 addEventListener('mouseup', ev=>{
   // 长按已经拨出去了：拦掉浏览器补发的合成 mouseup，别顺手选中/展开节点
@@ -3078,7 +3305,7 @@ addEventListener('mouseup', ev=>{
     cv.style.cursor = 'grab';
     return;
   }
-  if (state.pinch || Date.now() - (state.pinchAt || 0) < 600){
+  if (state.pinch || Date.now() - (state.pinchAt || 0) < 600 || Date.now() - (state.touchAt || 0) < 700){
     state.drag = null;
     state.panning = null;
     cv.style.cursor = 'grab';
@@ -3486,7 +3713,7 @@ addEventListener('blur', closeCtx);
 // macOS 的 Ctrl+单击等于右键，会被系统菜单吃掉：这里统一拦掉，改成自己的菜单
 cv.addEventListener('contextmenu', ev=>{
   ev.preventDefault();
-  if (state.pinch || Date.now() - (state.pinchAt || 0) < 600) return;
+  if (state.pinch || Date.now() - (state.pinchAt || 0) < 600 || Date.now() - (state.touchAt || 0) < 700) return;
   const r = cv.getBoundingClientRect();
   const n = pick(ev.clientX - r.left, ev.clientY - r.top);
   // 手机上长按：安卓会先甩一个 contextmenu 过来，此时要的是"拨打"，不是右键菜单
@@ -4051,8 +4278,11 @@ function openInfo(open, pin){
   pop.hidden = !show;
   btn.classList.toggle('on', !!state.infoPinned);
 }
-document.getElementById('iwrap').addEventListener('mouseenter', () => openInfo(true));
-document.getElementById('iwrap').addEventListener('mouseleave', () => openInfo(false));
+// 触屏没有悬停：不绑 mouseenter/leave，统一走点击开合，避免点一下后弹层粘住
+if (!COARSE){
+  document.getElementById('iwrap').addEventListener('mouseenter', () => openInfo(true));
+  document.getElementById('iwrap').addEventListener('mouseleave', () => openInfo(false));
+}
 document.getElementById('iBtn').addEventListener('click', ev => {
   ev.stopPropagation();
   openInfo(!state.infoPinned, !state.infoPinned);
@@ -4108,9 +4338,9 @@ async function startApp(){
   document.getElementById('kindsX').onclick = ()=> openKinds(false);
   loadFilterPrefs();
   renderFilter();
-  // 悬停展开；点击钉住/取消钉住（保留原有点击交互）
+  // 悬停展开只在有鼠标的设备上启用；触屏统一点按钮开合，避免粘滞
   const fWrap = document.getElementById('filterWrap');
-  if (fWrap){
+  if (fWrap && !COARSE){
     fWrap.addEventListener('mouseenter', filterHoverIn);
     fWrap.addEventListener('mouseleave', filterHoverOut);
   }
