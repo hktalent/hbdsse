@@ -460,7 +460,7 @@ fn supported(p: &Path) -> bool {
         Some(e) => matches!(
             e.as_str(),
             "txt" | "csv" | "tsv" | "psv" | "dsv" | "dat" | "sql" | "xls" | "xlsx" | "xlsm"
-                | "xlsb" | "ods" | "log" | "lst" | "data"
+                | "xlsb" | "ods" | "log" | "lst" | "data" | "vcf" | "vcard"
         ),
     }
 }
@@ -611,6 +611,59 @@ fn parse_file(
         done: off >= task.size,
     };
     let stop = |limit: &Arc<AtomicU64>| limit_on && limit.load(Ordering::Relaxed) == 0;
+
+    // vCard / VCF：整文件流式解析（记录跨行，不能按字节切）
+    let is_vcf = fmt == Format::Vcf
+        || (fmt == Format::Auto
+            && (crate::parse::vcf::ext_is_vcf(path) || crate::parse::vcf::head_is_vcf(path)));
+    if is_vcf {
+        let mut reader = BufReader::with_capacity(4 << 20, f);
+        let mut vp = crate::parse::vcf::VcfParser::new();
+        let mut raw: Vec<u8> = Vec::new();
+        let mut ln: u32 = 0;
+        loop {
+            raw.clear();
+            let n = match reader.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => {
+                    errs += 1;
+                    break;
+                }
+            };
+            consumed += n as u64;
+            ln += 1;
+            let s = decode_bytes(&raw);
+            {
+                let mut push = |r: RawRow| {
+                    rows += 1;
+                    batch.push(r);
+                };
+                vp.feed_line(&s, ln, &mut push);
+            }
+            if batch.len() >= 4096 {
+                send(&mut batch);
+                if stop(limit) {
+                    break;
+                }
+            }
+        }
+        {
+            let mut push = |r: RawRow| {
+                rows += 1;
+                batch.push(r);
+            };
+            vp.finish(&mut push);
+        }
+        send(&mut batch);
+        let done = consumed >= task.size;
+        let _ = tx.send(Msg::Done {
+            key,
+            ck: ck(if done { task.size } else { consumed }, rows),
+            errs,
+        });
+        return;
+    }
 
     match fmt {
         Format::Sql => {

@@ -796,6 +796,8 @@ enum Plan {
     Labeled,
     Delimited(u8, Vec<crate::parse::Field>),
     Regex(String),
+    /// vCard 多行记录：必须整文件按卡片流着读，不能按字节切段
+    Vcf,
     /// 没有可用布局：整段丢弃（不猜）
     None,
 }
@@ -846,8 +848,18 @@ fn plan_from_sample(
     if format == Format::Labeled {
         return Ok(Plan::Labeled);
     }
+    if format == Format::Vcf {
+        return Ok(Plan::Vcf);
+    }
     if sample.is_empty() {
         return Ok(Plan::None);
+    }
+    // vCard：文件头几行里有 BEGIN:VCARD 就按 VCF 走（优先级高于标签式/分隔符）；
+    // 显式指定的其它格式（csv/sql/regex）不抢
+    if format == Format::Auto
+        && sample.iter().take(8).any(|l| crate::parse::vcf::is_vcf_start(l))
+    {
+        return Ok(Plan::Vcf);
     }
     if format != Format::Delimited
         && crate::parse::count_rows_labeled(sample) > crate::parse::count_rows_delimited(sample)
@@ -953,13 +965,26 @@ pub fn precheck(
         .map(|e| e.eq_ignore_ascii_case("sql"))
         .unwrap_or(false);
     let fmt = if format == Format::Auto && is_sql { Format::Sql } else { format };
+    // .vcf / .vcard 扩展名直接按 VCF 预检（不依赖内容首行）
+    let eff_fmt = if fmt == Format::Auto && crate::parse::vcf::ext_is_vcf(path) {
+        Format::Vcf
+    } else {
+        fmt
+    };
 
     // 先看 500 KB。解析不出数据时，只有「看起来还有下文」才继续往下读：
     //   .sql：dump 开头常是几百 KB 注释/建表语句，数据在 INSERT 里 —— 最多读到 32 MB
+    //   vcf：首张卡片可能被超长 PHOTO（base64 折行）撑得很大 —— 最多读到 16 MB
     //   文本：头里出现了姓名/身份证/电话/地址等字眼（说明是带前言的导出文件）—— 最多 4 MB
     // 真正的垃圾文件（日志、说明、空表脚本）不会触发续读，代价就停在 500 KB。
     let mut budget = HEAD_BYTES.min(len).max(1);
-    let max_budget = if fmt == Format::Sql { 32 << 20 } else { 4 << 20 };
+    let max_budget = if fmt == Format::Sql {
+        32 << 20
+    } else if eff_fmt == Format::Vcf {
+        16 << 20
+    } else {
+        4 << 20
+    };
     loop {
         let head = read_head(path, budget)?;
         if head.is_empty() {
@@ -996,21 +1021,31 @@ pub fn precheck(
                     .take(3000)
                     .map(|l| l.to_string())
                     .collect();
-                let plan = plan_from_sample(&sample, fmt, pattern)?;
-                if !matches!(plan, Plan::None) {
-                    let re = match &plan {
-                        Plan::Regex(p) => Some(crate::parse::regexp::RegexParser::new(p)?),
-                        _ => None,
-                    };
-                    let mut dp = match &plan {
-                        Plan::Delimited(d, cols) => {
-                            crate::parse::delimited::DelimParser::from_layout(*d, cols.clone())
+                let plan = plan_from_sample(&sample, eff_fmt, pattern)?;
+                match &plan {
+                    Plan::None => {}
+                    Plan::Vcf => {
+                        let mut vp = crate::parse::vcf::VcfParser::new();
+                        for (i, l) in sample.iter().enumerate() {
+                            vp.feed_line(l, i as u32 + 1, &mut push);
                         }
-                        _ => crate::parse::delimited::DelimParser::new(None),
-                    };
-                    let ul = matches!(plan, Plan::Labeled);
-                    for l in &sample {
-                        handle(l, ul, &re, &mut dp, &mut push);
+                        vp.finish(&mut push);
+                    }
+                    _ => {
+                        let re = match &plan {
+                            Plan::Regex(p) => Some(crate::parse::regexp::RegexParser::new(p)?),
+                            _ => None,
+                        };
+                        let mut dp = match &plan {
+                            Plan::Delimited(d, cols) => {
+                                crate::parse::delimited::DelimParser::from_layout(*d, cols.clone())
+                            }
+                            _ => crate::parse::delimited::DelimParser::new(None),
+                        };
+                        let ul = matches!(plan, Plan::Labeled);
+                        for l in &sample {
+                            handle(l, ul, &re, &mut dp, &mut push);
+                        }
                     }
                 }
             }
@@ -1034,6 +1069,11 @@ pub fn precheck(
                 || low.contains("create table")
                 || low.contains("lock tables")
                 || low.starts_with("--")
+        } else if eff_fmt == Format::Vcf
+            || String::from_utf8_lossy(&head).to_ascii_lowercase().contains("begin:vcard")
+        {
+            // VCF：前 500KB 可能全被第一张卡的 PHOTO base64 占满，继续读
+            true
         } else {
             has_pii_keyword(&head)
         };
@@ -1080,7 +1120,8 @@ fn rows_of_range(
         Plan::Delimited(d, cols) => crate::parse::delimited::DelimParser::from_layout(*d, cols.clone()),
         _ => crate::parse::delimited::DelimParser::new(None),
     };
-    if matches!(plan, Plan::None) {
+    if matches!(plan, Plan::None | Plan::Vcf) {
+        // VCF 是整文件解析（build_jobs 不会把它切段），这里兜底：不按行硬切
         return Ok(0);
     }
     let mut rows = 0usize;
@@ -1186,6 +1227,69 @@ fn rows_of(
     let fmt = if format == Format::Auto && is_sql { Format::Sql } else { format };
 
     let file = File::open(path).with_context(|| format!("打开失败 {}", path.display()))?;
+
+    // vCard / VCF：整文件按 BEGIN:VCARD…END:VCARD 流式解析（不能按字节切块）
+    let is_vcf = fmt == Format::Vcf
+        || (fmt == Format::Auto
+            && (crate::parse::vcf::ext_is_vcf(path) || crate::parse::vcf::head_is_vcf(path)));
+    if is_vcf {
+        let mut vp = crate::parse::vcf::VcfParser::new();
+        let mut reader = BufReader::with_capacity(4 << 20, file);
+        let mut buf = vec![0u8; 1 << 20];
+        let mut rest: Vec<u8> = Vec::new();
+        let mut ln: u32 = 0;
+        let push_row = |r: RawRow, out: &mut Vec<Ent>, rows: &mut usize| {
+            if r.ents.len() < 2 {
+                return;
+            }
+            let rec = *rows as u32;
+            *rows += 1;
+            let meta = r.line as u64;
+            for e in &r.ents {
+                out.push(Ent {
+                    kind: e.kind as u8,
+                    rec,
+                    flags: e.flags,
+                    meta,
+                    key: e.key.clone().into_boxed_str(),
+                });
+            }
+        };
+        loop {
+            let n = reader.read(&mut buf)?;
+            let done = n == 0;
+            if n > 0 {
+                rest.extend_from_slice(&buf[..n]);
+            }
+            let mut from = 0usize;
+            while let Some(p) = rest[from..].iter().position(|b| *b == b'\n') {
+                let mut end = from + p;
+                if end > from && rest[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                let s = decode_bytes(&rest[from..end]);
+                ln += 1;
+                vp.feed_line(&s, ln, &mut |r| push_row(r, out, &mut rows));
+                from += p + 1;
+            }
+            if n > 0 {
+                if let Some(f) = on_bytes {
+                    f(n as u64);
+                }
+            }
+            if done {
+                if from < rest.len() {
+                    let s = decode_bytes(&rest[from..]);
+                    ln += 1;
+                    vp.feed_line(&s, ln, &mut |r| push_row(r, out, &mut rows));
+                }
+                break;
+            }
+            rest.drain(..from);
+        }
+        vp.finish(&mut |r| push_row(r, out, &mut rows));
+        return Ok(rows);
+    }
 
     if fmt == Format::Sql {
         let mut reader = BufReader::with_capacity(8 << 20, file);
@@ -1435,10 +1539,11 @@ fn build_jobs(files: &[PathBuf], sizes: &[u64], threads: usize, opts: &BuildOpts
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("sql"))
             .unwrap_or(false);
-        // 表格和 SQL dump 不能按字节切（一个语句/一个工作簿是一个整体），整文件交给一个线程
-        let splittable =
-            threads > 1 && size > 2 * TASK_BYTES && !crate::parse::sheet::is_sheet(path) && !ext_sql;
-        if splittable {
+        // 表格、SQL dump、VCF 不能按字节切：
+        // 一个语句 / 一个工作簿 / 一张 vCard（BEGIN…END 可能跨任意行，还被 PHOTO 折行撑大）是整体
+        let ext_vcf = crate::parse::vcf::ext_is_vcf(path);
+        let hard_whole = crate::parse::sheet::is_sheet(path) || ext_sql || ext_vcf;
+        if threads > 1 && size > 2 * TASK_BYTES && !hard_whole {
             let plan = match plan_for_file(path, opts.format, &opts.pattern) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1446,6 +1551,19 @@ fn build_jobs(files: &[PathBuf], sizes: &[u64], threads: usize, opts: &BuildOpts
                     continue;
                 }
             };
+            if matches!(plan, Plan::Vcf) {
+                // 内容嗅探发现是 vCard（哪怕扩展名不是 .vcf）：同样整文件解析，不能切块
+                jobs.push(Job {
+                    ord: jobs.len(),
+                    file: fi,
+                    path: path.clone(),
+                    start: 0,
+                    end: size,
+                    whole: true,
+                    plan: None,
+                });
+                continue;
+            }
             let mut s0 = 0u64;
             while s0 < size {
                 let e0 = (s0 + TASK_BYTES).min(size);
@@ -4298,6 +4416,52 @@ mod tests {
         let v = precheck(&navicat, Format::Auto, &None).unwrap();
         assert!(v.usable, "Navicat dump 应可解析：{}", v.why);
         assert_eq!(v.rows, 1);
+    }
+
+    #[test]
+    fn vcf_auto_detected_and_never_byte_split() {
+        use crate::parse::Format;
+        let d = tmp("vcf");
+        let p = d.join("contacts.vcf");
+        let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nN:;赵六;;;\r\nFN:赵六\r\nTEL:13800001111\r\nADR:;;示例路1号;成都市;四川省;610000;China\r\nEND:VCARD\r\n";
+        fs::write(&p, vcf).unwrap();
+        let v = precheck(&p, Format::Auto, &None).unwrap();
+        assert!(v.usable, "VCF 预检应可用：{}", v.why);
+        assert!(v.rows >= 1);
+        let mut ents: Vec<Ent> = Vec::new();
+        let n = rows_of(&p, Format::Auto, &None, &mut ents, None).unwrap();
+        assert_eq!(n, 1);
+        assert!(ents.iter().any(|e| e.kind == 0 && &*e.key == "赵六"), "{:?}", ents.iter().map(|e| (e.kind, &*e.key)).collect::<Vec<_>>());
+        assert!(ents.iter().any(|e| e.kind == 1 && &*e.key == "13800001111"));
+        assert!(ents.iter().any(|e| e.kind == 3 && e.key.contains("四川省")));
+
+        // 大 VCF 不能被按字节切段：用假造的大小（64MB）验证 build_jobs 只生成一个 whole job
+        let plan = plan_for_file(&p, Format::Auto, &None).unwrap();
+        assert!(matches!(plan, Plan::Vcf), "应识别为 VCF");
+        let opts = BuildOpts {
+            dir: std::path::PathBuf::from("/tmp/pg-vcf-test"),
+            inputs: vec![p.clone()],
+            format: Format::Auto,
+            pattern: None,
+            chunk: 0,
+            threads: 8,
+            stage: crate::stage::StageMode::Off,
+            stage_dir: None,
+            precheck: false,
+            job_cache: false,
+            job_cache_gb: 0.0,
+            mem_gb: 0.0,
+            rescan: false,
+            ref_run_rows: 0,
+            orig: false,
+            strict: false,
+            copy_threads: 1,
+            phone_segments: false,
+            redo: Vec::new(),
+        };
+        let (jobs, _bytes) = build_jobs(&[p], &[64 << 20], 8, &opts);
+        assert_eq!(jobs.len(), 1, "VCF 必须整文件解析，不能被切段");
+        assert!(jobs[0].whole, "VCF job 必须是 whole");
     }
 
     #[test]

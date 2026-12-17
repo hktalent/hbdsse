@@ -498,7 +498,7 @@ fn main() -> Result<()> {
                 for p in &input {
                     eprintln!("     {}", p.display());
                 }
-                eprintln!("   收的后缀：txt csv tsv psv dsv dat log lst data sql xls xlsx xlsm xlsb ods，以及无扩展名文件。");
+                eprintln!("   收的后缀：txt csv tsv psv dsv dat log lst data sql vcf vcard xls xlsx xlsm xlsb ods，以及无扩展名文件。");
                 eprintln!("   先跑一次诊断：pii-graph scan --input <路径>");
                 eprintln!("   数据库没有被动过：{}", db.display());
                 return Ok(());
@@ -1574,7 +1574,7 @@ fn coverage(db: &std::path::Path, against: &[PathBuf], top: usize) -> Result<()>
 }
 
 fn walk_files(dir: &std::path::Path, out: &mut Vec<(PathBuf, u64)>) -> Result<()> {
-    const EXT: [&str; 8] = ["txt", "sql", "csv", "tsv", "xls", "xlsx", "xlsm", "xlsb"];
+    const EXT: [&str; 10] = ["txt", "sql", "csv", "tsv", "vcf", "vcard", "xls", "xlsx", "xlsm", "xlsb"];
     let t0 = std::time::Instant::now();
     let mut last = std::time::Instant::now();
     let mut stack = vec![dir.to_path_buf()];

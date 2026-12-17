@@ -17,6 +17,7 @@ pub mod labeled;
 pub mod regexp;
 pub mod sql;
 pub mod sheet;
+pub mod vcf;
 
 use crate::model::{Entity, Kind, RawRow, FLAG_AGENT, FLAG_FAMILY, FLAG_ID_BAD};
 use crate::normalize::*;
@@ -42,6 +43,8 @@ pub enum Format {
     Delimited,
     Sql,
     Regex,
+    /// vCard / VCF 联系人文件（BEGIN:VCARD…END:VCARD 多行记录）
+    Vcf,
 }
 
 impl Format {
@@ -51,6 +54,7 @@ impl Format {
             "csv" | "tsv" | "psv" | "delimited" | "dsv" => Format::Delimited,
             "sql" => Format::Sql,
             "regex" | "re" => Format::Regex,
+            "vcf" | "vcard" => Format::Vcf,
             _ => Format::Auto,
         }
     }
