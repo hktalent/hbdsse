@@ -2160,11 +2160,17 @@ function fmt(n){
 }
 
 /* ---------- 数据合并 ---------- */
-/* 同一实体在不同段 / 不同展开层级可能拿到不同节点 ID（例如同一身份证同时存在于多个段）。
-   界面以「类型 + 文本」认定身份；姓名与经办人同名也视为同一人（沿用原有种子去重规则）。 */
+/* 同一实体在不同段 / 不同展开层级 / 不同字段类型下可能拿到不同节点 ID。
+   界面统一按「节点文本」认定身份：只要数据相同就认为是同一个节点（不再区分类型），
+   避免同一个身份证号、同名/同址等重复显示成多个节点。 */
+function normNodeLabel(label){
+  let s = String(label == null ? '' : label).normalize('NFKC').replace(/\s+/g, ' ').trim();
+  // 身份证末位大小写 x / X 视为同一个值
+  if (/^\d{17}[\dxX]$/.test(s)) s = s.slice(0, 17) + 'X';
+  return s;
+}
 function nodeKey(n){
-  const kind = n.kind === 'agent' ? 'name' : n.kind;
-  return kind + '\u0000' + (n.label || '');
+  return normNodeLabel(n && n.label);
 }
 function canonicalIdFor(kind, label, fallback){
   const k = nodeKey({kind, label});
