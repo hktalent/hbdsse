@@ -448,13 +448,30 @@ pub fn search_id(
         };
         ok_pat && idm.map_or(true, |m| m.allows_id(s))
     };
-    let rows = store.scan_matching(Kind::IdCard, lit_prefix.as_deref(), limit, &matcher)?;
-    let mut out = Vec::with_capacity(rows.len());
+    // 候选多取一些：没有手机号关联的身份证会被剔除，留下的才计数到 limit
+    let fetch = limit.saturating_mul(4).min(400).max(limit);
+    let rows = store.scan_matching(Kind::IdCard, lit_prefix.as_deref(), fetch, &matcher)?;
+    let mut out = Vec::with_capacity(limit.min(rows.len()));
     for (id, rec) in rows {
+        if out.len() >= limit {
+            break;
+        }
         let (deg, capped) = store.deg_of(id, 500)?;
+        // 没有手机号关联的身份证不输出到前端
+        if deg[Kind::Phone as usize] == 0 || !has_mobile_phone(store, id)? {
+            continue;
+        }
         out.push(NodeView::new_with_deg(id, &rec, 0, deg, capped).as_match(match_kind));
     }
     Ok(out)
+}
+
+/// 身份证是否关联了手机号（只认 11 位、1[3-9] 开头的手机号；座机不算）
+fn has_mobile_phone(store: &dyn GraphStore, id: u64) -> Result<bool> {
+    let (groups, _) = store.neighbors_grouped(id, 200, 4_000)?;
+    Ok(groups.get(&(Kind::Phone as u8)).map_or(false, |list| {
+        list.iter().any(|n| crate::normalize::mobile_strict_ok(&n.value))
+    }))
 }
 
 /* ---------- 年龄 → 出生日期正则 ---------- */
@@ -938,8 +955,16 @@ mod idq {
             }
             Ok(out)
         }
-        fn deg_of(&self, _id: u64, _cap: usize) -> Result<([u32; 6], bool)> {
-            Ok(([0; 6], false))
+        fn deg_of(&self, id: u64, _cap: usize) -> Result<([u32; 6], bool)> {
+            let mut deg = [0u32; 6];
+            if let Some(list) = self.neigh.get(&id) {
+                for nb in list {
+                    if (nb.kind as usize) < 6 {
+                        deg[nb.kind as usize] = deg[nb.kind as usize].saturating_add(1);
+                    }
+                }
+            }
+            Ok((deg, false))
         }
         fn neighbors_grouped(
             &self,
@@ -974,9 +999,24 @@ mod idq {
         let male = "510524199001010014";
         let female = "510524199001010024";
         let female2 = "510181199001010024";
-        let store = MockStore::new(vec![(1, male), (2, female), (3, female2)]);
+        let no_phone = "510524199001010034";
+        let mut store = MockStore::new(vec![(1, male), (2, female), (3, female2), (4, no_phone)]);
+        let mk_phone = |id: u64, v: &str| Neighbor {
+            id,
+            kind: Kind::Phone as u8,
+            value: v.to_string(),
+            hits: 1,
+            deg: 1,
+            deg_by_kind: [0; 6],
+            capped: false,
+            weight: 1,
+            flags: 0,
+        };
+        for (id, phone) in [(1, "13800000001"), (2, "13800000002"), (3, "13800000003")] {
+            store.neigh.insert(id, vec![mk_phone(id + 100, phone)]);
+        }
 
-        // 6 位前缀 + 性别筛选：只留 510524 的女性
+        // 6 位前缀 + 性别筛选：只留 510524 的女性，且必须关联手机号
         let m = IdMatcher::compile(IdFilter::parse(Some("female"), None, None, None)).unwrap();
         let got = search_id(&store, "510524", Some(&m), 50).unwrap();
         assert_eq!(got.len(), 1);
@@ -989,9 +1029,10 @@ mod idq {
         assert_eq!(got[0].label, female);
         assert_eq!(got[0].match_, MATCH_REGEX);
 
-        // 正则 ^51... + 女性，不带筛选时匹配两个女性
+        // 正则 ^51... 匹配 4 个，但其中 1 个没有手机号关联，后台直接剔除
         let got = search_id(&store, "^51\\d{16}$", None, 50).unwrap();
         assert_eq!(got.len(), 3);
+        assert!(got.iter().all(|n| n.label != no_phone));
 
         // 非法正则要返回错误而不是 panic
         assert!(search_id(&store, "^510524[", None, 50).is_err());
