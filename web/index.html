@@ -849,6 +849,7 @@ const state = {
   pinch: null,        // 触屏双指缩放：{d, mx, my, k, wx, wy, zoom}
   pinchAt: 0,         // 双指手势结束时刻：吞掉随后浏览器补发的合成鼠标事件
   touchAt: 0,         // 单指触摸手势结束时刻：同样吞掉合成鼠标事件
+  lpCtxAt: 0,         // 移动端长按弹出右键菜单的时刻：避免浏览器再甩一个 contextmenu 重复弹
   hover: null,
   // 三维球形视图：mode='3d' 时用球面坐标；yaw/pitch 是旋转角，zoom 是滚轮缩放
   mode: '2d',
@@ -3147,6 +3148,17 @@ cv.addEventListener('touchstart', ev=>{
       touchG.held = true;             // 按住不放＝悬停预览，松手不触发点击
       try { if (navigator.vibrate) navigator.vibrate(8); } catch(e){}
     }, 420);
+  } else {
+    // 长按空白区域：弹出与桌面右键相同的菜单（自动布局 / 适配 / 保存图）
+    touchG.holdTimer = setTimeout(()=>{
+      if (!touchG || touchG.moved) return;
+      if (!ctxEl.hidden) return;
+      touchG.held = true;
+      touchG.menuOpened = true;
+      state.lpCtxAt = Date.now();
+      try { if (navigator.vibrate) navigator.vibrate(8); } catch(e){}
+      openCtx(touchG.sx, touchG.sy, null);
+    }, 520);
   }
   if (n && n.kind === 'phone' && telOf(n.label)){
     lp = { x: t.clientX, y: t.clientY, id: n.id, fired: false, timer: 0 };
@@ -3186,6 +3198,7 @@ cv.addEventListener('touchmove', ev=>{
     return;
   }
   if (touchG){
+    if (touchG.menuOpened){ if (ev.cancelable) ev.preventDefault(); return; }
     const t = ev.touches[0];
     if (!t) return;
     const r = cv.getBoundingClientRect();
@@ -3705,8 +3718,13 @@ ctxEl.addEventListener('click', ev=>{
 });
 
 addEventListener('mousedown', ev=>{
+  // 触摸抬起后浏览器补发的合成 mousedown 不能把长按弹出的触摸菜单关掉
+  if (Date.now() - (state.touchAt || 0) < 700) return;
   if (!ctxEl.hidden && !ctxEl.contains(ev.target)) closeCtx();
 }, true);
+addEventListener('touchstart', ev=>{
+  if (!ctxEl.hidden && !ctxEl.contains(ev.target)) closeCtx();
+}, {capture:true, passive:true});
 addEventListener('wheel', ()=>{ if (!ctxEl.hidden) closeCtx(); }, {passive:true});
 addEventListener('blur', closeCtx);
 
@@ -3714,6 +3732,7 @@ addEventListener('blur', closeCtx);
 cv.addEventListener('contextmenu', ev=>{
   ev.preventDefault();
   if (state.pinch || Date.now() - (state.pinchAt || 0) < 600 || Date.now() - (state.touchAt || 0) < 700) return;
+  if (Date.now() - (state.lpCtxAt || 0) < 900) return;   // 自己的长按菜单已经弹过，别重复弹
   const r = cv.getBoundingClientRect();
   const n = pick(ev.clientX - r.left, ev.clientY - r.top);
   // 手机上长按：安卓会先甩一个 contextmenu 过来，此时要的是"拨打"，不是右键菜单
@@ -3727,6 +3746,7 @@ cv.addEventListener('contextmenu', ev=>{
     }
     return;
   }
+  if (COARSE) state.lpCtxAt = Date.now();
   openCtx(ev.clientX, ev.clientY, n);
 });
 
