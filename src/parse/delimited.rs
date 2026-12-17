@@ -275,7 +275,15 @@ fn looks_like_phone(v: &str) -> bool {
     let t = norm_text(v);
     let d = t.chars().filter(|c| c.is_ascii_digit()).count();
     let other: usize = t.chars().filter(|c| !c.is_ascii_digit() && !matches!(c, '-' | '+' | ' ')).count();
-    other == 0 && (7..=12).contains(&d) && !t.starts_with('0') || (11..=13).contains(&d) && t.starts_with('0')
+    if other != 0 {
+        return false;
+    }
+    // 8 位日期（19900101 / 20320825）会让整列被判成「电话列」，
+    // 于是每一行都把出生日期当成号码入库 —— 千万级的假电话节点就是这么来的
+    if crate::normalize::date_like8(&t) {
+        return false;
+    }
+    (7..=12).contains(&d) && !t.starts_with('0') || (11..=13).contains(&d) && t.starts_with('0')
 }
 
 fn addr_kw(v: &str) -> usize {
@@ -495,6 +503,21 @@ mod tests {
         assert_ne!(cols[1], Field::Name, "单位列不能判成姓名");
         assert_ne!(cols[1], Field::Family);
         assert_eq!(cols[2], Field::Phone);
+    }
+
+    #[test]
+    fn date_column_is_not_a_phone_column() {
+        // 一列出生日期不能让整列被判成电话列，否则每行都会产出一个假号码
+        assert!(!looks_like_phone("19900101"));
+        assert!(!looks_like_phone("20320825"));
+        assert!(looks_like_phone("13900000001"));
+        assert!(looks_like_phone("028-86661234"));
+        let rows: Vec<Vec<String>> = vec![
+            vec!["赵六".into(), "19900101".into(), "510104199001011230".into()],
+            vec!["钱七".into(), "19920315".into(), "510104199203151234".into()],
+        ];
+        let cols = vote_columns(&rows);
+        assert_ne!(cols[1], Field::Phone, "日期列被判成了电话列");
     }
 
     #[test]

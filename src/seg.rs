@@ -636,6 +636,9 @@ pub struct BuildOpts {
     /// 号段收紧（默认关）：开了才按"已分配号段表"丢 154/164/194 这类预留号段的号码。
     /// 默认只做结构判定，因为号段一直在增（2026-01 广电 1610），表会过期
     pub phone_segments: bool,
+    /// 强制重导：路径里含任一子串的文件即使已经入库也再导一遍（落进新段）。
+    /// 用来修旧解析规则落的库——不必 --reset 重跑 800 GB
+    pub redo: Vec<String>,
 }
 
 pub struct BuildStats {
@@ -1770,8 +1773,18 @@ pub fn plan_batches(
     let mut items: Vec<(PathBuf, u64)> = Vec::with_capacity(all.len());
     let mut changed: Vec<PathBuf> = Vec::new();
     let mut skipped = 0usize;
+    let mut redone = 0usize;
     for p in all {
         let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        // --redo：路径命中就无视判重，再导一遍（结果落进新段，旧段不动）
+        if !opts.redo.is_empty() {
+            let s = p.to_string_lossy();
+            if opts.redo.iter().any(|k| !k.is_empty() && s.contains(k.as_str())) {
+                redone += 1;
+                items.push((p, sz));
+                continue;
+            }
+        }
         if let Some(was) = done.get(&path_fp(&p)) {
             skipped += 1;
             // 只记了名字的老段（was=None）判断不了，跳过但不算"改过"
@@ -1784,8 +1797,14 @@ pub fn plan_batches(
         }
         items.push((p, sz));
     }
+    if redone > 0 {
+        eprintln!(
+            "  --redo 命中 {} 个文件：按当前解析规则重导（新段与旧段并存，查询取并集）",
+            redone
+        );
+    }
     if skipped > 0 {
-        eprintln!("  已入库跳过 {} 个文件（要重导加 --reset）", skipped);
+        eprintln!("  已入库跳过 {} 个文件（要重导加 --reset 或 --redo <路径子串>）", skipped);
     }
     if !changed.is_empty() {
         eprintln!(
@@ -4284,6 +4303,7 @@ mod tests {
             strict: true,
             copy_threads: 4,
             phone_segments: false,
+            redo: Vec::new(),
         };
         assert_eq!(plan_cache_key(&base(8), 8), plan_cache_key(&base(12), 12));
         assert_ne!(plan_cache_key(&base(1), 1), plan_cache_key(&base(8), 8));
@@ -4348,6 +4368,7 @@ mod tests {
             strict: true,
             copy_threads: 4,
             phone_segments: false,
+            redo: Vec::new(),
         })
         .unwrap();
         // 行本身不删（姓名、地址还是真的），只把非法的字段丢掉
@@ -4386,6 +4407,7 @@ mod tests {
             strict: true,
             copy_threads: 2,
             phone_segments: true,
+            redo: Vec::new(),
         })
         .unwrap();
         let seg2 = SegDb::open(&db2).unwrap();
@@ -4450,6 +4472,7 @@ mod tests {
             strict: false,
             copy_threads: 1,
             phone_segments: false,
+            redo: Vec::new(),
         })
         .unwrap();
         SegDb::open(&db).unwrap()
@@ -4522,6 +4545,7 @@ mod tests {
             strict: false,
             copy_threads: 1,
             phone_segments: false,
+            redo: Vec::new(),
         })
         .unwrap();
         assert_eq!(st.records, 2600);

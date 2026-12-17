@@ -153,6 +153,22 @@ pub fn landline_ok(d: &str) -> bool {
 /// 电话归一化：统一成「纯数字」形态
 /// - 手机：11 位，1 开头
 /// - 座机：0 开头带区号（10~12 位）；或 7~8 位无区号
+/// 8 位数字长得像「YYYYMMDD」（年份限定 1900–2099，月日给得出来）。
+/// 用途：分辨「8 位裸数字是座机还是日期」。日期一律不当电话——
+/// 否则 `20050428` / `20320825` 这种日期会变成几百万条边的假号码节点，
+/// 把毫无关系的人连成一片。
+pub fn date_like8(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 8 || !b.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let y: u32 = s[0..4].parse().unwrap_or(0);
+    let m: u32 = s[4..6].parse().unwrap_or(0);
+    let d: u32 = s[6..8].parse().unwrap_or(0);
+    // 9999 是导出系统里的"永不过期"哨兵值（99991231），同样是日期不是电话
+    ((1900..=2099).contains(&y) || y == 9999) && (1..=12).contains(&m) && (1..=31).contains(&d)
+}
+
 pub fn norm_phone(s: &str) -> Option<(String, bool)> {
     let t = norm_text(s);
     if numeric_artifact(&t) {
@@ -176,6 +192,11 @@ pub fn norm_phone(s: &str) -> Option<(String, bool)> {
         }
     }
     if (7..=8).contains(&digits.len()) {
+        // 8 位日期不是座机：出生日期、办证日期天天出现在表格里，
+        // 认成号码会造出「20050428」「99991231」这种几百万条边的假电话节点
+        if date_like8(&digits) {
+            return None;
+        }
         // 未带区号的座机：不能是 0000000 / 8888888 这种同位数
         let first = digits.as_bytes()[0];
         if !digits.bytes().all(|c| c == first) {
@@ -543,6 +564,22 @@ mod tests {
         assert!(mobile_segment_ok("16100000001"), "1610 已批给广电");
         assert!(!mobile_segment_ok("15400000001"), "154 尚未分配");
         assert!(!mobile_segment_ok("19400000001"), "194 尚未分配");
+    }
+
+    #[test]
+    fn dates_are_not_phones() {
+        // 8 位日期是表格里最常见的噪声（出生日期 / 办证日期 / 业务日期），
+        // 当成电话会造出千万级的假号码节点
+        for d in ["20050428", "20320825", "19900101", "99991231", "20181205"] {
+            assert!(date_like8(d), "{d} 应该认出是日期形态");
+            assert!(norm_phone(d).is_none(), "{d} 被当成电话了");
+        }
+        // 真座机照旧：8 位不带区号、7 位、带区号的都要认
+        assert_eq!(norm_phone("86661234").map(|x| x.1), Some(false));
+        assert_eq!(norm_phone("02886661234").map(|x| x.1), Some(false));
+        assert_eq!(norm_phone("8666123").map(|x| x.1), Some(false));
+        // 11 位手机不受影响
+        assert_eq!(norm_phone("13900000001").map(|x| x.1), Some(true));
     }
 
     #[test]

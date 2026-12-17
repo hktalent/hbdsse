@@ -178,6 +178,10 @@
   #stage{position:relative;overflow:hidden;min-width:0}
   canvas{display:block;width:100%;height:100%;cursor:grab}
   #hint{position:absolute;left:50%;top:46%;transform:translate(-50%,-50%);text-align:center;color:var(--dim)}
+  /* 图上已经有节点时，提示条退到画布底部：压在中心会把刚画出来的种子节点盖住 */
+  #hint.low{top:auto;bottom:14px;transform:translate(-50%,0);text-align:left;
+    max-width:min(92%,760px);background:#0a1018e6;border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+  #hint.low b{font-size:14px;margin-bottom:4px}
   #hint b{color:#cfe3ff;font-size:16px;display:block;margin-bottom:6px}
   #tip{position:absolute;pointer-events:none;background:#0a1018ee;border:1px solid var(--line);
     border-radius:8px;padding:8px 10px;font-size:12px;max-width:340px;line-height:1.55;display:none;z-index:5}
@@ -757,6 +761,9 @@ const state = {
   qseq: 0,                // 查询序号：新查询开始后，上一轮没返回的请求结果要作废
   searching: false,       // 查询请求在路上：输入框只读、查询按钮禁用
   inflight: new Set(),    // 正在请求中的节点 id：同一个节点只发一次，避免并发重复拉取
+  // 用户明确要求「形态外的邻居也画出来」的节点：按 id 放行，清空查询时复位。
+  // 形态规则默认仍然生效，这里只是让人能看见"为什么图上没有它"
+  reveal: new Set(),
   flow: 0,                // 流动虚线的相位      // ⓘ 库概况被点住没（点住后不随鼠标移开而收起）
   // 严格位数：身份证只认 18 位、电话只认 11 位（挡掉 9 位序号、14 位占位号这类噪声）
   strict: true,
@@ -1310,6 +1317,7 @@ function draw3D(){
     const glow = !hl ? 0 : (n.id === hoverNode.id ? 2 : (hl.has(n.id) ? 1 : 0));
     drawIcon(n.kind, p.x, p.y, r, state.selected === n.id, glow, !!hl && !glow,
              n.kind === 'idcard' ? idSex(n.label) : null, 0.45 + 0.55*deep);
+    if (state.reveal.has(n.id)) drawOffShapeRing(p.x, p.y, r);
   }
 
   // 标签：近侧、种子、选中和悬停的才画，否则整颗球糊成一片文字
@@ -1623,30 +1631,41 @@ function shapeNote(n){
   return '';
 }
 
+/* 形态规则：这个类型的值长成这样才算数（姓名不带数字 / 电话必须是手机 /
+   身份证必须生日说得通 / 邮编、地址在严格模式下还要过关）。
+   抽成独立函数，是为了能回答「这个节点明明有 2 个邻居，为什么图上空的」——
+   详情/提示里要按同一条规则把被挡掉的邻居列出来。 */
+function shapeOK(kind, label, level){
+  const l = String(label || '');
+  if ((kind === 'name' || kind === 'agent') && !namePlausible(l)) return false;
+  if (kind === 'phone') return (level || 0) === 0 || phoneKind(l) === 'mobile';
+  if (kind === 'idcard') return !!idInfo(l);
+  if (!state.strict) return true;
+  if (kind === 'postal') return /^[1-8][0-9]{5}$/.test(l) && !/^(\d)\1{5}$/.test(l);
+  if (kind === 'address') return l.length >= 4;
+  return true;
+}
+
+/* 为什么这个邻居没被画出来：给详情面板和提示条用的短句 */
+function shapeReason(kind, label){
+  if (kind === 'phone') return /^\d{7,8}$/.test(String(label||'')) ? '不是手机号' : '不是手机号（座机/服务号）';
+  if (kind === 'idcard') return '不是 18 位有效身份证';
+  if (kind === 'name' || kind === 'agent') return '姓名里带数字';
+  return '形态不符';
+}
+
 function visible(n){
+  // 用户对这个节点点了「形态外的也画出来」：按人头放行一次
+  if (state.reveal.has(n.id)) return true;
   // 性别 / 最大年龄筛选：只挡 level≥1 的钻探结果，种子（level 0）永远显示
   if ((n.level||0) >= 1){
     const kp = keptPersons();
     if (kp && (n.kind === 'idcard' || n.kind === 'name' || n.kind === 'agent') && !kp.has(n.id)) return false;
   }
-  const l = n.label || '';
-  // 姓名带数字（`张2599` 这类导出重名序号）一律不画，连种子也不算——这是硬规则
-  if ((n.kind === 'name' || n.kind === 'agent') && !namePlausible(l)) return false;
-  // 电话只画符合手机规则的号码：座机（含被当成 11 位号码的单位编码）和 400/800 服务号都不进图。
-  // 这条不受「± 位数」影响——座机规整后也是 11 位，用位数分不开，只能按号段判。
-  // 例外：直接搜这个号码本身时仍然显示，否则等于查不到。
-  if (n.kind === 'phone') return n.level === 0 || phoneKind(l) === 'mobile';
-  // 身份证是硬规则：生日说不通（出生段全 0、整串占位）就不是一个"人"，不是显示偏好问题。
-  // 不受「± 位数」影响，连种子也不放行 —— 旧解析规则入库的占位号在图上就是噪声。
-  if (n.kind === 'idcard') return !!idInfo(l);
+  if (!shapeOK(n.kind, n.label, n.level)) return false;
   if (n.level === 0) return true;   // 其余类型的种子节点永远显示
   if (!state.kinds.has(n.kind)) return false;
-  if (!state.strict) return true;
-  switch (n.kind){
-    case 'postal':  return /^[1-8][0-9]{5}$/.test(l) && !/^(\d)\1{5}$/.test(l);
-    case 'address': return l.length >= 4;
-    default:        return true;
-  }
+  return true;
 }
 
 /* 性别徽标用系统 emoji 字体里的 ♂ / ♀ 字形 */
@@ -1654,6 +1673,19 @@ const EMOJI_FONT = '"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji","Emo
 
 // 图标的半高（用于标签避让、+N 角标、点击命中）
 function extentOf(kind, r){ return r * 0.98; }
+
+/* 形态外的邻居（用户主动放行才画）：虚线圈标记，
+   和正常数据区分开——它是"为了让你看见才画"，不是"合规数据" */
+function drawOffShapeRing(x, y, r){
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, r * 1.5, 0, 7);
+  ctx.setLineDash([3, 3]);
+  ctx.strokeStyle = 'rgba(255,209,102,.8)';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  ctx.restore();
+}
 
 function drawIcon(kind, x, y, r, sel, glow, dim, sex, depth){
   const c = (KIND[kind]||{}).color || '#888';
@@ -1951,6 +1983,7 @@ function draw(){
     const glow = !hl ? 0 : (n.id === hoverNode.id ? 2 : (hl.has(n.id) ? 1 : 0));
     drawIcon(n.kind, n.x, n.y, r, state.selected === n.id, glow, !!hl && !glow,
              n.kind === 'idcard' ? idSex(n.label) : null);
+    if (state.reveal.has(n.id)) drawOffShapeRing(n.x, n.y, r);
   }
 
 
@@ -2027,8 +2060,31 @@ function draw(){
   }
   ctx.restore();
 
+  // 计数只算「真的画出来了」的：图上只有 1 个点、HUD 写 3 个节点会让人以为丢了数据
+  const hc = hudCounts();
   document.getElementById('zoomhud').textContent =
-    `节点 ${state.nodes.size} · 边 ${state.edges.length} · ${Math.round(state.view.k*100)}%`;
+    `节点 ${hc.n} · 边 ${hc.e} · ${Math.round(state.view.k*100)}%`;
+}
+
+/* HUD 的「节点 / 边」用可见口径，并且跟着 visibleDegree 的缓存一起失效——
+   拖动时每帧都算一遍正则会被大图拖慢 */
+let _hudKey = '', _hud = { n: 0, e: 0 };
+function hudCounts(){
+  const deg = visibleDegree();
+  const key = _degKey + '|r' + state.reveal.size;
+  if (key === _hudKey) return _hud;
+  let n = 0, e = 0;
+  for (const x of state.nodes.values()){
+    if (!visible(x)) continue;
+    if (x.level === 0 || (deg.get(x.id) || 0) > 0) n++;
+  }
+  for (const ed of state.edges){
+    const a = state.nodes.get(ed.source), b = state.nodes.get(ed.target);
+    if (!a || !b || !visible(a) || !visible(b)) continue;
+    e++;
+  }
+  _hudKey = key; _hud = { n, e };
+  return _hud;
 }
 
 /* 地址太长，一行塞不下也看不清门牌号，所以按「约 11 个汉字宽」折行，最多 3 行；
@@ -2187,6 +2243,7 @@ async function jpost(path, body, method){
 function clearGraph(){
   state.gen++;
   state.nodes.clear();
+  state.reveal.clear();
   state.edges = [];
   state.edgeSet.clear();
   state.selected = null;
@@ -2204,6 +2261,7 @@ function clearGraph(){
   document.getElementById('detail').innerHTML =
     '<div style="color:var(--dim)">点一个节点看它的统计与邻居</div>';
   document.getElementById('tip').style.display = 'none';
+  document.getElementById('hint').classList.remove('low');
   document.getElementById('hint').style.display = 'block';
   document.getElementById('hint').innerHTML =
     '<b>输入姓名 / 身份证 / 电话 / 地址</b>同名多少人、关联哪些电话/地址/身份证，再逐层点开';
@@ -2300,6 +2358,60 @@ async function doSearch(raw){
   }
   layout();
   loadDetail(seed.id);
+  explainLonely(seed);
+}
+
+/* 种子节点「有关联节点，但一个都画不出来」时，把原因说清楚，并给一键放行。
+   真实场景：某条地址只挂着两个旧规则入库的脏值（8 位日期当电话、14 位数字当身份证），
+   形态规则把它们全挡掉，画布上就只剩一个孤点——不说清楚就等于"查到了但显示不出来"。 */
+function explainLonely(seed){
+  const hs = hiddenNbrs(seed.id);
+  if (!hs.length) return;
+  const shownNbr = [...neighborsOf(seed.id)].filter(oid => {
+    if (oid === seed.id) return false;
+    const n = state.nodes.get(oid);
+    return n && visible(n);
+  }).length;
+  if (shownNbr > 0) return;          // 还有画得出来的邻居，不必打扰
+  const h = document.getElementById('hint');
+  h.classList.add('low');
+  const cls = hs.slice(0, 4).map(n => `${kindLabel(n.kind)||n.kind} ${esc(n.label)}（${shapeReason(n.kind, n.label)}）`).join(' · ');
+  h.style.display = 'block';
+  h.innerHTML = `<b>${L('「' + esc(seed.label) + '」有 ' + hs.length + ' 个关联节点，但都不符合形态规则',
+      '「' + esc(seed.label) + '」 has ' + hs.length + ' linked node(s), none matches the shape rules')}</b>
+    <div style="margin-top:6px;color:#9fb3c8">${cls}${hs.length > 4 ? ' …' : ''}</div>
+    <div style="margin-top:6px;color:#9fb3c8">${L('常见原因是旧解析规则把日期当电话、把 14 位数字当身份证落了库。',
+      'Usually caused by older parse rules storing dates as phones or 14-digit numbers as IDs.')}</div>
+    <button id="revealBtn" style="margin-top:8px">${L('仍然在图上显示这 ' + hs.length + ' 个', 'Show these ' + hs.length + ' anyway')}</button>`;
+  const btn = document.getElementById('revealBtn');
+  if (btn) btn.onclick = () => { revealNbrs(seed.id); h.style.display = 'none'; };
+}
+
+/* 这个节点实有的邻居里，被形态规则挡掉的那些（按 id 放行过的不算） */
+function hiddenNbrs(id){
+  const out = [];
+  for (const oid of neighborsOf(id)){
+    if (oid === id) continue;
+    const n = state.nodes.get(oid);
+    if (!n || state.reveal.has(oid)) continue;
+    if (!shapeOK(n.kind, n.label, n.level)) out.push(n);
+  }
+  return out;
+}
+
+/* 按人头放行：把这些邻居画出来（虚线描边标记"形态外的"），只影响当前视图 */
+function revealNbrs(id){
+  const hs = hiddenNbrs(id);
+  if (!hs.length) return;
+  for (const n of hs) state.reveal.add(n.id);
+  state.gen++;                    // 邻接/筛选缓存全部失效
+  // 那条「有关联节点但画不出来」的提示已经过时了，收掉它，别和刚画出来的邻居互相打脸
+  const h = document.getElementById('hint');
+  if (h && h.classList.contains('low')) h.style.display = 'none';
+  flash(L(`已显示 ${hs.length} 个形态外的邻居（虚线描边，只影响当前视图）`,
+          `Showing ${hs.length} off-shape node(s) (dashed ring, this view only)`));
+  draw();
+  if (state.selected) loadDetail(state.selected);
 }
 
 function toastEmpty(kw, why){
@@ -2648,11 +2760,13 @@ async function loadDetail(id){
     const cnt = d.counts[k] || 0;
     if (!cnt) continue;
     let arr = (d.neighbors[k] || []).slice(0, 12);
-    // 电话和图上保持一致：只列符合手机规则的号码，座机/服务号不进这一栏
-    if (k === 'phone'){
-      arr = arr.filter(it => phoneKind(it.label) === 'mobile');
-      if (!arr.length) continue;
-    }
+    // 和画布用同一条形态规则：这一栏只列「画得出来」的邻居，
+    // 被挡掉的统一落到下面「图上未显示」那段（带原因），不会两头都出现
+    arr = arr.filter(it => {
+      const n = state.nodes.get(it.id);
+      return shapeOK(k, it.label, n ? n.level : 1);
+    });
+    if (!arr.length) continue;
     // 与画布筛选保持一致：身份证按性别 / 最大年龄过滤
     let idFiltered = false;
     if (k === 'idcard' && filterActive()){
@@ -2675,14 +2789,31 @@ async function loadDetail(id){
     }
     if (k !== 'phone' && !idFiltered && cnt > arr.length) html += `<div class="grp">… ${L('另有 '+fmt(cnt-arr.length)+' 个未显示', fmt(cnt-arr.length)+' more not shown')}</div>`;
   }
+  // 「关联 2 个」但画布上空的：把被形态规则挡掉的邻居点名，并给一键放行。
+  // 以前这类邻居在电话一栏是直接 continue 掉的，人只能看到"关联 2 个"却说不出为什么没有图。
+  const hs = hiddenNbrs(d.id);
+  if (hs.length){
+    html += `<div class="grp" style="color:#ffd166">${L('图上未显示 · ' + fmt(hs.length), 'Hidden on canvas · ' + fmt(hs.length))}</div>`;
+    for (const n of hs.slice(0, 8)){
+      html += `<div class="nbr offshape" data-nid="${n.id}">
+        <span class="l">${esc(n.label)} <span style="color:#ffd166">${shapeReason(n.kind, n.label)}</span></span>
+        <span class="c">${kindLabel(n.kind) || n.kind}</span></div>`;
+    }
+    if (hs.length > 8) html += `<div class="grp">… ${L('另有 ' + fmt(hs.length - 8) + ' 个', fmt(hs.length - 8) + ' more')}</div>`;
+    html += `<div style="margin-top:8px"><button id="revealBtn2">${L('在图上显示这 ' + hs.length + ' 个', 'Show these ' + hs.length + ' on canvas')}</button></div>`;
+  }
+
   document.getElementById('detail').innerHTML = html;
   document.querySelectorAll('.nbr').forEach(el=>{
     el.onclick = (ev) => {
       const id = el.dataset.id;
+      if (!id) return;                        // 「图上未显示」那一栏不是可钻探节点
       if (ev.ctrlKey || ev.metaKey){ copyNode(state.nodes.get(id) || {label: el.querySelector('.l')?.textContent?.trim(), kind: d.kind}); return; }
       state.selected = id; loadDetail(id); expand(id); draw();
     };
   });
+  const rb = document.getElementById('revealBtn2');
+  if (rb) rb.onclick = () => revealNbrs(d.id);
 }
 
 function renderHits(n){

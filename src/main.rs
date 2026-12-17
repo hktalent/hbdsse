@@ -207,6 +207,10 @@ enum Cmd {
         /// 拿过期的表当过滤器会把新放号的真人误杀
         #[arg(long, default_value = "off")]
         phone_segments: String,
+        /// 强制重导：路径里含该子串的文件即使已入库也按当前解析规则再导一遍
+        /// （结果落进新段，旧段保留；查询取并集）。用来修旧规则落的库，不必 --reset
+        #[arg(long)]
+        redo: Vec<String>,
         /// 分批封段的批次上限（GB，可带小数；0 = 不分批，整批封一段）。
         /// 给大语料用：每批解析完就独立封成一段、登记进 PARTS，马上可查，
         /// 磁盘峰值只跟一批有关，不用等全量跑完才见到数据
@@ -718,6 +722,7 @@ fn main() -> Result<()> {
             strict,
             copy_threads,
             phone_segments,
+            redo,
             part_bytes,
         } => {
             let base = seg_db::BuildOpts {
@@ -740,6 +745,7 @@ fn main() -> Result<()> {
                 strict: !matches!(strict.as_str(), "off" | "false" | "0" | "no"),
                 copy_threads,
                 phone_segments: matches!(phone_segments.as_str(), "on" | "true" | "1" | "yes"),
+                redo,
             };
 
             // 分批封段：一次 build 只封一段，全量 800 GB 要等全部解析完才见到数据，
@@ -755,7 +761,7 @@ fn main() -> Result<()> {
             };
             let batches: Vec<(Vec<std::path::PathBuf>, u64)> = seg_db::plan_batches(&base, pb, reset)?;
             if batches.is_empty() {
-                println!("没有待导入的文件：输入都已在这个库里（要重导加 --reset）");
+                println!("没有待导入的文件：输入都已在这个库里（要重导加 --reset 或 --redo <路径子串>）");
                 return Ok(());
             }
             let total = batches.len();

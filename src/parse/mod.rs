@@ -9,7 +9,7 @@
 /// 解析规则版本。改动任何「值 → 实体」的判定（模式识别、正规化、拆行）都要 +1：
 /// 断点表按版本隔离，旧版本留下的进度不会被误当成「这份文件已经解析完了」，
 /// 否则换了解析器却跳过已完成文件，库里会是一半旧规则、一半新规则的混合数据。
-pub const PARSE_VERSION: u32 = 3;
+pub const PARSE_VERSION: u32 = 4;
 
 pub mod delimited;
 pub mod detect;

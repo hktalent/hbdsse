@@ -689,6 +689,22 @@ browser (`localStorage: pii.kinds`, `pii.strict`), and toggling a kind re-runs t
 so the server never spends neighbour slots on kinds you cannot see. The node you searched for is always
 drawn, even when its own kind is switched off.
 
+**"It has linked nodes, but none of them can be drawn" is stated explicitly.** When the shape rules
+filter away every neighbour of a node, the canvas keeps a single lonely dot while the detail panel
+still says "linked nodes: 2" — which looks like lost data. That case now comes with a reason list and
+an override:
+
+```
+"示例市示例区示例路3号3栋2单元502号" has 2 linked node(s), none matches the shape rules
+  name 张22 (contains digits) · phone 02886661232 (not a mobile number)
+  [ Show these 2 anyway ]
+```
+
+One click reveals that node's off-shape neighbours with a **dashed amber ring**, so you can tell they
+are not compliant data; the override resets on the next query. The detail panel also carries a
+"Hidden on canvas · N" section listing each filtered neighbour with its reason, so the rules never act
+silently. The `nodes / edges` counter in the corner only counts what is actually painted.
+
 The `+N` badge on a ring node is the number of children still collapsed, so you can tell at a glance
 whether a branch is worth opening. Each click on a node adds exactly one more ring; the hard stop is
 three rings total.
@@ -1227,6 +1243,22 @@ Rules:
   failed load shows `part load failed, serving older data` with the error - never a silent stale view.
   Pass `--no-reload` to disable;
 - `--part-bytes 0` restores the old "one part for the whole input" behaviour.
+
+### Re-importing just a few files: `--redo`
+
+Dedupe keys on the path, so re-parsing files that are already in the DB used to require `--reset`
+(i.e. another full pass over the whole corpus). `--redo <substring>` makes every file whose path
+contains that substring bypass dedupe and go through the **current** parse rules again, landing in a
+new part:
+
+```bash
+./target/release/pii-graph build --db ./data/db4 --input /Volumes/Home/MyWork/sg \
+  --threads 8 --redo CDCARD --redo HOUSE
+```
+
+Old and new parts coexist and queries union them: the mis-associated records already stored do not
+disappear, but the correct associations get added. So `--redo` is for "fix this one table's column
+shift"; a corpus-wide, single-standard rebuild still means `--reset`.
 
 A successful `build` registers its generation as a new part and atomically updates `CURRENT` (kept only for
 readers that still look at `CURRENT`), and removes any `gen-*` directory **not listed in `PARTS`** - leftovers
