@@ -506,17 +506,31 @@ function ringSlot(idx){
   }
 }
 
+/* 拖拽 / 手动摆放相关参数：
+   - 拖拽中的节点：相关连线明显变软、目标长度拉长，只轻轻带一下邻居，避免一串节点跟过来挤成一团；
+   - 松手后节点钉在落点（fixed），相关连线保持较舒缓的长度，邻居慢慢靠拢，节点本身绝不回弹。 */
+const SPRING_K = 0.012;          // 普通连线弹簧刚度
+const DRAG_SPRING_K = 0.0008;    // 拖拽节点相关连线：刚度约为普通的 1/15，邻居只轻微跟随
+const PIN_SPRING_K = 0.002;      // 松手后钉住节点的相关连线：继续柔和牵引邻居
+const DRAG_EDGE_EXTRA = 1.0;     // 拖拽相关连线额外长度比例：至少拉长到 2 倍目标长度
+const PIN_EDGE_EXTRA = 0.6;      // 松手后钉住节点的相关连线保持更长
+
 function tick(n){
   // 只让"真的画出来"的节点参与力学：被挡掉的座机、孤立地址不该继续占着版面
   const nodes = [...state.nodes.values()].filter(shown);
   const act = new Set(nodes.map(p => p.id));
   const cx = W/2, cy = H/2;
+  const dragId = state.drag ? state.drag.id : null;
+  const isPinned = p => !!p.fixed || p.id === dragId;
   // 斥力
   for (let i=0;i<nodes.length;i++){
     const a = nodes[i];
     const ra = nodeClearance(a);
+    const pa = isPinned(a);
     for (let j=i+1;j<nodes.length;j++){
       const b = nodes[j];
+      const pb = isPinned(b);
+      if (pa && pb) continue;
       let dx = b.x-a.x, dy = b.y-a.y;
       let d2 = dx*dx+dy*dy || 0.01;
       if (d2 > 250000) continue;
@@ -525,9 +539,11 @@ function tick(n){
       // 近距硬核：进到两节点安全半径之内时再叠一层强斥力，避免贴在一起
       const need = ra + nodeClearance(b);
       if (d < need) f += (need - d) * 0.10;
+      // 拖拽/固定节点与普通节点之间大幅减弱斥力，避免把周围节点压到一起
+      if (pa || pb) f *= (dragId && (a.id === dragId || b.id === dragId)) ? 0.12 : 0.35;
       const fx = dx/d*f, fy = dy/d*f;
-      a.vx -= fx; a.vy -= fy;
-      b.vx += fx; b.vy += fy;
+      if (!pa){ a.vx -= fx; a.vy -= fy; }
+      if (!pb){ b.vx += fx; b.vy += fy; }
     }
   }
   // 弹簧：目标长度不再固定——父节点孩子多，这一圈就被拉长，新出来的孩子才有地方站
@@ -535,19 +551,38 @@ function tick(n){
     if (!act.has(e.source) || !act.has(e.target)) continue;
     const a = state.nodes.get(e.source), b = state.nodes.get(e.target);
     if (!a || !b) continue;
+    const pa = isPinned(a), pb = isPinned(b);
+    if (pa && pb) continue;
     let dx = b.x-a.x, dy = b.y-a.y;
     const d = Math.sqrt(dx*dx+dy*dy) || 0.01;
     // 深的那头是子节点，它记着自己该待的圈半径（homeR）；子节点多，这条边就更长
     const deep = (a.level||0) >= (b.level||0) ? a : b;
     const base = 72 + 24*Math.min(3, Math.log2(1+(e.weight||1)));
-    const target = Math.max(base, deep.homeR || 0);
-    const f = (d - target) * 0.012;
+    let target = Math.max(base, deep.homeR || 0);
+    let stiff = SPRING_K;
+    if (pa || pb){
+      const dragging = dragId && (a.id === dragId || b.id === dragId);
+      if (dragging){
+        stiff = DRAG_SPRING_K;
+        target *= 1 + DRAG_EDGE_EXTRA;
+      } else {
+        stiff = PIN_SPRING_K;
+        target *= 1 + PIN_EDGE_EXTRA;
+      }
+    } else if (dragId){
+      stiff *= 0.45;   // 拖拽期间其余弹簧同步放缓，减少整张图跟着晃动
+    }
+    const f = (d - target) * stiff;
     const fx = dx/d*f, fy = dy/d*f;
-    a.vx += fx; a.vy += fy;
-    b.vx -= fx; b.vy -= fy;
+    if (!pa){ a.vx += fx; a.vy += fy; }
+    if (!pb){ b.vx -= fx; b.vy -= fy; }
   }
-  // 向心 + 阻尼
+  // 向心 + 阻尼（被钉住 / 正在拖拽的节点不参与，位置保持不动）
   for (const p of nodes){
+    if (isPinned(p)){
+      p.vx = p.vy = 0;
+      continue;
+    }
     p.vx += (cx - p.x) * 0.0016;
     p.vy += (cy - p.y) * 0.0016;
     p.vx *= 0.86; p.vy *= 0.86;
@@ -588,10 +623,13 @@ function layout(){
   autoFit = false;
   // 只跑同步段（≤170 次）：runSim 超出部分会排到 rAF 里继续算，
   // 那样后面的重排和消交叉会被随后的力学又推乱，交叉就白消了。
+  // 手动拖拽钉住的节点在后续扩展/布局中保持落点，不要被重排算法挪走
+  const locked = [...state.nodes.values()].filter(n => n.fixed && shown(n)).map(n => ({n, x:n.x, y:n.y}));
   runSim(170);
   orderChildrenByNeighbors();
   runSim(120);
   reduceCrossings(700);
+  for (const it of locked){ it.n.x = it.x; it.n.y = it.y; it.n.vx = it.n.vy = 0; }
   state.gen++;
   fitView(AUTO_MIN_K, 0);   // 自动排布后至少保持 100% 缩放，保证节点文字看得清
   draw();
@@ -2695,8 +2733,13 @@ cv.addEventListener('touchend', ev=>{
     if (state.drag){
       const moved = state.drag.moved;
       const id = state.drag.id;
+      const dn = state.nodes.get(id);
       state.drag = null;
       if (moved){
+        if (dn){
+          dn.fixed = true;
+          dn.vx = dn.vy = 0;
+        }
         simLeft = Math.max(simLeft, 24);
         if (!animating) loop();
       } else if (!tg.held && id != null){
@@ -2763,9 +2806,14 @@ addEventListener('mouseup', ev=>{
   if (state.drag){
     const moved = state.drag.moved;
     const id = state.drag.id;
+    const dn = state.nodes.get(id);
     state.drag = null;
     if (moved){
-      // 松手后别让图僵住：留几帧让被拉长的边回弹、邻居自己收拢
+      // 松手后把节点钉在落点：邻居用软弹簧慢慢靠拢，节点本身不再被拉回原位
+      if (dn){
+        dn.fixed = true;
+        dn.vx = dn.vy = 0;
+      }
       simLeft = Math.max(simLeft, 24);
       if (!animating) loop();
     } else {
@@ -3051,6 +3099,7 @@ function tightenLayout(){
 function autoLayout(){
   autoFit = false;
   const ns = [...state.nodes.values()].filter(shown);
+  for (const n of ns) n.fixed = false;   // 手动「自动布局」重新排布全部节点，解除手动钉住
   const save = () => ns.map(n => ({n, x: n.x, y: n.y}));
   const restore = (snap) => { for (const it of snap){ it.n.x = it.x; it.n.y = it.y; it.n.vx = it.n.vy = 0; } };
   const restarts = ns.length <= 80 ? 3 : (ns.length <= 200 ? 2 : 1);   // 小图多试几次，大图别卡
