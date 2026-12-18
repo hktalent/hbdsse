@@ -475,6 +475,9 @@ impl RunReader {
         let rec = u32::from_le_bytes(hdr[1..5].try_into().unwrap());
         let flags = hdr[5];
         let kl = u16::from_le_bytes(hdr[6..8].try_into().unwrap()) as usize;
+        if (kind as usize) >= KIND_COUNT || kl > MAX_KEY_BYTES {
+            anyhow::bail!("run 文件损坏：kind={kind} key_len={kl}");
+        }
         let mut kb = vec![0u8; kl];
         if self.r.read_exact(&mut kb).is_err() {
             return Ok(None);
@@ -484,9 +487,27 @@ impl RunReader {
     }
 }
 
+/// 实体键的硬上限。run/job 文件用 u16 存键长，超过 65535 会截断长度、把后续记录读歪；
+/// 正常实体（姓名/电话/身份证/地址/邮编/经办人）远小于这个上限，超长键一律丢弃。
+const MAX_KEY_BYTES: usize = 4096;
+
+/// 清洗一条记录解析出的实体：只保留合法类型、非空且键长不越界的项。
+/// 解析器与断点回放都走这里，避免历史 job 缓存里的脏数据把合并阶段带崩。
+fn sanitize_ents(ents: &mut Vec<Ent>) {
+    ents.retain(|e| {
+        (e.kind as usize) < KIND_COUNT
+            && !e.key.is_empty()
+            && e.key.len() <= MAX_KEY_BYTES
+            && e.key.len() <= u16::MAX as usize
+    });
+}
+
 fn write_run(path: &Path, v: &[Ent]) -> Result<()> {
     let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
     for e in v {
+        if (e.kind as usize) >= KIND_COUNT || e.key.len() > u16::MAX as usize {
+            anyhow::bail!("run 实体非法：kind={} key_len={}", e.kind, e.key.len());
+        }
         w.write_all(&[e.kind])?;
         w.write_all(&e.rec.to_le_bytes())?;
         w.write_all(&[e.flags])?;
@@ -549,6 +570,9 @@ fn write_job(path: &Path, ents: &[Ent], rows: usize) -> Result<()> {
         w.write_all(b"PJ1\0")?;
         w.write_all(&(rows as u32).to_le_bytes())?;
         for e in ents {
+            if (e.kind as usize) >= KIND_COUNT || e.key.len() > u16::MAX as usize {
+                anyhow::bail!("job 实体非法：kind={} key_len={}", e.kind, e.key.len());
+            }
             w.write_all(&[e.kind, e.flags])?;
             w.write_all(&e.rec.to_le_bytes())?;
             w.write_all(&(e.key.len() as u16).to_le_bytes())?;
@@ -570,19 +594,28 @@ fn read_job(path: &Path) -> Result<(usize, Vec<Ent>)> {
     let rows = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
     let mut p = 8usize;
     let mut ents: Vec<Ent> = Vec::with_capacity(rows * 3);
-    while p + 16 <= b.len() {
+    while p < b.len() {
+        if p + 16 > b.len() {
+            anyhow::bail!("job 文件损坏（尾部截断） {}", path.display());
+        }
         let kind = b[p];
         let flags = b[p + 1];
         let rec = u32::from_le_bytes(b[p + 2..p + 6].try_into().unwrap());
         let kl = u16::from_le_bytes(b[p + 6..p + 8].try_into().unwrap()) as usize;
         let meta = u64::from_le_bytes(b[p + 8..p + 16].try_into().unwrap());
         p += 16;
+        if (kind as usize) >= KIND_COUNT || kl > u16::MAX as usize {
+            anyhow::bail!("job 文件损坏（非法记录头） {}", path.display());
+        }
         if p + kl > b.len() {
             anyhow::bail!("job 文件截断 {}", path.display());
         }
         let key = std::str::from_utf8(&b[p..p + kl])?.to_string();
         p += kl;
         ents.push(Ent { kind, rec, flags, meta, key: key.into_boxed_str() });
+    }
+    if p != b.len() {
+        anyhow::bail!("job 文件损坏（长度不一致） {}", path.display());
     }
     Ok((rows, ents))
 }
@@ -2912,16 +2945,19 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                             ));
                         }
                     }
-                    // 写完这个分段的结果，下次从这里接着跑。缓存超过上限就不再写，
-                    // 保证「前缀连续」——续跑永远从第一段未被缓存的地方接上
-                    if err.is_none() && job_cache_on {
-                        if cache_used_ref.load(Ordering::Relaxed) < job_cache_limit {
-                            if write_job(&jf, &ents, rows).is_ok() {
-                                cache_used_ref.fetch_add(
-                                    fs::metadata(&jf).map(|m| m.len()).unwrap_or(0),
-                                    Ordering::Relaxed,
-                                );
-                            }
+                }
+                // 解析或断点回放出来的实体，先做通用清洗再进缓存/排序/合并，
+                // 保证超长键和非法类型不会写坏 run/job 文件。
+                sanitize_ents(&mut ents);
+                // 写完这个分段的结果，下次从这里接着跑。缓存超过上限就不再写，
+                // 保证「前缀连续」——续跑永远从第一段未被缓存的地方接上
+                if !replayed && err.is_none() && job_cache_on {
+                    if cache_used_ref.load(Ordering::Relaxed) < job_cache_limit {
+                        if write_job(&jf, &ents, rows).is_ok() {
+                            cache_used_ref.fetch_add(
+                                fs::metadata(&jf).map(|m| m.len()).unwrap_or(0),
+                                Ordering::Relaxed,
+                            );
                         }
                     }
                 }
@@ -4463,6 +4499,34 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn sanitize_and_bad_job_are_safe() {
+        let mut ents = vec![
+            Ent { kind: 3, rec: 1, flags: 0, meta: 0, key: "正常地址".into() },
+            Ent { kind: 3, rec: 1, flags: 0, meta: 0, key: "长".repeat(MAX_KEY_BYTES + 1).into() },
+            Ent { kind: 129, rec: 1, flags: 0, meta: 0, key: "坏类型".into() },
+        ];
+        sanitize_ents(&mut ents);
+        assert_eq!(ents.len(), 1);
+        assert_eq!(&*ents[0].key, "正常地址");
+
+        // 旧格式 job 文件里截断的超长键会让记录读歪；必须识别成损坏并触发重新解析
+        let d = tmp("badjob");
+        let p = d.join("bad.bin");
+        let mut raw = b"PJ1\0".to_vec();
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&[3, 0]);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&[129, 0]);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        fs::write(&p, raw).unwrap();
+        assert!(read_job(&p).is_err());
     }
 
     #[test]

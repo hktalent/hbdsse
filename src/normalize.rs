@@ -448,6 +448,11 @@ pub fn norm_addr(s: &str) -> Option<String> {
         .trim_start_matches("中华人民共和国")
         .trim_start_matches("中国")
         .to_string();
+    // 有的脏数据把整段 HTML/文档正文塞进地址列（几十 KB），既不是地址，
+    // 也会让按 u16 存键长的 run/job 文件长度截断，进而把后续记录读歪。
+    if out.chars().count() > 512 {
+        return None;
+    }
     if out.chars().count() >= 4 && out.chars().any(is_cjk) {
         Some(out)
     } else {
@@ -716,5 +721,13 @@ mod postal_guard {
         assert!(norm_id("13900001655/028-86660000").is_none());
         // 正常的 18 位号码照旧
         assert!(norm_id("510104199001011230").is_some());
+    }
+
+    #[test]
+    fn absurd_long_address_is_rejected() {
+        assert!(norm_addr("四川省成都市高新区中和街道新华3组").is_some());
+        // 整段 HTML/文档正文被塞进地址列：必须丢弃，不能当实体键写进段文件
+        let huge = "四川省成都市".repeat(200);
+        assert!(norm_addr(&huge).is_none());
     }
 }
