@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::header::{COOKIE, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::middleware as axum_mw;
@@ -83,6 +83,7 @@ pub async fn serve(
         .route("/api/neighbors/{id}", get(neighbors))
         .fallback_service(static_srv)
         .layer(CorsLayer::permissive())
+        .layer(axum_mw::from_fn(static_cache_headers))
         .layer(axum_mw::from_fn_with_state(state.clone(), guard::middleware))
         .with_state(state);
 
@@ -107,6 +108,40 @@ pub async fn serve(
     let _ = std::fs::remove_file(&pid_file);
     println!("已退出，数据库锁已释放");
     Ok(())
+}
+
+/// 静态资源缓存策略：
+/// - `index.html`（含 `/`）必须每次校验，保证前端发版后立刻生效（no-cache）；
+/// - 带 `?v=` 版本号的 css/js/svg 等长期强缓存，避免重复下载（immutable）；
+/// - 其余静态文件保持默认，交给浏览器按 Last-Modified 协商。
+async fn static_cache_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let path = req.uri().path().to_string();
+    let versioned = req
+        .uri()
+        .query()
+        .map(|q| q.split('&').any(|kv| kv.starts_with("v=")))
+        .unwrap_or(false);
+    let mut res = next.run(req).await;
+    if !path.starts_with("/api/") {
+        let immutable = versioned
+            && (path.ends_with(".css")
+                || path.ends_with(".js")
+                || path.ends_with(".svg")
+                || path.ends_with(".png")
+                || path.ends_with(".woff2"));
+        let val = if path == "/" || path.ends_with(".html") {
+            Some("no-cache")
+        } else if immutable {
+            Some("public, max-age=31536000, immutable")
+        } else {
+            None
+        };
+        if let Some(v) = val {
+            res.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static(v));
+        }
+    }
+    res
 }
 
 /// 等 Ctrl-C 或 SIGTERM。
