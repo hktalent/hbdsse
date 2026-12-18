@@ -197,6 +197,10 @@ enum Cmd {
         /// 只有要 `audit` 追到原文行时才需要
         #[arg(long)]
         orig: bool,
+        /// 救援用：上次在「合并写段」阶段崩了、半成品里 run 文件都在，但还没有
+        /// 解析检查点（旧版本）。加上它直接从合并继续，不再重跑解析
+        #[arg(long)]
+        resume_merge: bool,
         /// 严格校验（默认开）：校验位不对的身份证、非 14–22 位脏号、号段未分配的手机号
         /// 解析出来就丢掉，不落库。想全量保留（含脏号）用 --strict off
         #[arg(long, default_value = "on")]
@@ -741,6 +745,7 @@ fn main() -> Result<()> {
             rescan,
             mem_gb,
             orig,
+            resume_merge,
             strict,
             copy_threads,
             phone_segments,
@@ -764,6 +769,7 @@ fn main() -> Result<()> {
                 mem_gb,
                 ref_run_rows: 0,
                 orig,
+                resume_merge,
                 strict: !matches!(strict.as_str(), "off" | "false" | "0" | "no"),
                 copy_threads,
                 phone_segments: matches!(phone_segments.as_str(), "on" | "true" | "1" | "yes"),

@@ -465,27 +465,40 @@ impl RunReader {
     }
 
     fn next(&mut self) -> Result<Option<Ent>> {
-        let mut hdr = [0u8; 8];
-        match self.r.read_exact(&mut hdr) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e.into()),
+        loop {
+            let mut hdr = [0u8; 8];
+            match self.r.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+            let kind = hdr[0];
+            let rec = u32::from_le_bytes(hdr[1..5].try_into().unwrap());
+            let flags = hdr[5];
+            let kl = u16::from_le_bytes(hdr[6..8].try_into().unwrap()) as usize;
+            // 历史 run 文件里可能留着旧版本写下的脏记录（键长超过 u16 上限被截断、
+            // 类型字节被写坏）。一条脏记录不该让几十个小时的构建全废：读掉它的键、
+            // 数一笔、接着往下读。写侧（write_run）仍然是严格的，新文件不会有这种记录。
+            if (kind as usize) >= KIND_COUNT || kl > MAX_KEY_BYTES {
+                let mut sink = vec![0u8; kl];
+                if self.r.read_exact(&mut sink).is_err() {
+                    return Ok(None);
+                }
+                RUN_DROPPED_ENTS.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let mut kb = vec![0u8; kl];
+            if self.r.read_exact(&mut kb).is_err() {
+                return Ok(None);
+            }
+            let key = String::from_utf8_lossy(&kb).into_owned();
+            return Ok(Some(Ent { kind, rec, flags, meta: 0, key: key.into_boxed_str() }));
         }
-        let kind = hdr[0];
-        let rec = u32::from_le_bytes(hdr[1..5].try_into().unwrap());
-        let flags = hdr[5];
-        let kl = u16::from_le_bytes(hdr[6..8].try_into().unwrap()) as usize;
-        if (kind as usize) >= KIND_COUNT || kl > MAX_KEY_BYTES {
-            anyhow::bail!("run 文件损坏：kind={kind} key_len={kl}");
-        }
-        let mut kb = vec![0u8; kl];
-        if self.r.read_exact(&mut kb).is_err() {
-            return Ok(None);
-        }
-        let key = String::from_utf8_lossy(&kb).into_owned();
-        Ok(Some(Ent { kind, rec, flags, meta: 0, key: key.into_boxed_str() }))
     }
 }
+
+/// 从 run 文件里读出来被丢掉的脏实体条数（旧半成品留下的，只影响统计输出）。
+static RUN_DROPPED_ENTS: AtomicU64 = AtomicU64::new(0);
 
 /// 实体键的硬上限。run/job 文件用 u16 存键长，超过 65535 会截断长度、把后续记录读歪；
 /// 正常实体（姓名/电话/身份证/地址/邮编/经办人）远小于这个上限，超长键一律丢弃。
@@ -620,10 +633,105 @@ fn read_job(path: &Path) -> Result<(usize, Vec<Ent>)> {
     Ok((rows, ents))
 }
 
+// ---------- 「解析已完成、只差合并」检查点 ----------
+//
+// 合并阶段（写字典 / postings / refs）在几十亿条记录上要跑几个钟头，之前只要在这段时间里
+// 崩一次（内存、脏数据、误按 Ctrl-C），下次启动就会把 spool 里的 run 文件当半成品删掉，
+// 几十个小时的解析从头再来一遍。解析一结束就落一个检查点：下次如果 run 文件都在，
+// 直接跳到合并，解析不再重做。
+
+#[derive(Clone)]
+struct ParseState {
+    jobs: usize,
+    runs: usize,
+    recno: u64,
+    orig_n: u64,
+    multi_name: u64,
+    multi_id: u64,
+}
+
+fn parse_state_path(spool: &Path) -> PathBuf {
+    spool.join("parse-done.json")
+}
+
+fn save_parse_state(spool: &Path, st: &ParseState) -> Result<()> {
+    let p = parse_state_path(spool);
+    let tmp = p.with_extension("tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_vec(&json!({
+            "jobs": st.jobs,
+            "runs": st.runs,
+            "recno": st.recno,
+            "orig_n": st.orig_n,
+            "multi_name": st.multi_name,
+            "multi_id": st.multi_id,
+        }))?,
+    )?;
+    fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+/// 读检查点并核对 run 文件是否齐全；任何一项对不上就返回 None（老老实实重跑解析）。
+fn load_parse_state(spool: &Path, jobs: usize) -> Option<(ParseState, Vec<PathBuf>)> {
+    let txt = fs::read(parse_state_path(spool)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&txt).ok()?;
+    let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    if n("jobs") as usize != jobs || n("runs") == 0 {
+        return None;
+    }
+    let mut runs: Vec<PathBuf> = fs::read_dir(spool)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|x| x.to_string_lossy())
+                .map(|s| s.starts_with("run-") && s.ends_with(".bin"))
+                .unwrap_or(false)
+        })
+        .collect();
+    runs.sort();
+    if runs.len() != n("runs") as usize {
+        return None;
+    }
+    let st = ParseState {
+        jobs: n("jobs") as usize,
+        runs: runs.len(),
+        recno: n("recno"),
+        orig_n: n("orig_n"),
+        multi_name: n("multi_name"),
+        multi_id: n("multi_id"),
+    };
+    Some((st, runs))
+}
+
+/// 未封代的目录里有多少个已落盘 run（排序+归一化的成果，合并阶段直接用）
+fn count_runs(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir.join("spool"))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let s = e.file_name().to_string_lossy().into_owned();
+                    s.starts_with("run-") && s.ends_with(".bin")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn gen_stamp(name: &str) -> u64 {
+    name.strip_prefix("gen-")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 /// 找一个可以接着跑的代目录：未封代（没有 manifest.json）且指纹一致。
-/// 指纹对不上的未封代直接删掉 —— 那是参数/输入变过留下的半成品。
-fn pick_gen(root: &Path, fresh: &str, sig: u64) -> (String, PathBuf) {
+/// 指纹对不上的未封代：**盘上有 run 就绝不删**（那可能是几个小时解析的成果），
+/// 只在 `--resume-merge` 明确要求时才拿来续跑；盘上一个 run 都没有的空壳才清掉。
+fn pick_gen(root: &Path, fresh: &str, sig: u64, want_orphan: bool) -> (String, PathBuf, bool) {
     let mut found: Option<String> = None;
+    let mut orphan: Option<(String, usize)> = None;
     if let Ok(rd) = fs::read_dir(root) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -644,17 +752,38 @@ fn pick_gen(root: &Path, fresh: &str, sig: u64) -> (String, PathBuf) {
                 found = Some(name);
                 break;
             }
-            eprintln!("  清掉一个作废的临时段 {}（输入或参数变了，没法接着用）", name);
-            let _ = fs::remove_dir_all(&p);
+            let runs = count_runs(&p);
+            if runs > 0 {
+                // 输入目录后来又冒出新文件、或者已入库的文件变了，指纹就会对不上。
+                // 但 run 文件是实打实的解析成果，删了等于白跑几个小时 —— 保留。
+                eprintln!(
+                    "  保留未封段 {}（{} 个 run 在盘上；指纹对不上不自动复用，需要时加 --resume-merge）",
+                    name, runs
+                );
+                if orphan.as_ref().map(|(n, _)| gen_stamp(&name) > gen_stamp(n)).unwrap_or(true) {
+                    orphan = Some((name, runs));
+                }
+            } else {
+                eprintln!("  清掉一个空壳临时段 {}（输入或参数变了，且没有已解析的 run）", name);
+                let _ = fs::remove_dir_all(&p);
+            }
         }
     }
-    match found {
-        Some(n) => {
+    if let Some(n) = found {
+        let p = root.join(&n);
+        return (n, p, false);
+    }
+    if want_orphan {
+        if let Some((n, runs)) = orphan {
+            eprintln!(
+                "  续跑：指纹对不上，但按 --resume-merge 复用 {} 的 {} 个 run（不再重新解析）",
+                n, runs
+            );
             let p = root.join(&n);
-            (n, p)
+            return (n, p, true);
         }
-        None => (fresh.to_string(), root.join(fresh)),
     }
+    (fresh.to_string(), root.join(fresh), false)
 }
 
 struct HeapItem {
@@ -750,6 +879,9 @@ pub struct BuildOpts {
     /// 写 orig.dat（每条记录 8 字节的来源文件序号+行号）。默认不写：终端用户不看来源，
     /// 而它占库容 16%。要 `audit` 追到原文行时才开
     pub orig: bool,
+    /// 旧版本留下的半成品没有「解析已完成」检查点，但 run 文件确实都在：强行只做合并。
+    /// 只在确认「上次是在合并阶段崩的」时用，别在别的场合乱开
+    pub resume_merge: bool,
     /// 严格校验：校验位不过的身份证、号段没分配的手机号，解析出来就丢掉，不落库
     pub strict: bool,
     /// 并行搬运线程数（网络卷 → 本地盘）。单流在 SMB 上只有 10 MB/s，多流能到 3–6 倍
@@ -2317,7 +2449,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             let sizes: Vec<u64> = metas.iter().map(|x| x.0).collect();
             let to_stage = crate::stage::plan(&files, opts.stage);
             let sig = build_sig(&files, &metas, opts, threads);
-            let (stamp, out) = pick_gen(&opts.dir, &fresh_stamp, sig);
+            let (stamp, out, forced) = pick_gen(&opts.dir, &fresh_stamp, sig, opts.resume_merge);
             let resumed_gen = stamp != fresh_stamp;
             let (jobs, bytes_in) = build_jobs(&files, &sizes, threads, opts);
             if jobs.is_empty() {
@@ -2357,8 +2489,59 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     fs::create_dir_all(&out)?;
     let spool = out.join("spool");
     let jobs_dir = out.join("jobs");
-    // 复用旧代时，上一次留下的 run 文件属于作废的半成品（数据以 job 文件为准）
-    if resumed_gen {
+    // 上一次解析已经做完、只是合并阶段崩了：spool 里的 run 文件就是成果，不能删，
+    // 直接从合并继续（几十个小时的解析不再重做）。
+    let merge_resume: Option<(ParseState, Vec<PathBuf>)> = if resumed_gen {
+        let mut st = load_parse_state(&spool, jobs.len());
+        if st.is_none() && opts.resume_merge {
+            // 旧版本没有检查点：run 文件都在就强行按「解析已完成」续跑，
+            // 让上一次在合并阶段崩掉的几小时解析不至于白费。
+            let mut runs: Vec<PathBuf> = fs::read_dir(&spool)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name()
+                                .map(|x| x.to_string_lossy())
+                                .map(|s| s.starts_with("run-") && s.ends_with(".bin"))
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            runs.sort();
+            if !runs.is_empty() {
+                st = Some((
+                    ParseState {
+                        jobs: jobs.len(),
+                        runs: runs.len(),
+                        recno: 0,
+                        orig_n: 0,
+                        multi_name: 0,
+                        multi_id: 0,
+                    },
+                    runs,
+                ));
+            }
+        }
+        st
+    } else {
+        None
+    };
+    if resumed_gen && merge_resume.is_none() {
+        // 盘上有 run 却没有可信的解析检查点：以前这里直接 remove_dir_all，
+        // 把几个小时解析的成果当垃圾清了。现在宁可停下让人决定。
+        let runs = count_runs(&spool);
+        if runs > 0 {
+            anyhow::bail!(
+                "{} 里有 {} 个 run（解析成果）但没有解析检查点，不敢自动删。\n\
+                 想用这些 run 直接合并：重跑同一条命令并加 --resume-merge；\n\
+                 想彻底重来：手工删掉 {} 后重跑。",
+                spool.display(),
+                runs,
+                spool.display()
+            );
+        }
         let _ = fs::remove_dir_all(&spool);
     }
     fs::create_dir_all(&spool)?;
@@ -2367,25 +2550,40 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         out.join("build.json"),
         serde_json::to_vec(&json!({"sig": format!("{:016x}", sig), "parser": crate::parse::PARSE_VERSION}))?,
     )?;
-    if resumed_gen {
+    if let Some((st, _rs)) = &merge_resume {
+        println!(
+            "断点续跑：{} 的解析已完成（{} 段 · {} 条记录 · {} 个 run），直接从合并继续",
+            stamp,
+            fmt_num(st.jobs as u64),
+            fmt_num(st.recno),
+            fmt_num(st.runs as u64)
+        );
+        // 别再去网络卷把几百 GB 重新拷一遍：解析已经不需要源文件了
+        for b in to_stage.iter_mut() {
+            *b = false;
+        }
+    } else if resumed_gen {
         println!("断点续跑：复用上一代目录 {}（已完成的解析分段直接回放）", stamp);
     }
 
     let mut chunk: Vec<Ent> = Vec::with_capacity(opts.chunk);
     let mut chunk_bytes: u64 = 0;
-    let mut runs: Vec<PathBuf> = Vec::new();
-    let mut recno: u32 = 0;
+    let (mut runs, mut recno): (Vec<PathBuf>, u32) = match &merge_resume {
+        Some((st, rs)) => (rs.clone(), st.recno.min(u32::MAX as u64) as u32),
+        None => (Vec::new(), 0u32),
+    };
     // 每条记录的来源：高 32 位文件序号、低 32 位行号。写进 orig.dat，
     // audit 直接告诉你「这条关联来自哪个文件的第几行」。
     // 来源表按需才写：终端用户不看"这条来自哪个文件第几行"，而它占库容 16%
-    let mut orig_w: Option<BufWriter<File>> = if opts.orig {
+    // （合并续跑时不能再 create：那会把上一次已经写好的 orig.dat 清空）
+    let mut orig_w: Option<BufWriter<File>> = if opts.orig && merge_resume.is_none() {
         Some(BufWriter::with_capacity(1 << 20, File::create(out.join("orig.dat"))?))
     } else {
         None
     };
-    let mut orig_n: u64 = 0;
-    let mut multi_name: u64 = 0;
-    let mut multi_id: u64 = 0;
+    let mut orig_n: u64 = merge_resume.as_ref().map(|(s, _)| s.orig_n).unwrap_or(0);
+    let mut multi_name: u64 = merge_resume.as_ref().map(|(s, _)| s.multi_name).unwrap_or(0);
+    let mut multi_id: u64 = merge_resume.as_ref().map(|(s, _)| s.multi_id).unwrap_or(0);
     let t_begin = std::time::Instant::now();
 
     let mut spent_sort = std::time::Duration::ZERO;
@@ -2705,6 +2903,14 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     });
     let _prog_guard = ProgGuard(prog.clone(), Some(mon_handle));
 
+    // 合并续跑：解析阶段整个空转，进度上显得出来的数字照旧
+    let no_parse = merge_resume.is_some();
+    if no_parse {
+        prog.jobs_done.store(jobs.len(), Ordering::Relaxed);
+        prog.recs.store(recno as u64, Ordering::Relaxed);
+        prog.phase.store(1, Ordering::Relaxed);
+    }
+
     let slots: Vec<Slot> = (0..files.len()).map(|_| Slot::new()).collect();
     let remain: Vec<AtomicUsize> = (0..files.len())
         .map(|fi| AtomicUsize::new(jobs.iter().filter(|j| j.file == fi).count()))
@@ -2867,6 +3073,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             let sizes_ref = &sizes;
             let changed_ref = &src_changed;
             scope.spawn(move || loop {
+                // 解析已经做完了（只差合并）：worker 直接退出，别把源文件再读一遍
+                if no_parse {
+                    break;
+                }
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i >= jobs_ref.len() {
                     break;
@@ -3188,7 +3398,26 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         }
     }
     flush_chunk(&mut chunk, &mut runs)?;
-    eprintln!("  合并写段：{} 个 run · 请稍候…", runs.len());
+    if merge_resume.is_none() {
+        // 解析到此结束：落检查点。合并阶段崩了（内存、Ctrl-C、磁盘满）下次直接从合并继续，
+        // 不把几十个小时的解析再做一遍。
+        let st = ParseState {
+            jobs: jobs.len(),
+            runs: runs.len(),
+            recno: recno as u64,
+            orig_n,
+            multi_name,
+            multi_id,
+        };
+        if let Err(e) = save_parse_state(&spool, &st) {
+            eprintln!("  提示：解析检查点写失败（合并阶段崩了就得重跑解析）：{e}");
+        }
+    }
+    if no_parse {
+        println!("  合并续跑：解析已完成（{} 个 run 在盘上），跳过解析直接归并", fmt_num(runs.len() as u64));
+    } else {
+        eprintln!("  合并写段：{} 个 run · 请稍候…", runs.len());
+    }
     if runs.is_empty() {
         anyhow::bail!("没有解析出任何数据（检查 --format / --pattern）");
     }
@@ -3326,6 +3555,13 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
     for p in post.iter_mut() {
         p.flush()?;
+    }
+    let run_dropped = RUN_DROPPED_ENTS.swap(0, Ordering::Relaxed);
+    if run_dropped > 0 {
+        eprintln!(
+            "  ⚠️  跳过 {} 条非法实体（run 里早前版本留下的脏记录：类型越界/键超长）",
+            fmt_num(run_dropped)
+        );
     }
     for (i, k) in Kind::ALL.iter().enumerate() {
         fs::write(out.join(format!("cnt-{}.bin", k.as_str())), &cnt[i])?;
@@ -4502,6 +4738,54 @@ mod tests {
     }
 
     #[test]
+    fn run_reader_skips_dirty_records_and_parse_state_roundtrips() {
+        // 一、run 文件里的脏记录（类型越界 / 键超长）只丢那一条，后面的照读
+        let d = tmp("dirtyrun");
+        let p = d.join("run-00000.bin");
+        let rec = |kind: u8, key: &str| {
+            let mut v = vec![kind];
+            v.extend_from_slice(&7u32.to_le_bytes());
+            v.push(0);
+            v.extend_from_slice(&(key.len() as u16).to_le_bytes());
+            v.extend_from_slice(key.as_bytes());
+            v
+        };
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&rec(3, "示例市示例区示例路1号"));
+        raw.extend_from_slice(&rec(129, "坏类型"));
+        raw.extend_from_slice(&rec(1, &"9".repeat(MAX_KEY_BYTES + 8)));
+        raw.extend_from_slice(&rec(1, "13900001234"));
+        fs::write(&p, &raw).unwrap();
+        {
+            let mut r = RunReader::new(&p).unwrap();
+            let mut keys = Vec::new();
+            while let Some(e) = r.next().unwrap() {
+                keys.push((e.kind, e.key.to_string()));
+            }
+            assert_eq!(keys.len(), 2, "{keys:?}");
+            assert_eq!(keys[0].0, 3);
+            assert_eq!(keys[1], (1u8, "13900001234".to_string()));
+            assert!(RUN_DROPPED_ENTS.load(Ordering::Relaxed) >= 2);
+        }
+
+        // 二、解析检查点：run 齐全才认，少一个就老老实实重跑解析
+        let spool = d.join("spool");
+        fs::create_dir_all(&spool).unwrap();
+        fs::write(spool.join("run-00000.bin"), &raw).unwrap();
+        fs::write(spool.join("run-00001.bin"), &raw).unwrap();
+        assert!(load_parse_state(&spool, 9).is_none(), "没有检查点不能续跑");
+        let st = ParseState { jobs: 9, runs: 2, recno: 12345, orig_n: 0, multi_name: 3, multi_id: 4 };
+        save_parse_state(&spool, &st).unwrap();
+        let (got, runs) = load_parse_state(&spool, 9).expect("检查点应能读回来");
+        assert_eq!((got.jobs, got.runs, got.recno, got.multi_id), (9, 2, 12345, 4));
+        assert_eq!(runs.len(), 2);
+        assert!(load_parse_state(&spool, 10).is_none(), "段数对不上不能续跑");
+        fs::remove_file(spool.join("run-00001.bin")).unwrap();
+        assert!(load_parse_state(&spool, 9).is_none(), "run 缺一个就不能续跑");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn sanitize_and_bad_job_are_safe() {
         let mut ents = vec![
             Ent { kind: 3, rec: 1, flags: 0, meta: 0, key: "正常地址".into() },
@@ -4611,6 +4895,7 @@ mod tests {
             rescan: false,
             ref_run_rows: 0,
             orig: false,
+            resume_merge: false,
             strict: false,
             copy_threads: 1,
             phone_segments: false,
@@ -4681,6 +4966,7 @@ mod tests {
             rescan: false,
             ref_run_rows: 0,
             orig: false,
+            resume_merge: false,
             strict: true,
             copy_threads: 4,
             phone_segments: false,
@@ -4746,6 +5032,7 @@ mod tests {
             mem_gb: 1.0,
             ref_run_rows: 0,
             orig: false,
+            resume_merge: false,
             strict: true,
             copy_threads: 4,
             phone_segments: false,
@@ -4785,6 +5072,7 @@ mod tests {
             mem_gb: 1.0,
             ref_run_rows: 0,
             orig: false,
+            resume_merge: false,
             strict: true,
             copy_threads: 2,
             phone_segments: true,
@@ -4850,6 +5138,7 @@ mod tests {
             // 测试数据用的是"看着像身份证"的合成字面量（校验位大多不过），
             // 所以单测里关掉严格校验；严格校验本身另有专门的用例
             orig: false,
+            resume_merge: false,
             strict: false,
             copy_threads: 1,
             phone_segments: false,
@@ -4923,6 +5212,7 @@ mod tests {
             mem_gb: 0.000001,
             ref_run_rows: 512,
             orig: false,
+            resume_merge: false,
             strict: false,
             copy_threads: 1,
             phone_segments: false,
