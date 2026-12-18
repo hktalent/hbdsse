@@ -848,6 +848,7 @@ const state = {
   lastQuery: '',        // 最近一次搜索词：切换类型开关后按新类型重查
   selected: null,
   view: {x:0, y:0, k:1},
+  fitMinK: 0, fitMaxK: 0,   // 自动适配视图的缩放上下限（自动布局/自动排布后保持文字可读）
   drag: null,
   panning: null,
   pinch: null,        // 触屏双指缩放：{d, mx, my, k, wx, wy, zoom}
@@ -1056,8 +1057,8 @@ function reduceCrossings(iters){
    规则：同一圈上相邻两个子节点之间至少留 MIN_GAP 的弧（世界坐标，够放下图标 + 两行标签），
    一圈装不下就往外再开一圈，而不是把半径无限制拉长 —— 半径拉到天上，
    一按"适配"把整张图缩进窗口，屏幕上照样挤成一团，还白白浪费了可视区域。 */
-const MIN_GAP = 100;    // 同圈相邻子节点的最小弧长（保证两个最大节点也不相碰）
-const RING0   = 128;    // 第一圈半径（父节点到子节点）
+const MIN_GAP = 62;     // 同圈相邻子节点的最小弧长：够放下图标和标签，又不会把线拉得老长
+const RING0   = 72;     // 第一圈半径（父节点到子节点）；整体收紧，适配后文字才看得清
 const RING_MAX = 12;    // 最多往外铺几圈，防病态数据
 
 /* 第 idx 个子节点（从 0 开始）落在第几圈、该圈半径与容量 */
@@ -1085,7 +1086,7 @@ function tick(n){
       let d2 = dx*dx+dy*dy || 0.01;
       if (d2 > 250000) continue;
       const d = Math.sqrt(d2);
-      let f = 1400 / d2;
+      let f = 820 / d2;
       // 近距硬核：进到两节点安全半径之内时再叠一层强斥力，避免贴在一起
       const need = ra + nodeClearance(b);
       if (d < need) f += (need - d) * 0.10;
@@ -1103,7 +1104,7 @@ function tick(n){
     const d = Math.sqrt(dx*dx+dy*dy) || 0.01;
     // 深的那头是子节点，它记着自己该待的圈半径（homeR）；子节点多，这条边就更长
     const deep = (a.level||0) >= (b.level||0) ? a : b;
-    const base = 132 + 40*Math.min(3, Math.log2(1+(e.weight||1)));
+    const base = 72 + 24*Math.min(3, Math.log2(1+(e.weight||1)));
     const target = Math.max(base, deep.homeR || 0);
     const f = (d - target) * 0.012;
     const fx = dx/d*f, fy = dy/d*f;
@@ -1157,7 +1158,7 @@ function layout(){
   runSim(120);
   reduceCrossings(700);
   state.gen++;
-  fitView();
+  fitView(AUTO_MIN_K, 0);   // 自动排布后至少保持 100% 缩放，保证节点文字看得清
   draw();
 }
 
@@ -1463,7 +1464,8 @@ function setMode3D(on){
 
 /* ---------- 绘制 ---------- */
 function radius(n){
-  return 7 + Math.min(13, Math.log2(1 + (n.hits||1)) * 2.2);
+  // 最小半径抬一点，缩到 100% 时图标内部细节也能看清
+  return 9 + Math.min(13, Math.log2(1 + (n.hits||1)) * 2.2);
 }
 
 const KIND_KEY = 'pii.kinds', STRICT_KEY = 'pii.strict';
@@ -3463,7 +3465,7 @@ function annealCrossings(budgetMs){
   while (performance.now() - t0 < budget && best > 0){
     const n = ns[(Math.random()*ns.length)|0];
     const ox = n.x, oy = n.y;
-    const amp = 30 + 180 * Math.max(0, 1 - (performance.now()-t0)/budget);
+    const amp = 16 + 84 * Math.max(0, 1 - (performance.now()-t0)/budget);
     n.x += (Math.random()-0.5) * amp;
     n.y += (Math.random()-0.5) * amp;
     k++;
@@ -3482,7 +3484,7 @@ function annealCrossings(budgetMs){
 /* 节点安全半径：图标本体 + 角标/标签的呼吸间距（世界坐标）。
    自动布局要求：任意两节点中心距 ≥ 两者安全半径之和；连线不穿过非端点节点的安全圈。 */
 function nodeClearance(n){
-  return radius(n) + 28;
+  return radius(n) + 16;
 }
 
 /* 点到线段的最短距离（用于判断连线是否压住节点） */
@@ -3544,7 +3546,7 @@ function separateEdgesFromNodes(rounds){
       const nx = -vy/len, ny = vx/len;        // 连线法向
       for (const m of ns){
         if (m === a || m === b) continue;
-        const need = nodeClearance(m) + 6;
+        const need = nodeClearance(m) + 2;
         const t = Math.max(0, Math.min(1, ((m.x-a.x)*vx + (m.y-a.y)*vy) / L2));
         const qx = a.x + vx*t, qy = a.y + vy*t;
         let dx = m.x - qx, dy = m.y - qy;
@@ -3583,7 +3585,7 @@ function layoutMetrics(){
     if (!a || !b || !shown(a) || !shown(b)) continue;
     for (const m of ns){
       if (m === a || m === b) continue;
-      if (pointSegDist(m.x, m.y, a.x, a.y, b.x, b.y) + 0.5 < nodeClearance(m) + 6) edgeHit++;
+      if (pointSegDist(m.x, m.y, a.x, a.y, b.x, b.y) + 0.5 < nodeClearance(m) + 2) edgeHit++;
     }
   }
   const cross = edgeCrossings();
@@ -3612,14 +3614,14 @@ function tightenLayout(){
       if (!a || !b || !shown(a) || !shown(b)) continue;
       for (const m of ns){
         if (m === a || m === b) continue;
-        if (pointSegDist(m.x, m.y, a.x, a.y, b.x, b.y) < nodeClearance(m) + 4) return false;
+        if (pointSegDist(m.x, m.y, a.x, a.y, b.x, b.y) < nodeClearance(m) + 2) return false;
       }
     }
     return true;
   };
   const cur = edgeCrossings();
   let keep = 1;
-  for (const sc of [0.95,0.9,0.85,0.8,0.75,0.7]){
+  for (const sc of [0.95,0.9,0.85,0.8,0.75,0.7,0.65,0.6,0.55,0.5]){
     put(sc);
     if (!spacingOK()) break;
     if (edgeCrossings() > cur) break;
@@ -3638,7 +3640,7 @@ function autoLayout(){
   for (let r = 0; r < restarts; r++){
     if (r){                                   // 重新撒点，跳出局部最优（黄金角圆盘，比纯随机均匀）
       const ga = Math.PI * (3 - Math.sqrt(5));
-      const R = 90 + 26 * Math.sqrt(ns.length);
+      const R = 66 + 18 * Math.sqrt(ns.length);
       ns.forEach((n, i) => {
         const rr = R * Math.sqrt((i + 0.5) / Math.max(1, ns.length));
         const a = i * ga;
@@ -3654,14 +3656,18 @@ function autoLayout(){
     separateEdgesFromNodes(8);               // 再把压在连线上的节点挪开
     resolveOverlaps(60);
     tightenLayout();                         // 再把散开的点收拢，别让 fitView 缩成 30%
-    resolveOverlaps(30);                     // 收拢/微调后的最终保险
+    resolveOverlaps(80);                     // 收拢后把节点间/连线上的挤压彻底松开
+    separateEdgesFromNodes(8);               // 连线不能从别的节点上穿过去
+    resolveOverlaps(30);
     const m = layoutMetrics();
     if (m.score < bestScore){ bestScore = m.score; bestPos = save(); bestM = m; }
     if (!m.score) break;
   }
   restore(bestPos);
   state.gen++;
-  fitView();
+  // 自动布局以「文字看得清」优先：适配时至少保持 100% 缩放；图再大也允许平移，
+  // 想看全图可以点「适配视图」。同时限制最大缩放，别让稀疏图把连线拉得过长。
+  fitView(AUTO_MIN_K, AUTO_MAX_K);
   draw();
   const bad = bestM ? (bestM.overlap + bestM.edgeHit) : 0;
   if (bad > 0){
@@ -3714,7 +3720,7 @@ ctxEl.addEventListener('click', ev=>{
   const act = it.dataset.act, n = ctxNode;
   closeCtx();
   if (act === 'layout') autoLayout();
-  else if (act === 'fit'){ fitView(); draw(); }
+  else if (act === 'fit'){ fitViewAll(); draw(); }
   else if (act === 'clear') resetAll(false);
   else if (act === 'saveimg') saveGraphImage();
   else if (act === 'savesvg') saveGraphSVG();
@@ -3790,7 +3796,14 @@ cv.addEventListener('wheel', ev=>{
   draw();
 }, {passive:false});
 
-function fitView(){
+/* 自动布局后的取景缩放范围：文字（11px）至少 100% 才看得清；上限防止小图放大过头 */
+const AUTO_MIN_K = 1, AUTO_MAX_K = 1.6;
+
+function fitView(minK, maxK){
+  if (minK === undefined) minK = state.fitMinK || 0;
+  else state.fitMinK = minK;
+  if (maxK === undefined) maxK = state.fitMaxK || 0;
+  else state.fitMaxK = maxK;
   if (state.mode === '3d'){
     state.r3 = { yaw: 0.55, pitch: -0.30, zoom: 1 };
     draw();
@@ -3807,11 +3820,21 @@ function fitView(){
   // 边距随窗口自适应、尽量让图形占满窗口：小屏只留很窄的安全边，大屏也收紧
   const pad = Math.round(Math.max(10, Math.min(28, Math.min(W, H) * 0.035)));
   const spanX = Math.max(1, maxx-minx), spanY = Math.max(1, maxy-miny);
-  const k = Math.min(4, Math.max(0.12, Math.min((W-pad*2)/spanX, (H-pad*2)/spanY)));
+  const fitK = Math.min((W-pad*2)/spanX, (H-pad*2)/spanY);
+  let k = Math.min(4, Math.max(0.12, fitK));
+  if (minK && k < minK) k = Math.min(4, minK);
+  if (maxK && k > maxK) k = Math.max(0.12, maxK);
   state.view.k = k; state.fitted = true;
   state.view.x = W/2 - (minx+maxx)/2*k;
   state.view.y = H/2 - (miny+maxy)/2*k;
   draw();
+}
+
+/* 显式「适配视图」：不受自动布局的可读缩放下限约束，完整显示整张图 */
+function fitViewAll(){
+  state.fitMinK = 0;
+  state.fitMaxK = 0;
+  fitView(0, 0);
 }
 
 function fitNode(n){
@@ -4412,7 +4435,7 @@ async function startApp(){
   qBox.addEventListener('keydown', e=>{
     if (e.key === 'Enter') doSearch(e.target.value);
   });
-  document.getElementById('fit').onclick = fitView;
+  document.getElementById('fit').onclick = fitViewAll;
   document.getElementById('mode3d').onclick = ()=> setMode3D(state.mode !== '3d');
   document.getElementById('tglLeft').onclick = ()=> togglePanel('left');
   document.getElementById('tglRight').onclick = ()=> togglePanel('right');
