@@ -1,11 +1,11 @@
 /*
  * 站点页脚公共链接 —— 【自动生成，请勿直接修改本文件】
  *
- * 数据源：<site-links>/links.json
- * 模板　：<site-links>/footer.template.js
- * 重新生成：python3 <site-links>/sync.py
+ * 数据源：/Users/51pwn/MyWork/site-links/links.json
+ * 模板　：/Users/51pwn/MyWork/site-links/footer.template.js
+ * 重新生成：python3 /Users/51pwn/MyWork/site-links/sync.py
  *
- * 生成时间：2026-12-13 22:11:31　版本：20261127b　站点：pii-graph
+ * 生成时间：2026-12-17 22:31:30　版本：20261127b　站点：pii-graph
  */
 (function () {
   var CFG = {
@@ -47,17 +47,17 @@
       },
       {
         "label": "远程管理",
-        "href": "http://127.0.0.1:8088",
+        "href": "http://192.168.0.136:8088",
         "external": true
       },
       {
         "label": "域名管理",
-        "href": "http://127.0.0.1:8787",
+        "href": "http://192.168.0.136:8787",
         "external": true
       },
       {
         "label": "网络监控",
-        "href": "http://127.0.0.1:8899",
+        "href": "http://192.168.0.136:8899",
         "external": true
       },
       {
