@@ -1165,6 +1165,18 @@ pub fn precheck(
             why: "工作簿（预检跳过）".into(),
         });
     }
+    if crate::parse::ibd::is_ibd(path) || format == Format::Ibd {
+        // MySQL InnoDB 表空间也是二进制；同名 .frm 存在才交给 IBD 解析器
+        if crate::parse::ibd::find_frm(path).is_ok() {
+            return Ok(Verdict {
+                usable: true,
+                rows: 0,
+                kinds: 0,
+                why: "MySQL .ibd（预检跳过）".into(),
+            });
+        }
+        return Ok(skip("缺少同名 .frm，无法解析 .ibd".into()));
+    }
 
     let is_sql = path
         .extension()
@@ -1415,6 +1427,44 @@ fn rows_of(
     use crate::parse::{decode_bytes, Format};
 
     let mut rows = 0usize;
+
+    if format == Format::Ibd || crate::parse::ibd::is_ibd(path) {
+        let mut dp = crate::parse::delimited::DelimParser::new(Some(b'\t'));
+        let re: Option<crate::parse::regexp::RegexParser> = None;
+        let mut push = |r: RawRow| {
+            if r.ents.len() < 2 {
+                return;
+            }
+            let rec = rows as u32;
+            rows += 1;
+            let meta = r.line as u64;
+            for e in &r.ents {
+                out.push(Ent {
+                    kind: e.kind as u8,
+                    rec,
+                    flags: e.flags,
+                    meta,
+                    key: e.key.clone().into_boxed_str(),
+                });
+            }
+        };
+        let st = crate::parse::ibd::for_each_row(path, 0, |rid, vals| {
+            let line = crate::parse::ibd::row_to_tsv(vals);
+            if line.is_empty() {
+                return Ok(true);
+            }
+            let _ = rid;
+            handle(&line, false, &re, &mut dp, &mut push);
+            Ok(true)
+        })?;
+        for r in dp.finish() {
+            push(r);
+        }
+        if let Some(f) = on_bytes {
+            f(st.bytes_scanned);
+        }
+        return Ok(rows);
+    }
 
     if crate::parse::sheet::is_sheet(path) {
         // 表格：meta = sheet << 24 | row，出问题能直接定位到第几个工作表的第几行
@@ -1760,7 +1810,8 @@ fn build_jobs(files: &[PathBuf], sizes: &[u64], threads: usize, opts: &BuildOpts
         // 表格、SQL dump、VCF 不能按字节切：
         // 一个语句 / 一个工作簿 / 一张 vCard（BEGIN…END 可能跨任意行，还被 PHOTO 折行撑大）是整体
         let ext_vcf = crate::parse::vcf::ext_is_vcf(path);
-        let hard_whole = crate::parse::sheet::is_sheet(path) || ext_sql || ext_vcf;
+        let ext_ibd = crate::parse::ibd::is_ibd(path);
+        let hard_whole = crate::parse::sheet::is_sheet(path) || ext_sql || ext_vcf || ext_ibd;
         if threads > 1 && size > 2 * TASK_BYTES && !hard_whole {
             let plan = match plan_for_file(path, opts.format, &opts.pattern) {
                 Ok(p) => p,

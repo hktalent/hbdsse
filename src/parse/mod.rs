@@ -13,6 +13,7 @@ pub const PARSE_VERSION: u32 = 4;
 
 pub mod delimited;
 pub mod detect;
+pub mod ibd;
 pub mod labeled;
 pub mod regexp;
 pub mod sql;
@@ -47,6 +48,10 @@ pub enum Format {
     Regex,
     /// vCard / VCF 联系人文件（BEGIN:VCARD…END:VCARD 多行记录）
     Vcf,
+    /// MySQL InnoDB 表空间（.ibd + 同名 .frm）
+    Ibd,
+    /// Oracle exp/imp dmp 导出文件（需配合 dmp 抽取或 --only-dmp）
+    Dmp,
 }
 
 impl Format {
@@ -57,6 +62,8 @@ impl Format {
             "sql" => Format::Sql,
             "regex" | "re" => Format::Regex,
             "vcf" | "vcard" => Format::Vcf,
+            "ibd" | "mysql" | "innodb" => Format::Ibd,
+            "dmp" => Format::Dmp,
             _ => Format::Auto,
         }
     }

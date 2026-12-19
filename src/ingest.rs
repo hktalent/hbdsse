@@ -457,11 +457,7 @@ fn supported(p: &Path) -> bool {
     }
     match p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()) {
         None => true, // 无扩展名的纯文本也收
-        Some(e) => matches!(
-            e.as_str(),
-            "txt" | "csv" | "tsv" | "psv" | "dsv" | "dat" | "sql" | "xls" | "xlsx" | "xlsm"
-                | "xlsb" | "ods" | "log" | "lst" | "data" | "vcf" | "vcard"
-        ),
+        Some(e) => crate::import::is_supported_extension(&e),
     }
 }
 
@@ -549,6 +545,106 @@ fn parse_sheet_file(
     });
 }
 
+/// MySQL InnoDB .ibd：通过 .frm 解出列值 → 按 TSV 喂给统一的 DelimParser / PII 识别。
+fn parse_ibd_file(
+    task: &FileTask,
+    tx: &SyncSender<Msg>,
+    ckpt_secs: u64,
+    limit: &Arc<AtomicU64>,
+    limit_on: bool,
+) {
+    let path = &task.path;
+    let key = format!("ckpt:v{}:{}", crate::parse::PARSE_VERSION, path.display());
+    let mut rows = 0u64;
+    let mut batch: Vec<RawRow> = Vec::with_capacity(4096);
+    let mut last_ck = Instant::now();
+    let mut delim = DelimParser::new(Some(b'\t'));
+    let mut send = |b: &mut Vec<RawRow>| {
+        if !b.is_empty() {
+            let v = std::mem::take(b);
+            let _ = tx.send(Msg::Batch(v));
+            *b = Vec::with_capacity(4096);
+        }
+    };
+    let mut stopped = false;
+    let res = crate::parse::ibd::for_each_row(path, 0, |_ri, row| {
+        let line = crate::parse::ibd::row_to_tsv(row);
+        if !line.is_empty() {
+            if let Some(r) = delim.feed(&line) {
+                rows += 1;
+                batch.push(r);
+            }
+            for r in delim.drain() {
+                rows += 1;
+                batch.push(r);
+            }
+        }
+        if batch.len() >= 4096 {
+            send(&mut batch);
+        }
+        if last_ck.elapsed() >= Duration::from_secs(ckpt_secs) {
+            let _ = tx.send(Msg::Ckpt {
+                key: key.clone(),
+                ck: Ckpt {
+                    offset: task.size,
+                    rows,
+                    size: task.size,
+                    mtime: task.mtime,
+                    done: false,
+                },
+            });
+            last_ck = Instant::now();
+        }
+        if limit_on && limit.load(Ordering::Relaxed) == 0 {
+            stopped = true;
+            return Ok(false);
+        }
+        Ok(true)
+    });
+    for r in delim.finish() {
+        rows += 1;
+        batch.push(r);
+    }
+    send(&mut batch);
+    match res {
+        Ok(st) => {
+            if st.rows == 0 {
+                eprintln!("警告：{} 没有解析出记录（.frm 是否同名？）", path.display());
+            }
+            let done = !stopped;
+            let _ = tx.send(Msg::Ckpt {
+                key: key.clone(),
+                ck: Ckpt {
+                    offset: if done { task.size } else { 0 },
+                    rows,
+                    size: task.size,
+                    mtime: task.mtime,
+                    done,
+                },
+            });
+            let _ = tx.send(Msg::Done {
+                key,
+                ck: Ckpt {
+                    offset: if done { task.size } else { 0 },
+                    rows,
+                    size: task.size,
+                    mtime: task.mtime,
+                    done,
+                },
+                errs: 0,
+            });
+        }
+        Err(e) => {
+            eprintln!("IBD 解析失败 {}: {e:#}", path.display());
+            let _ = tx.send(Msg::Done {
+                key,
+                ck: Ckpt { offset: 0, rows, size: task.size, mtime: task.mtime, done: false },
+                errs: 1,
+            });
+        }
+    }
+}
+
 /// 是不是明显的分隔符格式（一行里至少 2 个 ASCII 分隔符）
 fn looks_delimited(s: &str) -> bool {
     crate::parse::looks_delimited(s)
@@ -571,9 +667,23 @@ fn parse_file(
 ) {
     let path = &task.path;
     let key = format!("ckpt:v{}:{}", crate::parse::PARSE_VERSION, path.display());
-    if crate::parse::sheet::is_sheet(path) {
-        parse_sheet_file(task, tx, ckpt_secs, limit, limit_on);
-        return;
+    match crate::import::route(path, opts.format) {
+        crate::import::Route::Sheet => {
+            parse_sheet_file(task, tx, ckpt_secs, limit, limit_on);
+            return;
+        }
+        crate::import::Route::Ibd => {
+            parse_ibd_file(task, tx, ckpt_secs, limit, limit_on);
+            return;
+        }
+        crate::import::Route::Dmp => {
+            eprintln!(
+                "{} 是 Oracle DMP：请给 build/ingest 加 --only-dmp（会自动抽取为 TSV 再导入）",
+                path.display()
+            );
+            return;
+        }
+        _ => {}
     }
     let fmt = if opts.format == Format::Auto && is_sql(path) { Format::Sql } else { opts.format };
 

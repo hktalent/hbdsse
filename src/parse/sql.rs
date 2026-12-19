@@ -206,16 +206,28 @@ impl SqlParser {
 
         // 没有列名清单、也没有 CREATE TABLE 时，不能按位置硬猜（张冠李戴比丢数据更糟），
         // 但也不能整份丢掉：用和文本文件同一套「整列多数投票」从值本身定列类型。
+        let sample: Vec<Vec<String>> = tuples.iter().take(200).cloned().collect();
         let mut mapping = cols
             .or_else(|| self.table_cols.get(&table).cloned())
             .unwrap_or_default();
-        if mapping.is_empty() {
-            let sample: Vec<Vec<String>> = tuples.iter().take(200).cloned().collect();
-            let voted = crate::parse::delimited::vote_columns(&sample);
-            if voted.iter().any(|f| !matches!(f, Field::Unknown | Field::Ignore)) {
-                self.table_cols.insert(table.clone(), voted.clone());
-                mapping = voted;
+        // 真实 dump 的表头常是 AAC001/AAC002 这类内部列名，建表语句能给出的列映射
+        // 可能全是 Unknown；此时不能直接放弃，要像分隔文本一样按值多数投票补齐未知列。
+        // 列数对不上（INSERT 少写了列）时才整体改用投票结果，避免把值投到错误列上。
+        let voted = crate::parse::delimited::vote_columns(&sample);
+        if mapping.len() == voted.len() && !mapping.is_empty() {
+            for (i, f) in mapping.iter_mut().enumerate() {
+                if matches!(*f, Field::Unknown | Field::Ignore)
+                    && !matches!(voted[i], Field::Unknown | Field::Ignore)
+                {
+                    *f = voted[i];
+                }
             }
+            self.table_cols.insert(table.clone(), mapping.clone());
+        } else if !voted.is_empty()
+            && voted.iter().any(|f| !matches!(f, Field::Unknown | Field::Ignore))
+        {
+            self.table_cols.insert(table.clone(), voted.clone());
+            mapping = voted;
         }
 
         let mut out = Vec::with_capacity(tuples.len());
@@ -341,6 +353,7 @@ fn extract_tuples(s: &str) -> Vec<Vec<String>> {
     let mut val = String::new();
     let mut in_str = false;
     let mut esc = false;
+    let mut depth = 0usize; // 元组内嵌括号深度（to_date(...)、函数调用、表达式）
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if in_str {
@@ -370,20 +383,35 @@ fn extract_tuples(s: &str) -> Vec<Vec<String>> {
         match c {
             '\'' => in_str = true,
             '(' => {
-                cur = Some(Vec::new());
-                val.clear();
+                if cur.is_some() {
+                    // Oracle/MySQL 的值里可能有 to_date(...)、point(...) 等函数调用
+                    depth += 1;
+                    val.push('(');
+                } else {
+                    cur = Some(Vec::new());
+                    val.clear();
+                    depth = 0;
+                }
             }
             ')' => {
-                if let Some(mut r) = cur.take() {
+                if cur.is_some() && depth > 0 {
+                    depth -= 1;
+                    val.push(')');
+                } else if let Some(mut r) = cur.take() {
                     r.push(val.trim().to_string());
                     val.clear();
+                    depth = 0;
                     rows.push(r);
                 }
             }
             ',' => {
                 if let Some(r) = cur.as_mut() {
-                    r.push(val.trim().to_string());
-                    val.clear();
+                    if depth == 0 {
+                        r.push(val.trim().to_string());
+                        val.clear();
+                    } else {
+                        val.push(',');
+                    }
                 }
             }
             _ => {
@@ -420,6 +448,21 @@ mod tests {
         assert!(kinds.contains(&Kind::IdCard));
         assert!(kinds.contains(&Kind::Phone));
         assert!(kinds.contains(&Kind::Address));
+    }
+
+    #[test]
+    fn oracle_to_date_and_cryptic_columns() {
+        // PL/SQL Developer 导出：列名是 AAC001/AAC002 这类内部名，值里带 to_date(...) 函数
+        let mut p = SqlParser::new();
+        let stmt = "insert into AC01 (AAC001, AAC002, AAC003) values ('010007024', '510102196511074390', '唐敏');";
+        let rows = p.parse(stmt);
+        assert_eq!(rows.len(), 1, "to_date/内部列名不应导致整行丢失");
+        let kinds: Vec<Kind> = rows[0].ents.iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&Kind::IdCard));
+        assert!(kinds.contains(&Kind::Name));
+        let stmt2 = "insert into AC01 (AAC001, AAC006, AAC002, AAC003) values ('010007025', to_date('16-08-1968', 'dd-mm-yyyy'), '510102196808167950', '张文');";
+        let rows2 = p.parse(stmt2);
+        assert_eq!(rows2.len(), 1, "嵌套 to_date(...) 不应切断元组");
     }
 
     #[test]

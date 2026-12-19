@@ -126,9 +126,104 @@ fn kind_name(k: crate::model::Kind) -> &'static str {
     k.as_str()
 }
 
+fn scan_ibd(path: &Path, limit: u64, show: usize) -> Result<(u64, u64, [u64; 6])> {
+    let md = std::fs::metadata(path)?;
+    println!("\n== {} ==", path.display());
+    println!("   MySQL InnoDB 表空间 {} · 通过同名 .frm 解析列", human(md.len()));
+    let frm = match crate::parse::ibd::find_frm(path) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("   ❌ {e:#}");
+            return Ok((0, 0, [0; 6]));
+        }
+    };
+    match crate::parse::ibd::parse_frm(&frm) {
+        Ok(sch) => {
+            let cols: Vec<&str> = sch.cols.iter().map(|c| c.name.as_str()).collect();
+            println!(
+                "   表结构 {}：{} 列 · 主键 {} · 预检 {} 列允许 NULL",
+                frm.display(),
+                cols.len(),
+                sch.pk.map(|i| sch.cols[i].name.as_str()).unwrap_or("(无，隐藏 DB_ROW_ID)"),
+                sch.nullable.len()
+            );
+            if show > 0 {
+                println!("   列：{}", cols.join(", "));
+            }
+        }
+        Err(e) => {
+            println!("   ❌ .frm 解析失败：{e:#}");
+            return Ok((0, 0, [0; 6]));
+        }
+    }
+    let cap = limit.max(show as u64).min(10000);
+    let mut kinds = [0u64; 6];
+    let mut rows = 0u64;
+    let mut ok = 0u64;
+    let mut shown = 0usize;
+    let mut delim = DelimParser::new(Some(b'\t'));
+    let st = crate::parse::ibd::for_each_row(path, cap, |ridx, vals| {
+        let line = crate::parse::ibd::row_to_tsv(vals);
+        let mut got: Vec<RawRow> = Vec::new();
+        if let Some(r) = delim.feed(&line) {
+            got.push(r);
+        }
+        got.extend(delim.drain());
+        for row in got {
+            rows += 1;
+            if row.ents.len() >= 2 {
+                ok += 1;
+            }
+            for e in &row.ents {
+                let i = e.kind as usize;
+                if i < 6 {
+                    kinds[i] += 1;
+                }
+            }
+            if shown < show {
+                shown += 1;
+                let parts: Vec<String> = row
+                    .ents
+                    .iter()
+                    .map(|e| format!("{}={}", kind_name(e.kind), e.key))
+                    .collect();
+                println!("   L{ridx:<5} {}", parts.join("  "));
+            }
+        }
+        Ok(true)
+    });
+    match st {
+        Ok(st) => {
+            for row in delim.finish() {
+                rows += 1;
+                if row.ents.len() >= 2 {
+                    ok += 1;
+                }
+            }
+            println!("   扫描 {} 个叶页 · {} 行，其中 {} 行可入库", st.leaf_pages, st.rows, ok);
+            if st.rows > 0 && ok == 0 {
+                println!("   提示：大表抽样前 {} 行可能没有 PII，可增大 --limit 再试", cap);
+            }
+            Ok((rows, ok, kinds))
+        }
+        Err(e) => {
+            println!("   ❌ .ibd 解析失败：{e:#}");
+            Ok((rows, ok, kinds))
+        }
+    }
+}
+
 fn scan_one(path: &Path, limit: u64, show: usize) -> Result<(u64, u64, [u64; 6])> {
-    if crate::parse::sheet::is_sheet(path) {
-        return scan_sheet(path, limit, show);
+    match crate::import::route(path, parse::Format::Auto) {
+        crate::import::Route::Sheet => return scan_sheet(path, limit, show),
+        crate::import::Route::Ibd => return scan_ibd(path, limit, show),
+        crate::import::Route::Dmp => {
+            println!("\n== {} ==", path.display());
+            println!("   这是 Oracle .dmp 导出文件：请用 dmp --input <file> --out <dir> 抽取，");
+            println!("   或 build/ingest --only-dmp --input <file> 自动抽取为 TSV 后导入。");
+            return Ok((0, 0, [0; 6]));
+        }
+        _ => {}
     }
     let md = std::fs::metadata(path)?;
     let ext = path

@@ -8,6 +8,7 @@ mod demo;
 mod dmp;
 mod graph;
 mod guard;
+mod import;
 mod ingest;
 mod model;
 mod normalize;
@@ -36,16 +37,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 导入 txt / sql 数据
+    /// 导入文本 / 表格 / SQL / vCard / MySQL .ibd 数据（--only-dmp 时只处理 Oracle .dmp）
     Ingest {
         #[arg(long, default_value = "db")]
         db: PathBuf,
         /// 文件或目录，可重复
         #[arg(long = "input", short = 'i', num_args = 1..)]
         input: Vec<PathBuf>,
-        /// auto | labeled | delimited | sql | regex
+        /// auto | labeled | delimited | sql | regex | ibd | dmp（详见 src/import 注册表）
         #[arg(long, default_value = "auto")]
         format: String,
+        /// 只处理输入中的 Oracle .dmp 文件（自动抽取为 TSV 后导入，忽略目录里的其他格式）
+        #[arg(long)]
+        only_dmp: bool,
         /// 配合 --format regex 使用，需带命名捕获组
         #[arg(long)]
         pattern: Option<String>,
@@ -73,6 +77,12 @@ enum Cmd {
         /// 清空数据库后重新导入
         #[arg(long)]
         reset: bool,
+    },
+    /// 列出导入格式注册表（每种格式支持的具体实现、扩展名、优先级）
+    Impls {
+        /// 只看某个格式：labeled | delimited | sql | regex | vcf | sheet | dmp | ibd
+        #[arg(long)]
+        family: Option<String>,
     },
     /// 诊断：不写库，看文件能不能读、列怎么切、每行产出几个实体
     Scan {
@@ -161,6 +171,9 @@ enum Cmd {
         input: Vec<PathBuf>,
         #[arg(long, default_value = "auto")]
         format: String,
+        /// 只处理输入中的 Oracle .dmp 文件（自动抽取为 TSV 后导入，忽略目录里的其他格式）
+        #[arg(long)]
+        only_dmp: bool,
         #[arg(long)]
         pattern: Option<String>,
         /// 排序块内存预算（条数）
@@ -502,7 +515,42 @@ fn open_graph_store(
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Ingest { db, input, format, pattern, workers, per_disk, ckpt_secs, batch, limit, resume, durable_immediate, reset } => {
+        Cmd::Impls { family } => {
+            let want = family.map(|f| f.to_ascii_lowercase());
+            println!("{:<10} {:<22} {:<20} {:<4} {}", "格式", "实现", "扩展名", "优先", "说明");
+            for s in crate::import::all_impls() {
+                if let Some(ref w) = want {
+                    if s.family.as_str() != w && s.family.label() != w {
+                        continue;
+                    }
+                }
+                let exts = if s.extensions.is_empty() {
+                    "(按内容/参数)".to_string()
+                } else {
+                    s.extensions.join(",")
+                };
+                println!(
+                    "{:<10} {:<22} {:<20} {:<4} {}",
+                    s.family.as_str(),
+                    s.id,
+                    exts,
+                    s.priority,
+                    s.description
+                );
+            }
+        }
+        Cmd::Ingest { db, input, format, only_dmp, pattern, workers, per_disk, ckpt_secs, batch, limit, resume, durable_immediate, reset } => {
+            let input = if only_dmp {
+                match crate::import::prepare_only_dmp(&input, &crate::import::dmp_cache_dir(&db)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("❌ {e:#}");
+                        return Ok(());
+                    }
+                }
+            } else {
+                input
+            };
             let batch = if batch == 0 {
                 let b = crate::store::auto_batch_rows();
                 println!(
@@ -531,7 +579,8 @@ fn main() -> Result<()> {
                 for p in &input {
                     eprintln!("     {}", p.display());
                 }
-                eprintln!("   收的后缀：txt csv tsv psv dsv dat log lst data sql vcf vcard xls xlsx xlsm xlsb ods，以及无扩展名文件。");
+                eprintln!("   收的后缀：txt csv tsv psv dsv dat log lst data sql vcf vcard xls xlsx xlsm xlsb ods ibd dmp，以及无扩展名文件；");
+                eprintln!("   Oracle .dmp 请加 --only-dmp（自动抽取为 TSV 再导入）；具体实现见 src/import 注册表。");
                 eprintln!("   先跑一次诊断：pii-graph scan --input <路径>");
                 eprintln!("   数据库没有被动过：{}", db.display());
                 return Ok(());
@@ -761,6 +810,7 @@ fn main() -> Result<()> {
             db,
             input,
             format,
+            only_dmp,
             pattern,
             chunk,
             threads,
@@ -780,6 +830,11 @@ fn main() -> Result<()> {
             redo,
             part_bytes,
         } => {
+            let input = if only_dmp {
+                crate::import::prepare_only_dmp(&input, &crate::import::dmp_cache_dir(&db))?
+            } else {
+                input
+            };
             let base = seg_db::BuildOpts {
                 dir: db.clone(),
                 inputs: input,
@@ -1620,7 +1675,6 @@ fn coverage(db: &std::path::Path, against: &[PathBuf], top: usize) -> Result<()>
 }
 
 fn walk_files(dir: &std::path::Path, out: &mut Vec<(PathBuf, u64)>) -> Result<()> {
-    const EXT: [&str; 10] = ["txt", "sql", "csv", "tsv", "vcf", "vcard", "xls", "xlsx", "xlsm", "xlsb"];
     let t0 = std::time::Instant::now();
     let mut last = std::time::Instant::now();
     let mut stack = vec![dir.to_path_buf()];
@@ -1642,7 +1696,7 @@ fn walk_files(dir: &std::path::Path, out: &mut Vec<(PathBuf, u64)>) -> Result<()
                     .extension()
                     .map(|x| x.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
-                if EXT.contains(&ext.as_str()) {
+                if ext.is_empty() || crate::import::is_supported_extension(&ext) {
                     out.push((p, md.len()));
                 }
                 if last.elapsed().as_secs() >= 2 {
