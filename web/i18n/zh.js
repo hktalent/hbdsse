@@ -226,6 +226,8 @@
     "stats.records": "记录",
     "stats.nodes": "节点",
     "stats.edges": "边",
+    "stats.uniqueIdcard": "去重身份证",
+    "stats.uniquePhone": "去重手机号",
     "stats.loadFail": "统计加载失败",
     "shape.notMobile": "不是手机号",
     "shape.notMobileStrict": "不是手机号（座机/服务号）",

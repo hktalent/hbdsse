@@ -226,6 +226,8 @@
     "stats.records": "Records",
     "stats.nodes": "Nodes",
     "stats.edges": "Edges",
+    "stats.uniqueIdcard": "Unique IDs",
+    "stats.uniquePhone": "Unique phones",
     "stats.loadFail": "Failed to load stats",
     "shape.notMobile": "Not a mobile",
     "shape.notMobileStrict": "Not a mobile (landline/service)",

@@ -443,6 +443,33 @@ impl Dict {
     }
 }
 
+/// 顺序遍历某类字典的全部键（按字典序、段内唯一），用于跨段去重计数。
+/// 一次只保留一个块，不把整份字典读进内存。
+pub(crate) struct SegKeyIter<'a> {
+    dict: &'a Dict,
+    block: usize,
+    buf: Vec<String>,
+    pos: usize,
+}
+
+impl<'a> SegKeyIter<'a> {
+    pub(crate) fn next_key(&mut self) -> Result<Option<String>> {
+        loop {
+            if self.pos < self.buf.len() {
+                let k = std::mem::replace(&mut self.buf[self.pos], String::new());
+                self.pos += 1;
+                return Ok(Some(k));
+            }
+            if self.block >= self.dict.nblocks() {
+                return Ok(None);
+            }
+            self.buf = self.dict.block_keys(self.block)?;
+            self.block += 1;
+            self.pos = 0;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 构建
 
 #[derive(Clone)]
@@ -4071,6 +4098,15 @@ pub fn current_stamp(root: &Path) -> String {
 }
 
 impl SegDb {
+    pub(crate) fn key_iter(&self, kind: Kind) -> SegKeyIter<'_> {
+        SegKeyIter {
+            dict: &self.dicts[kind as usize],
+            block: 0,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         let dir: &Path = &data_dir(root);
         let man: serde_json::Value = serde_json::from_slice(
@@ -5328,5 +5364,56 @@ mod tests {
         let nb = db.neighbors_grouped(pid, 100, 500).unwrap();
         let names = nb.0.get(&(Kind::Name as u8)).map(|v| v.len()).unwrap_or(0);
         assert_eq!(names, want.len(), "邻居数量不对");
+    }
+
+    #[test]
+    fn stats_cache_counts_unique_idcard_and_phone() {
+        let d = tmp("stats-cache");
+        let p = d.join("x.txt");
+        let s = "张三|510104199001011230|13900000009|四川省成都市示例路1号\n\
+                 李四|510111195506080384|13900000008|四川省成都市示例路2号\n\
+                 王五|510104199001011230|13900000008|四川省成都市示例路3号\n";
+        fs::write(&p, s).unwrap();
+        let db = d.join("db");
+        build(&BuildOpts {
+            dir: db.clone(),
+            inputs: vec![p],
+            format: crate::parse::Format::Auto,
+            pattern: None,
+            chunk: 1 << 20,
+            threads: 1,
+            stage: crate::stage::StageMode::Off,
+            stage_dir: None,
+            precheck: false,
+            job_cache: true,
+            job_cache_gb: 16.0,
+            rescan: false,
+            mem_gb: 0.000001,
+            ref_run_rows: 0,
+            orig: false,
+            resume_merge: false,
+            strict: false,
+            copy_threads: 1,
+            phone_segments: false,
+            redo: Vec::new(),
+        })
+        .unwrap();
+        use crate::store::GraphStore;
+        let parts = crate::parts::PartsDb::open(&db).unwrap();
+        let v = parts.stats().unwrap();
+        assert_eq!(v["unique_idcard"], 2, "3 行里只有 2 个不同身份证");
+        assert_eq!(v["unique_phone"], 2, "3 行里只有 2 个不同手机号");
+        assert!(v["nodes"].as_u64().unwrap() > 0, "节点数不能是 0");
+        assert!(db.join(crate::parts::STATS_CACHE).exists(), "统计缓存应写入库根目录");
+
+        // 缓存被改动/段指纹过期时必须重算，不能展示旧数字
+        let cp = db.join(crate::parts::STATS_CACHE);
+        let mut cache: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cp).unwrap()).unwrap();
+        cache["stamp"] = serde_json::json!("stale");
+        cache["unique_idcard"] = serde_json::json!(999);
+        fs::write(&cp, serde_json::to_vec(&cache).unwrap()).unwrap();
+        let v2 = parts.stats().unwrap();
+        assert_eq!(v2["unique_idcard"], 2, "缓存指纹不匹配应重算");
     }
 }

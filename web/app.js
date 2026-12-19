@@ -3784,8 +3784,12 @@ async function loadStats(){
             ? ` · <b style="color:#ffcf6b">${t('stats.loadingPart')}</b>`
             : ` <b style="color:#63d29a" title="${t('stats.syncedTitle')}">${t('stats.synced', {n: rl.parts})}</b>`;
       }
+      const uniq = (s.unique_idcard != null || s.unique_phone != null)
+        ? `${t('stats.uniqueIdcard')} ${fmt(s.unique_idcard)} · ${t('stats.uniquePhone')} ${fmt(s.unique_phone)}`
+        : '';
+      const sub = [uniq, per].filter(Boolean).join(' · ');
       el.innerHTML = `${t('stats.records')} ${fmt(s.records)} · ${t('stats.nodes')} ${fmt(s.nodes)} · ${t('stats.edges')} ${fmt(s.edges)}`
-        + `<br><span style="font-size:11px">${per}${sync}</span>`;
+        + `<br><span style="font-size:11px">${sub}${sync}</span>`;
     }
   }catch(e){ el.textContent = t('stats.loadFail'); }
 }

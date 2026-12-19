@@ -30,11 +30,16 @@ use crate::model::{Kind, KIND_COUNT};
 use crate::seg::{self, SegDb};
 use crate::store::{GraphStore, Neighbor, NodeRec};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// 段清单：每行 `<段号>\t<目录名>`，按段号升序。原子写（先写 tmp 再 rename）。
 pub const PARTS: &str = "PARTS";
+/// 去重身份证/手机号统计缓存文件（放在库根目录，随段指纹失效重算）。
+pub const STATS_CACHE: &str = "stats-cache.json";
+const STATS_CACHE_VERSION: u32 = 1;
+static COUNTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const IDX_MASK: u64 = (1u64 << 48) - 1;
 
@@ -591,6 +596,12 @@ impl GraphStore for PartsDb {
 
     fn stats(&self) -> Result<serde_json::Value> {
         let per_kind: Vec<u64> = self.per_kind.to_vec();
+        let per_kind_map: serde_json::Map<String, serde_json::Value> = Kind::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str().to_string(), serde_json::json!(self.per_kind[i])))
+            .collect();
+        let nodes: u64 = self.per_kind.iter().sum();
         let parts: Vec<serde_json::Value> = self
             .parts
             .iter()
@@ -605,16 +616,127 @@ impl GraphStore for PartsDb {
                 })
             })
             .collect();
-        Ok(serde_json::json!({
+        let counts = self.entity_counts_cached();
+        let mut v = serde_json::json!({
             "layout": "parts",
             "root": self.root.display().to_string(),
             "parts": parts,
             "records": self.records,
+            "nodes": nodes,
+            "per_kind": per_kind_map,
             "entities": per_kind,
             "edges": self.edges,
             "bytes_in": self.bytes_in,
-        }))
+        });
+        match counts {
+            Ok(c) => {
+                v["unique_idcard"] = serde_json::json!(c.unique_idcard);
+                v["unique_phone"] = serde_json::json!(c.unique_phone);
+                v["unique_computed_at"] = serde_json::json!(c.computed_at);
+            }
+            Err(e) => {
+                eprintln!("  ⚠️ 去重身份证/手机号统计失败：{e:#}");
+            }
+        }
+        Ok(v)
     }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EntityCounts {
+    pub version: u32,
+    pub stamp: String,
+    pub unique_idcard: u64,
+    pub unique_phone: u64,
+    pub computed_at: u64,
+}
+
+fn count_unique_kind(parts: &[Part], kind: Kind) -> Result<u64> {
+    let mut iters: Vec<seg::SegKeyIter<'_>> = parts.iter().map(|p| p.db.key_iter(kind)).collect();
+    let mut heap: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::new();
+    for (i, it) in iters.iter_mut().enumerate() {
+        if let Some(k) = it.next_key()? {
+            heap.push(Reverse((k, i)));
+        }
+    }
+    let mut last: Option<String> = None;
+    let mut n = 0u64;
+    while let Some(Reverse((key, i))) = heap.pop() {
+        if last.as_deref() != Some(key.as_str()) {
+            n += 1;
+            last = Some(key);
+        }
+        if let Some(next) = iters[i].next_key()? {
+            heap.push(Reverse((next, i)));
+        }
+    }
+    Ok(n)
+}
+
+impl PartsDb {
+    /// 跨段去重统计身份证/手机号数量。结果按段清单指纹缓存在 `<db>/stats-cache.json`，
+    /// 只有缓存缺失或段清单/manifest 变化时才重新扫描字典；并发请求只会算一次。
+    pub fn entity_counts_cached(&self) -> Result<EntityCounts> {
+        let stamp = self.stamp();
+        let path = self.root.join(STATS_CACHE);
+        if let Ok(c) = read_counts_cache(&path, &stamp) {
+            return Ok(c);
+        }
+        let _guard = COUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(c) = read_counts_cache(&path, &stamp) {
+            return Ok(c);
+        }
+        let t0 = std::time::Instant::now();
+        eprintln!("  ⏳ 首次生成去重实体统计（跨 {} 段扫描身份证/手机号字典，只此一次）…", self.parts.len());
+        let unique_idcard = count_unique_kind(&self.parts, Kind::IdCard)
+            .with_context(|| "统计去重身份证数量失败")?;
+        let unique_phone =
+            count_unique_kind(&self.parts, Kind::Phone).with_context(|| "统计去重手机号数量失败")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let c = EntityCounts {
+            version: STATS_CACHE_VERSION,
+            stamp,
+            unique_idcard,
+            unique_phone,
+            computed_at: now,
+        };
+        let tmp = self.root.join(format!(".{STATS_CACHE}.tmp"));
+        let write_res = serde_json::to_vec_pretty(&c)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| {
+                std::fs::write(&tmp, &b)?;
+                std::fs::rename(&tmp, &path)?;
+                Ok(())
+            });
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("  ⚠️ 写入统计缓存失败 {}：{e:#}", path.display());
+        } else {
+            eprintln!(
+                "  ✓ 去重统计完成：身份证 {} · 手机号 {} · 用时 {:.1}s（已缓存 {}）",
+                unique_idcard,
+                unique_phone,
+                t0.elapsed().as_secs_f64(),
+                path.display()
+            );
+        }
+        Ok(c)
+    }
+}
+
+fn read_counts_cache(path: &Path, stamp: &str) -> Result<EntityCounts> {
+    let txt = std::fs::read_to_string(path)?;
+    let c: EntityCounts = serde_json::from_str(&txt)?;
+    if c.version != STATS_CACHE_VERSION {
+        anyhow::bail!("统计缓存版本过旧");
+    }
+    if c.stamp != stamp {
+        anyhow::bail!("统计缓存对应的段已变化");
+    }
+    Ok(c)
 }
 
 impl PartsDb {
