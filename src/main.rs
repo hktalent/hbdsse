@@ -47,7 +47,7 @@ enum Cmd {
         /// auto | labeled | delimited | sql | regex | ibd | dmp（详见 src/import 注册表）
         #[arg(long, default_value = "auto")]
         format: String,
-        /// 只处理输入中的 Oracle .dmp 文件（自动抽取为 TSV 后导入，忽略目录里的其他格式）
+        /// 只处理输入中的 Oracle .dmp 文件（默认混合输入里的 .dmp 也会自动抽取，并与其他格式一起导入）
         #[arg(long)]
         only_dmp: bool,
         /// 配合 --format regex 使用，需带命名捕获组
@@ -172,7 +172,7 @@ enum Cmd {
         input: Vec<PathBuf>,
         #[arg(long, default_value = "auto")]
         format: String,
-        /// 只处理输入中的 Oracle .dmp 文件（自动抽取为 TSV 后导入，忽略目录里的其他格式）
+        /// 只处理输入中的 Oracle .dmp 文件（默认混合输入里的 .dmp 也会自动抽取，并与其他格式一起导入）
         #[arg(long)]
         only_dmp: bool,
         #[arg(long)]
@@ -541,16 +541,16 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Ingest { db, input, format, only_dmp, pattern, workers, per_disk, ckpt_secs, batch, limit, resume, durable_immediate, reset } => {
-            let input = if only_dmp {
-                match crate::import::prepare_only_dmp(&input, &crate::import::dmp_cache_dir(&db)) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("❌ {e:#}");
-                        return Ok(());
-                    }
+            let input = match crate::import::expand_inputs(
+                &input,
+                &crate::import::dmp_cache_dir(&db),
+                only_dmp,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("❌ {e:#}");
+                    return Ok(());
                 }
-            } else {
-                input
             };
             let batch = if batch == 0 {
                 let b = crate::store::auto_batch_rows();
@@ -831,11 +831,11 @@ fn main() -> Result<()> {
             redo,
             part_bytes,
         } => {
-            let input = if only_dmp {
-                crate::import::prepare_only_dmp(&input, &crate::import::dmp_cache_dir(&db))?
-            } else {
-                input
-            };
+            let input = crate::import::expand_inputs(
+                &input,
+                &crate::import::dmp_cache_dir(&db),
+                only_dmp,
+            )?;
             let base = seg_db::BuildOpts {
                 dir: db.clone(),
                 inputs: input,

@@ -254,46 +254,72 @@ pub fn collect_dmp_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// `--only-dmp`：只处理输入里的 dmp 文件（自动抽取为 TSV 目录后再走正常导入），
-/// 返回抽取后的 TSV 目录列表。抽取缓存放在 `<db>.dmp-out/`，支持断点续跑。
-pub fn prepare_only_dmp(inputs: &[PathBuf], cache_root: &Path) -> Result<Vec<PathBuf>> {
+/// 把输入里的 `.dmp` 统一抽取成 TSV 目录：
+///   - `only_dmp = true`：只返回抽取出的 TSV 目录（没有 dmp 直接报错）；
+///   - `only_dmp = false`：混合模式，保留原始输入里的非 dmp 文件与目录（目录后续遍历会跳过
+///     `.dmp`），并追加抽取出的 TSV 目录。这样 `--input a.dmp b.dmp some_dir --db` 这种
+///     混合写法也能同时处理 dmp 和目录里的 txt/csv/sql/xls/ibd 等格式。
+/// 抽取缓存放在 `<db>.dmp-out/<表名>-<路径指纹>/`，同一 dmp 可断点续跑，换文件不会串缓存。
+pub fn expand_inputs(
+    inputs: &[PathBuf],
+    cache_root: &Path,
+    only_dmp: bool,
+) -> Result<Vec<PathBuf>> {
     let dmps_raw = collect_dmp_files(inputs)?;
-    if dmps_raw.is_empty() {
+    if dmps_raw.is_empty() && only_dmp {
         bail!(
             "输入中没有找到 .dmp 文件（检查 --input 路径；只处理 dmp 时请把目录或 .dmp 文件传进来）"
         );
     }
-    let dd = dedup::dedup_files(dmps_raw, None)?;
-    dedup::print_report(&dd);
-    let dmps = dd.kept;
-    std::fs::create_dir_all(cache_root)?;
     let mut dirs = Vec::new();
-    for (i, dmp) in dmps.iter().enumerate() {
-        let stem = dmp
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("dump")
-            .replace(' ', "_");
-        let out = cache_root.join(format!("{i:02}-{stem}"));
-        eprintln!(
-            "DMP 抽取（只处理 dmp）：{} → {}",
-            dmp.display(),
-            out.display()
-        );
-        crate::dmp::run(&crate::dmp::DmpOpts {
-            input: dmp.clone(),
-            out: out.clone(),
-            tables: Vec::new(),
-            max_rows: 0,
-            scan: false,
-            min_ents: 2,
-            show: 0,
-            resume: true,
-        })
-        .map_err(|e| anyhow!("处理 DMP 失败 {}: {e:#}", dmp.display()))?;
-        dirs.push(out);
+    if !dmps_raw.is_empty() {
+        let dd = dedup::dedup_files(dmps_raw, None)?;
+        dedup::print_report(&dd);
+        let dmps = dd.kept;
+        std::fs::create_dir_all(cache_root)?;
+        for dmp in dmps.iter() {
+            let stem = dmp
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dump")
+                .replace(' ', "_");
+            let out = cache_root.join(format!("{stem}-{:016x}", crate::seg::path_fp(dmp)));
+            eprintln!(
+                "DMP 抽取{}：{} → {}",
+                if only_dmp { "（只处理 dmp）" } else { "（混合输入）" },
+                dmp.display(),
+                out.display()
+            );
+            crate::dmp::run(&crate::dmp::DmpOpts {
+                input: dmp.clone(),
+                out: out.clone(),
+                tables: Vec::new(),
+                max_rows: 0,
+                scan: false,
+                min_ents: 2,
+                show: 0,
+                resume: true,
+            })
+            .map_err(|e| anyhow!("处理 DMP 失败 {}: {e:#}", dmp.display()))?;
+            dirs.push(out);
+        }
     }
-    Ok(dirs)
+    if only_dmp {
+        return Ok(dirs);
+    }
+    // 混合模式：显式传入的 .dmp 文件由抽取目录替代；目录原样保留（收集时会跳过 .dmp）
+    let mut out: Vec<PathBuf> = inputs
+        .iter()
+        .filter(|p| !(p.is_file() && is_dmp_ext(p)))
+        .cloned()
+        .collect();
+    out.extend(dirs);
+    Ok(out)
+}
+
+/// `--only-dmp`：只处理输入里的 dmp 文件（自动抽取为 TSV 目录后再走正常导入）。
+pub fn prepare_only_dmp(inputs: &[PathBuf], cache_root: &Path) -> Result<Vec<PathBuf>> {
+    expand_inputs(inputs, cache_root, true)
 }
 
 /// 由库路径生成 dmp 抽取缓存目录（与库同级，方便复用/清理）。

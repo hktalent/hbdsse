@@ -466,6 +466,8 @@ fn supported(p: &Path) -> bool {
     }
     match p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()) {
         None => true, // 无扩展名的纯文本也收
+        // .dmp 由 expand_inputs 统一抽取成 TSV 目录，目录遍历时不再当普通文本收
+        Some(e) if e == "dmp" => false,
         Some(e) => crate::import::is_supported_extension(&e),
     }
 }
