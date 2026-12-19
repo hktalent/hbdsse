@@ -30,8 +30,7 @@ use crate::model::{Kind, KIND_COUNT};
 use crate::seg::{self, SegDb};
 use crate::store::{GraphStore, Neighbor, NodeRec};
 use anyhow::{Context, Result};
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// 段清单：每行 `<段号>\t<目录名>`，按段号升序。原子写（先写 tmp 再 rename）。
@@ -651,23 +650,162 @@ pub struct EntityCounts {
     pub computed_at: u64,
 }
 
-fn count_unique_kind(parts: &[Part], kind: Kind) -> Result<u64> {
-    let mut iters: Vec<seg::SegKeyIter<'_>> = parts.iter().map(|p| p.db.key_iter(kind)).collect();
-    let mut heap: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::new();
-    for (i, it) in iters.iter_mut().enumerate() {
-        if let Some(k) = it.next_key()? {
-            heap.push(Reverse((k, i)));
+/// 顺序读取 dict-<kind>.dat 的原始压缩记录：`[shared u8][suffix bytes][0]`。
+/// 块首记录的 shared=0（写侧 prev 清空），所以整份文件可以直接顺序解析，
+/// 不需要按 4KB 块 pread，也不给每个键分配 String。
+struct DictStream {
+    f: std::fs::File,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    eof: bool,
+    cur: Vec<u8>,
+}
+
+impl DictStream {
+    fn open(path: &Path) -> Result<Self> {
+        Ok(DictStream {
+            f: std::fs::File::open(path).with_context(|| format!("打开字典失败 {}", path.display()))?,
+            buf: vec![0u8; 1 << 20],
+            pos: 0,
+            len: 0,
+            eof: false,
+            cur: Vec::with_capacity(32),
+        })
+    }
+
+    fn fill(&mut self) -> Result<bool> {
+        if self.pos < self.len {
+            return Ok(true);
+        }
+        if self.eof {
+            return Ok(false);
+        }
+        loop {
+            match std::io::Read::read(&mut self.f, &mut self.buf) {
+                Ok(0) => {
+                    self.eof = true;
+                    self.pos = 0;
+                    self.len = 0;
+                    return Ok(false);
+                }
+                Ok(n) => {
+                    self.pos = 0;
+                    self.len = n;
+                    return Ok(true);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
     }
-    let mut last: Option<String> = None;
-    let mut n = 0u64;
-    while let Some(Reverse((key, i))) = heap.pop() {
-        if last.as_deref() != Some(key.as_str()) {
-            n += 1;
-            last = Some(key);
+
+    /// 读下一个键到 cur；文件结束返回 false
+    fn advance(&mut self) -> Result<bool> {
+        if !self.fill()? {
+            return Ok(false);
         }
-        if let Some(next) = iters[i].next_key()? {
-            heap.push(Reverse((next, i)));
+        let shared = self.buf[self.pos] as usize;
+        self.pos += 1;
+        if shared <= self.cur.len() {
+            self.cur.truncate(shared);
+        } else {
+            self.cur.clear();
+        }
+        loop {
+            if self.pos >= self.len && !self.fill()? {
+                return Ok(false);
+            }
+            let start = self.pos;
+            let end = self.len;
+            let mut zero = None;
+            let mut p = start;
+            // suffix 通常只有 8~18 字节，直接扫 NUL
+            while p < end {
+                if self.buf[p] == 0 {
+                    zero = Some(p);
+                    break;
+                }
+                p += 1;
+            }
+            match zero {
+                Some(z) => {
+                    self.cur.extend_from_slice(&self.buf[start..z]);
+                    self.pos = z + 1;
+                    return Ok(true);
+                }
+                None => {
+                    self.cur.extend_from_slice(&self.buf[start..end]);
+                    self.pos = end;
+                }
+            }
+        }
+    }
+
+    fn key(&self) -> &[u8] {
+        &self.cur
+    }
+}
+
+fn count_unique_kind(parts: &[Part], kind: Kind) -> Result<u64> {
+    let fname = format!("dict-{}.dat", kind.as_str());
+    let mut streams: Vec<DictStream> = parts
+        .iter()
+        .map(|p| DictStream::open(&p.db.dir.join(&fname)))
+        .collect::<Result<_>>()?;
+    let k = streams.len();
+    if k == 0 {
+        return Ok(0);
+    }
+    let mut alive = vec![false; k];
+    for (i, s) in streams.iter_mut().enumerate() {
+        alive[i] = s.advance()?;
+    }
+    // 败者树/锦标赛树：每次取最小只比较 log2(K) 次，而不是 K 次。
+    // data/db4 有约 10 亿个 phone/idcard 键，线性扫描会把比较次数放大到 8 倍。
+    let mut leaf_base = 1usize;
+    while leaf_base < k {
+        leaf_base <<= 1;
+    }
+    let mut tree = vec![usize::MAX; leaf_base * 2];
+    fn better(streams: &[DictStream], alive: &[bool], a: usize, b: usize) -> usize {
+        let a = if a != usize::MAX && alive[a] { a } else { usize::MAX };
+        let b = if b != usize::MAX && alive[b] { b } else { usize::MAX };
+        match (a, b) {
+            (usize::MAX, x) | (x, usize::MAX) => x,
+            (x, y) => {
+                if streams[x].key() <= streams[y].key() {
+                    x
+                } else {
+                    y
+                }
+            }
+        }
+    }
+    for i in 0..k {
+        tree[leaf_base + i] = if alive[i] { i } else { usize::MAX };
+    }
+    let mut p = leaf_base - 1;
+    while p > 0 {
+        tree[p] = better(&streams, &alive, tree[p * 2], tree[p * 2 + 1]);
+        p -= 1;
+    }
+    let mut last: Vec<u8> = Vec::with_capacity(32);
+    let mut n = 0u64;
+    while tree[1] != usize::MAX {
+        let i = tree[1];
+        if last.as_slice() != streams[i].key() {
+            n += 1;
+            last.clear();
+            last.extend_from_slice(streams[i].key());
+        }
+        alive[i] = streams[i].advance()?;
+        let mut pos = leaf_base + i;
+        tree[pos] = if alive[i] { i } else { usize::MAX };
+        pos >>= 1;
+        while pos > 0 {
+            tree[pos] = better(&streams, &alive, tree[pos * 2], tree[pos * 2 + 1]);
+            pos >>= 1;
         }
     }
     Ok(n)
@@ -687,11 +825,23 @@ impl PartsDb {
             return Ok(c);
         }
         let t0 = std::time::Instant::now();
-        eprintln!("  ⏳ 首次生成去重实体统计（跨 {} 段扫描身份证/手机号字典，只此一次）…", self.parts.len());
-        let unique_idcard = count_unique_kind(&self.parts, Kind::IdCard)
-            .with_context(|| "统计去重身份证数量失败")?;
-        let unique_phone =
-            count_unique_kind(&self.parts, Kind::Phone).with_context(|| "统计去重手机号数量失败")?;
+        eprintln!(
+            "  ⏳ 首次生成去重实体统计（跨 {} 段扫描身份证/手机号字典，只此一次）…",
+            self.parts.len()
+        );
+        let (unique_idcard, unique_phone) = std::thread::scope(|scope| -> Result<(u64, u64)> {
+            let hi = scope.spawn(|| count_unique_kind(&self.parts, Kind::IdCard));
+            let hp = scope.spawn(|| count_unique_kind(&self.parts, Kind::Phone));
+            let a = hi
+                .join()
+                .map_err(|_| anyhow::anyhow!("身份证统计线程异常退出"))?
+                .with_context(|| "统计去重身份证数量失败")?;
+            let b = hp
+                .join()
+                .map_err(|_| anyhow::anyhow!("手机号统计线程异常退出"))?
+                .with_context(|| "统计去重手机号数量失败")?;
+            Ok((a, b))
+        })?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -773,6 +923,21 @@ mod tests {
         }
         // 段号只在中间 8 位里，不会串到 kind 或 idx
         assert_eq!(gid(2, 3, 0) >> 48, (2 << 8) | 3);
+    }
+
+    #[test]
+    fn dict_stream_decodes_blocks_without_string_alloc() {
+        let path = std::env::temp_dir().join(format!("pgdict-stream-{}.dat", std::process::id()));
+        // 块1：abc → abde；块2 首条 shared=0 重置前缀：xyz → xy
+        let raw: Vec<u8> = b"\x00abc\x00\x02de\x00\x00xyz\x00\x01y\x00".to_vec();
+        std::fs::write(&path, raw).unwrap();
+        let mut s = DictStream::open(&path).unwrap();
+        let mut got = Vec::new();
+        while s.advance().unwrap() {
+            got.push(String::from_utf8_lossy(s.key()).into_owned());
+        }
+        assert_eq!(got, vec!["abc", "abde", "xyz", "xy"]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

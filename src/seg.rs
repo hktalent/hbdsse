@@ -443,33 +443,6 @@ impl Dict {
     }
 }
 
-/// 顺序遍历某类字典的全部键（按字典序、段内唯一），用于跨段去重计数。
-/// 一次只保留一个块，不把整份字典读进内存。
-pub(crate) struct SegKeyIter<'a> {
-    dict: &'a Dict,
-    block: usize,
-    buf: Vec<String>,
-    pos: usize,
-}
-
-impl<'a> SegKeyIter<'a> {
-    pub(crate) fn next_key(&mut self) -> Result<Option<String>> {
-        loop {
-            if self.pos < self.buf.len() {
-                let k = std::mem::replace(&mut self.buf[self.pos], String::new());
-                self.pos += 1;
-                return Ok(Some(k));
-            }
-            if self.block >= self.dict.nblocks() {
-                return Ok(None);
-            }
-            self.buf = self.dict.block_keys(self.block)?;
-            self.block += 1;
-            self.pos = 0;
-        }
-    }
-}
-
 // ---------------------------------------------------------------- 构建
 
 #[derive(Clone)]
@@ -4098,15 +4071,6 @@ pub fn current_stamp(root: &Path) -> String {
 }
 
 impl SegDb {
-    pub(crate) fn key_iter(&self, kind: Kind) -> SegKeyIter<'_> {
-        SegKeyIter {
-            dict: &self.dicts[kind as usize],
-            block: 0,
-            buf: Vec::new(),
-            pos: 0,
-        }
-    }
-
     pub fn open(root: &Path) -> Result<Self> {
         let dir: &Path = &data_dir(root);
         let man: serde_json::Value = serde_json::from_slice(
