@@ -198,9 +198,22 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
     }
     // 列本身判不出来（Unknown/Ignore）：从这格自由文本里捞所有能认出的字段
     if matches!(field, Field::Unknown | Field::Ignore) {
+        let mut tmp = Vec::new();
         for (k, key) in detect::scan_text(raw) {
-            out.push(crate::model::Entity::new(k, key, raw.to_string(), 0));
+            tmp.push(crate::model::Entity::new(k, key, raw.to_string(), 0));
         }
+        // 整格就是一个机构名时，scan_text 会按地址收（`四川省教育厅` 命中「省」）。
+        // 但它更像单位：改成机构，否则「单位名称」列会整列变成地址。
+        // 只在整格全是地址、且不含门牌号数字时才这样改，避免吞掉真正的地址。
+        if tmp.iter().all(|e| e.kind == Kind::Address)
+            && !raw.chars().any(|c| c.is_ascii_digit())
+        {
+            if let Some(o) = norm_org(raw) {
+                out.push(Entity::new(Kind::Agent, o, raw.to_string(), FLAG_AGENT));
+                return;
+            }
+        }
+        out.extend(tmp);
         if !out.is_empty() {
             return;
         }
@@ -267,6 +280,13 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
             }
         }
         Field::AddrHome | Field::AddrWork => {
+            // 地址列里混着单位名是常态（`四川省教育厅` 以「省」开头，很容易被地址规则吞掉）。
+            // norm_org 只认机构后缀（厅/局/公司/学校…），不看开头，所以先让它过一遍；
+            // 带门牌号的（`…12号院`）会被 norm_org 的数字规则挡回去，地址不会丢。
+            if let Some(o) = norm_org(raw) {
+                out.push(Entity::new(Kind::Agent, o, raw.to_string(), FLAG_AGENT));
+                return;
+            }
             // 地址不按空格切：空格是地址内部的排版，不是分隔符
             for part in crate::normalize::split_addrs(raw) {
                 if let Some(a) = norm_addr(part) {
@@ -285,15 +305,17 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
             }
         }
         Field::Org => {
-            // 单位列里塞地址是常见错位（「工作单位」写成门牌），按地址收
-            if addr_in_name_col {
-                if let Some(a) = norm_addr(raw) {
-                    out.push(Entity::new(Kind::Address, a.clone(), raw.to_string(), 0));
-                }
-            } else if let Some(o) = norm_org(raw) {
+            // 单位列必须先按机构收：`示例省示例厅` 这种以「省」开头、汉字够长的单位名
+            // 会被 looks_like_addr 判成地址，整列单位就会跑进地址里。
+            if let Some(o) = norm_org(raw) {
                 // 机构用 Kind::Agent 承载，打 FLAG_AGENT 标弱关联：
                 // 「同公司」不等于「同一个人」，图上不该和身份证同级。
                 out.push(Entity::new(Kind::Agent, o, raw.to_string(), FLAG_AGENT));
+            } else if addr_in_name_col {
+                // 单位列里塞地址是常见错位（「工作单位」写成门牌），按地址收
+                if let Some(a) = norm_addr(raw) {
+                    out.push(Entity::new(Kind::Address, a.clone(), raw.to_string(), 0));
+                }
             }
         }
         Field::Ignore | Field::Unknown => {}
@@ -361,6 +383,21 @@ mod tests {
         assert_eq!(map_header("邮政编码"), Field::Postal);
         assert_eq!(map_header("经办人"), Field::Agent);
         assert_eq!(map_header("姓名"), Field::Name);
+    }
+
+    #[test]
+    fn org_not_taken_as_address() {
+        // 单位名以「省」开头，地址规则会先命中；两个入口都必须优先收成机构。
+        for f in [Field::Unknown, Field::AddrHome, Field::AddrWork, Field::Org] {
+            let mut v = Vec::new();
+            field_to_entities(f, "示例省示例厅", &mut v);
+            assert!(v.iter().any(|e| e.kind == Kind::Agent), "{f:?} 未收成机构: {v:?}");
+            assert!(!v.iter().any(|e| e.kind == Kind::Address), "{f:?} 误收成地址: {v:?}");
+        }
+        // 带门牌号的真地址不能被机构规则吞掉
+        let mut v = Vec::new();
+        field_to_entities(Field::AddrHome, "示例市示例区示例路12号3栋2单元501室", &mut v);
+        assert!(v.iter().any(|e| e.kind == Kind::Address), "真地址丢了: {v:?}");
     }
 
     #[test]

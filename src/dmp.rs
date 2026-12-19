@@ -945,11 +945,13 @@ fn classify(s: &str) -> Option<Field> {
     if normalize::norm_phone(t).is_some() {
         return Some(Field::Phone);
     }
-    if t.chars().count() >= 8 && normalize::addr_kw_count(t) >= 2 {
-        return Some(Field::AddrHome);
-    }
+    // 机构要排在地址前面：`四川省教育厅` 以「省」开头、像地址，但它是个单位。
+    // 真正的地址结尾是「号/栋/单元/室」，而 norm_org 只认机构后缀，不会抢走地址。
     if normalize::norm_org(t).is_some() {
         return Some(Field::Org);
+    }
+    if t.chars().count() >= 8 && normalize::addr_kw_count(t) >= 2 {
+        return Some(Field::AddrHome);
     }
     if looks_person_name(t) {
         return Some(Field::Name);

@@ -759,6 +759,13 @@ pub fn norm_org(s: &str) -> Option<String> {
             continue;
         }
     }
+    // 去掉结尾的括号注释：`示例省示例地质局(机关)` → `示例省示例地质局`
+    if out.ends_with(')') || out.ends_with('）') {
+        if let Some(i) = out.rfind('(').or_else(|| out.rfind('（')) {
+            out.truncate(i);
+            cjk = out.chars().filter(|&c| is_cjk(c)).count();
+        }
+    }
     if cjk < 2 {
         return None;
     }
@@ -773,15 +780,18 @@ pub fn norm_org(s: &str) -> Option<String> {
         "服务站", "门市部", "超市", "商场", "酒店", "宾馆",
     ];
     // 单字后缀风险高（「室」「号」绝不能在表里），只留机构意味明确的
-    const SHORT: [&str; 16] = [
+    const SHORT: [&str; 17] = [
         "局", "所", "站", "队", "馆", "厅", "署", "店", "厂", "院", "园", "场", "部", "社", "行",
-        "会",
+        "会", "处",
     ];
     if LONG.iter().any(|k| out.ends_with(k)) {
         return Some(out);
     }
-    // 单字后缀：要求整体够长，否则「示例所」「某店」这种碎片会污染图
-    if cjk >= 5 && SHORT.iter().any(|k| out.ends_with(k)) {
+    // 单字后缀：要求整体够长并且不含门牌号数字。
+    // 地址几乎一定带数字（`…12号`），机构名几乎一定不带（`示例区第三小学` 不含阿拉伯数字），
+    // 这条能挡住「示例路12号院」被当成机构。
+    let has_digit = t.chars().any(|c| c.is_ascii_digit());
+    if cjk >= 5 && !has_digit && SHORT.iter().any(|k| out.ends_with(k)) {
         return Some(out);
     }
     None
