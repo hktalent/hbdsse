@@ -39,6 +39,9 @@ pub const PARTS: &str = "PARTS";
 pub const STATS_CACHE: &str = "stats-cache.json";
 const STATS_CACHE_VERSION: u32 = 1;
 static COUNTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 正在后台重算统计的 (库根目录, 段指纹)，避免轮询/热加载重复起线程
+static COUNTS_REFRESHING: std::sync::Mutex<Vec<(PathBuf, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 const IDX_MASK: u64 = (1u64 << 48) - 1;
 
@@ -615,7 +618,21 @@ impl GraphStore for PartsDb {
                 })
             })
             .collect();
-        let counts = self.entity_counts_cached();
+        let stamp = self.stamp();
+        let cache_path = self.root.join(STATS_CACHE);
+        let fresh = read_counts_cache(&cache_path, &stamp).ok();
+        let stale = if fresh.is_none() {
+            std::fs::read_to_string(&cache_path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<EntityCounts>(&t).ok())
+        } else {
+            None
+        };
+        let pending = fresh.is_none();
+        if pending {
+            // 后台异步刷新：本次请求先立即返回旧值/待更新状态，不让页面卡在一次全量字典扫描上
+            self.spawn_counts_refresh(&stamp);
+        }
         let mut v = serde_json::json!({
             "layout": "parts",
             "root": self.root.display().to_string(),
@@ -626,16 +643,12 @@ impl GraphStore for PartsDb {
             "entities": per_kind,
             "edges": self.edges,
             "bytes_in": self.bytes_in,
+            "unique_pending": pending,
         });
-        match counts {
-            Ok(c) => {
-                v["unique_idcard"] = serde_json::json!(c.unique_idcard);
-                v["unique_phone"] = serde_json::json!(c.unique_phone);
-                v["unique_computed_at"] = serde_json::json!(c.computed_at);
-            }
-            Err(e) => {
-                eprintln!("  ⚠️ 去重身份证/手机号统计失败：{e:#}");
-            }
+        if let Some(c) = fresh.or(stale) {
+            v["unique_idcard"] = serde_json::json!(c.unique_idcard);
+            v["unique_phone"] = serde_json::json!(c.unique_phone);
+            v["unique_computed_at"] = serde_json::json!(c.computed_at);
         }
         Ok(v)
     }
@@ -747,11 +760,11 @@ impl DictStream {
     }
 }
 
-fn count_unique_kind(parts: &[Part], kind: Kind) -> Result<u64> {
+fn count_unique_kind(dirs: &[PathBuf], kind: Kind) -> Result<u64> {
     let fname = format!("dict-{}.dat", kind.as_str());
-    let mut streams: Vec<DictStream> = parts
+    let mut streams: Vec<DictStream> = dirs
         .iter()
-        .map(|p| DictStream::open(&p.db.dir.join(&fname)))
+        .map(|d| DictStream::open(&d.join(&fname)))
         .collect::<Result<_>>()?;
     let k = streams.len();
     if k == 0 {
@@ -811,9 +824,68 @@ fn count_unique_kind(parts: &[Part], kind: Kind) -> Result<u64> {
     Ok(n)
 }
 
+fn compute_counts(root: &Path, stamp: &str, dirs: &[PathBuf]) -> Result<EntityCounts> {
+    let t0 = std::time::Instant::now();
+    eprintln!(
+        "  ⏳ 后台生成去重实体统计（跨 {} 段扫描身份证/手机号字典，只此一次）…",
+        dirs.len()
+    );
+    let (unique_idcard, unique_phone) = std::thread::scope(|scope| -> Result<(u64, u64)> {
+        let hi = scope.spawn(|| count_unique_kind(dirs, Kind::IdCard));
+        let hp = scope.spawn(|| count_unique_kind(dirs, Kind::Phone));
+        let a = hi
+            .join()
+            .map_err(|_| anyhow::anyhow!("身份证统计线程异常退出"))?
+            .with_context(|| "统计去重身份证数量失败")?;
+        let b = hp
+            .join()
+            .map_err(|_| anyhow::anyhow!("手机号统计线程异常退出"))?
+            .with_context(|| "统计去重手机号数量失败")?;
+        Ok((a, b))
+    })?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let c = EntityCounts {
+        version: STATS_CACHE_VERSION,
+        stamp: stamp.to_string(),
+        unique_idcard,
+        unique_phone,
+        computed_at: now,
+    };
+    // 统计期间如果又封了新段，这份结果已经过期，直接丢弃，避免覆盖更新的缓存
+    if parts_stamp(root) != stamp {
+        eprintln!("  ℹ️ 统计期间段清单已变化，丢弃这次的过期统计结果");
+        return Ok(c);
+    }
+    let path = root.join(STATS_CACHE);
+    let tmp = root.join(format!(".{STATS_CACHE}.tmp"));
+    let write_res = serde_json::to_vec_pretty(&c)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| {
+            std::fs::write(&tmp, &b)?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("  ⚠️ 写入统计缓存失败 {}：{e:#}", path.display());
+    } else {
+        eprintln!(
+            "  ✓ 去重统计完成：身份证 {} · 手机号 {} · 用时 {:.1}s（已缓存 {}）",
+            unique_idcard,
+            unique_phone,
+            t0.elapsed().as_secs_f64(),
+            path.display()
+        );
+    }
+    Ok(c)
+}
+
 impl PartsDb {
-    /// 跨段去重统计身份证/手机号数量。结果按段清单指纹缓存在 `<db>/stats-cache.json`，
-    /// 只有缓存缺失或段清单/manifest 变化时才重新扫描字典；并发请求只会算一次。
+    /// 同步确保去重统计缓存是最新的（CLI/测试/需要等结果的调用方用）；
+    /// HTTP 统计接口走 `stats()` 的非阻塞后台刷新路径。
     pub fn entity_counts_cached(&self) -> Result<EntityCounts> {
         let stamp = self.stamp();
         let path = self.root.join(STATS_CACHE);
@@ -824,56 +896,63 @@ impl PartsDb {
         if let Ok(c) = read_counts_cache(&path, &stamp) {
             return Ok(c);
         }
-        let t0 = std::time::Instant::now();
-        eprintln!(
-            "  ⏳ 首次生成去重实体统计（跨 {} 段扫描身份证/手机号字典，只此一次）…",
-            self.parts.len()
-        );
-        let (unique_idcard, unique_phone) = std::thread::scope(|scope| -> Result<(u64, u64)> {
-            let hi = scope.spawn(|| count_unique_kind(&self.parts, Kind::IdCard));
-            let hp = scope.spawn(|| count_unique_kind(&self.parts, Kind::Phone));
-            let a = hi
-                .join()
-                .map_err(|_| anyhow::anyhow!("身份证统计线程异常退出"))?
-                .with_context(|| "统计去重身份证数量失败")?;
-            let b = hp
-                .join()
-                .map_err(|_| anyhow::anyhow!("手机号统计线程异常退出"))?
-                .with_context(|| "统计去重手机号数量失败")?;
-            Ok((a, b))
-        })?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let c = EntityCounts {
-            version: STATS_CACHE_VERSION,
-            stamp,
-            unique_idcard,
-            unique_phone,
-            computed_at: now,
-        };
-        let tmp = self.root.join(format!(".{STATS_CACHE}.tmp"));
-        let write_res = serde_json::to_vec_pretty(&c)
-            .map_err(anyhow::Error::from)
-            .and_then(|b| {
-                std::fs::write(&tmp, &b)?;
-                std::fs::rename(&tmp, &path)?;
-                Ok(())
-            });
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
-            eprintln!("  ⚠️ 写入统计缓存失败 {}：{e:#}", path.display());
-        } else {
-            eprintln!(
-                "  ✓ 去重统计完成：身份证 {} · 手机号 {} · 用时 {:.1}s（已缓存 {}）",
-                unique_idcard,
-                unique_phone,
-                t0.elapsed().as_secs_f64(),
-                path.display()
-            );
+        let dirs: Vec<PathBuf> = self.parts.iter().map(|p| p.db.dir.clone()).collect();
+        compute_counts(&self.root, &stamp, &dirs)
+    }
+
+    /// 后台启动一次去重统计刷新（同一库+同一段指纹只会有 1 个线程）。
+    fn spawn_counts_refresh(&self, stamp: &str) -> bool {
+        let key = (self.root.clone(), stamp.to_string());
+        {
+            let mut guard = COUNTS_REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.iter().any(|k| k == &key) {
+                return false;
+            }
+            guard.push(key);
         }
-        Ok(c)
+        let root = self.root.clone();
+        let stamp_owned = stamp.to_string();
+        let dirs: Vec<PathBuf> = self.parts.iter().map(|p| p.db.dir.clone()).collect();
+        let cleanup_root = root.clone();
+        let cleanup_stamp = stamp_owned.clone();
+        let root_in = root.clone();
+        let stamp_in = stamp_owned.clone();
+        let root_in2 = cleanup_root.clone();
+        let stamp_in2 = cleanup_stamp.clone();
+        match std::thread::Builder::new()
+            .name("entity-counts".into())
+            .spawn(move || {
+                let _guard = COUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let cache_path = root_in.join(STATS_CACHE);
+                if read_counts_cache(&cache_path, &stamp_in).is_err() {
+                    if let Err(e) = compute_counts(&root_in, &stamp_in, &dirs) {
+                        eprintln!("  ⚠️ 后台去重统计失败：{e:#}");
+                    }
+                }
+                drop(_guard);
+                if let Ok(mut guard) = COUNTS_REFRESHING.lock() {
+                    guard.retain(|k| !(k.0 == root_in2 && k.1 == stamp_in2));
+                }
+            }) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("  ⚠️ 启动后台去重统计线程失败：{e}");
+                if let Ok(mut guard) = COUNTS_REFRESHING.lock() {
+                    guard.retain(|k| k.0 != cleanup_root || k.1 != cleanup_stamp);
+                }
+                false
+            }
+        }
+    }
+
+    /// 热加载切换到新段后立即后台预热去重统计，不用等前端轮询触发。
+    pub fn warm_counts_async(&self) {
+        let stamp = self.stamp();
+        let path = self.root.join(STATS_CACHE);
+        if read_counts_cache(&path, &stamp).is_ok() {
+            return;
+        }
+        self.spawn_counts_refresh(&stamp);
     }
 }
 

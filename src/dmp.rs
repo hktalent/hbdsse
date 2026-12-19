@@ -353,7 +353,11 @@ pub fn run(opts: &DmpOpts) -> Result<()> {
             skip_table(&mut r, &block)?;
             continue;
         }
+        let t_start = r.pos;
         let st = handle_table(&mut r, &block, opts)?;
+        if std::env::var_os("PII_DMP_DEBUG").is_some() {
+            eprintln!("    [pos] {} {}..{} (到表尾 {} 字节)", block.name, t_start, r.pos, r.pos - t_start);
+        }
         if st.rows > 0 || st.pii_rows > 0 {
             eprintln!(
                 "  {} 行 {:>8} · 含实体 {:>8} · 姓名 {:>7} 身份证 {:>7} 电话 {:>7} 地址 {:>7} 单位 {:>6}",
@@ -656,7 +660,11 @@ fn find_rows_start(r: &mut Reader, b: &TableBlock) -> Result<Option<usize>> {
         .map(|i| b.cols.get(i).map(|c| c.max_bytes()).unwrap_or(8192))
         .collect();
     let mut best: Option<(usize, usize, bool)> = None; // (rows, start, 见到块尾)
-    for cand in 0..1024usize {
+    // 候选窗口要跟着列数走：列描述块是「每列一条」的定长/近定长记录，
+    // 166 列时描述块就有 1.3 KB 上下，固定 1 KB 窗口永远落不到真正的行起点上
+    // （exp 11g/12c 里出现 166 列表就是这么整张表被跳过的）。
+    let window = (512 + b.ncols as usize * 10).min(16384);
+    for cand in 0..window {
         let start = desc + cand;
         let mut q = start;
         let mut rows = 0usize;

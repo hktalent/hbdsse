@@ -748,6 +748,7 @@ fn main() -> Result<()> {
                         }
                         match parts::PartsDb::open(&root) {
                             Ok(s) => {
+                                s.warm_counts_async();
                                 let (n, rec, ents) = (s.parts.len(), s.records, s.per_kind);
                                 *hot.write().unwrap() = std::sync::Arc::new(s);
                                 eprintln!(
@@ -1181,6 +1182,8 @@ fn main() -> Result<()> {
         Cmd::Stats { db, seg } => {
             let v: serde_json::Value = if seg || is_seg_dir(&db) {
                 let s = parts::PartsDb::open(&db)?;
+                // 命令行 stats 仍等待统计完成后输出完整结果；HTTP 接口走后台异步刷新
+                s.entity_counts_cached()?;
                 store::GraphStore::stats(&s)?
             } else {
                 let s = store::Store::open(&db)?;

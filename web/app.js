@@ -3784,9 +3784,13 @@ async function loadStats(){
             ? ` · <b style="color:#ffcf6b">${t('stats.loadingPart')}</b>`
             : ` <b style="color:#63d29a" title="${t('stats.syncedTitle')}">${t('stats.synced', {n: rl.parts})}</b>`;
       }
-      const uniq = (s.unique_idcard != null || s.unique_phone != null)
-        ? `${t('stats.uniqueIdcard')} ${fmt(s.unique_idcard)} · ${t('stats.uniquePhone')} ${fmt(s.unique_phone)}`
-        : '';
+      let uniq = '';
+      if (s.unique_idcard != null || s.unique_phone != null){
+        uniq = `${t('stats.uniqueIdcard')} ${fmt(s.unique_idcard)} · ${t('stats.uniquePhone')} ${fmt(s.unique_phone)}`;
+        if (s.unique_pending) uniq += ` <b style="color:#ffcf6b">${t('stats.uniqueUpdating')}</b>`;
+      } else if (s.unique_pending){
+        uniq = `<b style="color:#ffcf6b">${t('stats.uniqueComputing')}</b>`;
+      }
       const sub = [uniq, per].filter(Boolean).join(' · ');
       el.innerHTML = `${t('stats.records')} ${fmt(s.records)} · ${t('stats.nodes')} ${fmt(s.nodes)} · ${t('stats.edges')} ${fmt(s.edges)}`
         + `<br><span style="font-size:11px">${sub}${sync}</span>`;

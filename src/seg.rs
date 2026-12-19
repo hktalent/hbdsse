@@ -5364,13 +5364,29 @@ mod tests {
         .unwrap();
         use crate::store::GraphStore;
         let parts = crate::parts::PartsDb::open(&db).unwrap();
-        let v = parts.stats().unwrap();
+        let wait_ready = |parts: &crate::parts::PartsDb| -> serde_json::Value {
+            let t0 = std::time::Instant::now();
+            loop {
+                let v = parts.stats().unwrap();
+                if v["unique_pending"] == false {
+                    return v;
+                }
+                assert!(t0.elapsed() < std::time::Duration::from_secs(10), "后台统计超时");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        // 首次无缓存：统计接口不阻塞，立即返回 pending，后台线程算完写缓存
+        let v0 = parts.stats().unwrap();
+        assert_eq!(v0["unique_pending"], true, "无缓存时应立即返回更新中");
+        let v = wait_ready(&parts);
         assert_eq!(v["unique_idcard"], 2, "3 行里只有 2 个不同身份证");
         assert_eq!(v["unique_phone"], 2, "3 行里只有 2 个不同手机号");
         assert!(v["nodes"].as_u64().unwrap() > 0, "节点数不能是 0");
         assert!(db.join(crate::parts::STATS_CACHE).exists(), "统计缓存应写入库根目录");
+        // 等后台线程做完 REFRESHING 清理，避免紧接着的旧缓存覆盖撞上清理窗口
+        std::thread::sleep(std::time::Duration::from_millis(50));
 
-        // 缓存被改动/段指纹过期时必须重算，不能展示旧数字
+        // 缓存被改动/段指纹过期：先把旧值带 pending 展示，后台重算后再更新
         let cp = db.join(crate::parts::STATS_CACHE);
         let mut cache: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&cp).unwrap()).unwrap();
@@ -5378,6 +5394,9 @@ mod tests {
         cache["unique_idcard"] = serde_json::json!(999);
         fs::write(&cp, serde_json::to_vec(&cache).unwrap()).unwrap();
         let v2 = parts.stats().unwrap();
-        assert_eq!(v2["unique_idcard"], 2, "缓存指纹不匹配应重算");
+        assert_eq!(v2["unique_pending"], true, "指纹过期应立即标记更新中");
+        assert_eq!(v2["unique_idcard"], 999, "更新期间先展示上次缓存");
+        let v3 = wait_ready(&parts);
+        assert_eq!(v3["unique_idcard"], 2, "后台重算完成后应更新为新数字");
     }
 }
