@@ -5,6 +5,7 @@ mod audit;
 mod auth;
 mod clean;
 mod demo;
+mod dmp;
 mod graph;
 mod guard;
 mod ingest;
@@ -353,6 +354,33 @@ enum Cmd {
         keys: u64,
         #[arg(long, default_value_t = 40)]
         vlen: usize,
+    },
+    /// 直读老式 Oracle exp 导出的 .dmp（不需要 Oracle 实例、不跑 imp）
+    Dmp {
+        /// dump 文件本体
+        #[arg(long = "input", short = 'i')]
+        input: PathBuf,
+        /// 抽取结果目录（每表一个 TSV，表头是系统认识的中文列名）
+        #[arg(long, default_value = "./data/dmp-out")]
+        out: PathBuf,
+        /// 只导这些表，逗号分隔（空 = 全部）
+        #[arg(long)]
+        tables: Option<String>,
+        /// 每表最多导多少行，调试用（0 = 不限）
+        #[arg(long, default_value_t = 0)]
+        max_rows: u64,
+        /// 只盘点各表行数/命中数，不落地
+        #[arg(long, default_value_t = false)]
+        scan: bool,
+        /// 一行至少几个实体才算数（默认 2）
+        #[arg(long, default_value_t = 2)]
+        min_ents: usize,
+        /// 每表打印前 N 行解码结果，诊断用（0 = 不打印）
+        #[arg(long, default_value_t = 0)]
+        show: usize,
+        /// 断点续跑：中断后再执行同一条命令，从上次导出到的表继续
+        #[arg(long, default_value_t = false)]
+        resume: bool,
     },
     GenDemo {
         #[arg(long, default_value = "./data/sample")]
@@ -1179,6 +1207,17 @@ fn main() -> Result<()> {
         }
         Cmd::BenchKv { keys, vlen } => {
             bench_kv(keys, vlen)?;
+        }
+        Cmd::Dmp { input, out, tables, max_rows, scan, min_ents, show, resume } => {
+            let tables: Vec<String> = tables
+                .map(|t| {
+                    t.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            dmp::run(&dmp::DmpOpts { input, out, tables, max_rows, scan, min_ents, show, resume })?;
         }
         Cmd::GenDemo { out, rows, flat, name } => {
             if flat {

@@ -599,6 +599,71 @@ physical device, not globally.
 
 ## Usage
 
+### Legacy Oracle export files (`.dmp`, exp 9i/10g)
+
+`imp` needs a running Oracle instance and `impdp` refuses a 9i dump. These old dumps are
+**semi-plain-text**, so they can be read directly — no database, no driver, no `imp`:
+
+```bash
+# 1) extract: one TSV per table, with the Chinese column names this system already understands
+pii-graph dmp --input /path/to/scgi.dmp --out ./data/dmp-out --resume
+
+# 2) ingest: the normal build pipeline (segments, resume, hot reload) does the rest
+pii-graph build --db ./data/db4 --input ./data/dmp-out --threads 8
+```
+
+| Flag | Meaning |
+|---|---|
+| `--input` | the dump itself |
+| `--out` | where the TSVs go, default `./data/dmp-out` |
+| `--tables A,B` | only these tables (case-insensitive); omitted = all |
+| `--min-ents` | minimum entities per row to keep it, default 2 |
+| `--scan` | inventory only (rows / hits per table), write nothing |
+| `--show N` | print the first N decoded rows of every table, to check column alignment |
+| `--resume` | continue after an interruption, from the last fully extracted table |
+
+Layout of the file (measured on `EXPORT:V09.02.00`, GBK): every record starts with `\n` and is
+
+```
+\nCREATE TABLE "AA01" ("YAB003" CHAR(4), ...)          ← plain DDL: names and types
+\nINSERT INTO "AA01" ("YAB003", ...) VALUES (:1, ...)  ← bind template: column order and count
+<column description block>                             ← first two bytes are the column count (u16)
+<row block>
+```
+
+Three details of the row encoding matter, and all three were found the hard way:
+
+* a value is `u16 little-endian length` + raw bytes;
+* **`0xFFFE` means NULL**, not "zero length" (reading it as zero-length shifts every following
+  byte by two and the whole block drifts);
+* **`0x0000` ends a row**, **`0xFFFF` ends the block**, and the block is followed by the `\n` of
+  the next record.
+
+The column description block varies in length with the column count and types, so it is not worth
+fully reverse-engineering: the parser pins it down via "it starts with `u16 == column count`", then
+self-synchronises the row start within the following 1 KB by requiring that rows walk cleanly,
+cross-checked against the declared column types (`DATE` is 0 or 7 bytes — an almost unambiguous
+signal).
+
+Value decoding: `VARCHAR2/CHAR` is GBK (ASCII takes a fast path); `DATE` is
+`century+100, year+100, month, day, hour+1, minute+1, second+1`; `NUMBER` is
+`exponent+65` (top bit = sign) followed by base-100 digits with a `+1` bias.
+
+**The column names are codes like `AAC003`, so the names alone cannot be mapped to fields.** Every
+table is profiled over 300 rows first: a column whose values are >60 % 18/15-digit ID numbers is an
+ID column; a name column must additionally have well-spread values (this is what stops
+`民族=汉族` / `学历=本科` two-character columns from being read as person names). `--show` lets you
+verify the inference.
+
+Known limits:
+
+* 15-digit legacy IDs are stored as-is (the key stays 15 digits) — they are **not** expanded to 18,
+  so old and new data remain two separate nodes in the graph;
+* the character set comes from the source database; GBK is assumed here, with a UTF-8 fallback;
+* it is a single sequential pass, so throughput is the disk: a 38 GB network volume (~10 MB/s)
+  takes about an hour, a local disk much less. After an interruption `--resume` redoes at most one
+  table.
+
 ### Web UI
 
 | Action | Effect |

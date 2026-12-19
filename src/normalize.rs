@@ -731,3 +731,85 @@ mod postal_guard {
         assert!(norm_addr(&huge).is_none());
     }
 }
+
+/// 机构 / 单位名归一化。
+///
+/// 和 `norm_name` 的取向正好相反：`norm_name` 见到「公司/中心/学校」就拒收（那是人名列
+/// 混进了机构），而这里专收机构 —— 公司名本来就是 8~40 个字的，长度上限必须放宽。
+///
+/// 判定靠「后缀」：`成都市示例建材有限公司`、`示例区第三小学`、`示例社区卫生服务中心`
+/// 都算；`3栋501室`、`示例路12号` 这种地址尾缀不算（`室`/`号` 不在后缀表里）。
+pub fn norm_org(s: &str) -> Option<String> {
+    let t = norm_text(s);
+    let t = t.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut cjk = 0usize;
+    for ch in t.chars() {
+        if is_cjk(ch) || ch == '（' || ch == '）' || ch == '(' || ch == ')' {
+            out.push(ch);
+            if is_cjk(ch) {
+                cjk += 1;
+            }
+        } else if ch.is_ascii_alphanumeric() || ch == '-' || ch == '·' {
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            continue;
+        }
+    }
+    if cjk < 2 {
+        return None;
+    }
+    if out.chars().count() > 80 {
+        return None;
+    }
+    // 长后缀（≥2 字）优先：先按长后缀匹配，避免「分公司」被拆成「司」
+    const LONG: [&str; 34] = [
+        "有限公司", "分公司", "公司", "集团", "工厂", "学校", "学院", "大学", "中学", "小学",
+        "幼儿园", "医院", "卫生院", "服务中心", "中心", "研究院", "研究所", "事务所", "工作室",
+        "合作社", "信用社", "银行", "协会", "商会", "基金会", "委员会", "管理处", "办事处",
+        "服务站", "门市部", "超市", "商场", "酒店", "宾馆",
+    ];
+    // 单字后缀风险高（「室」「号」绝不能在表里），只留机构意味明确的
+    const SHORT: [&str; 16] = [
+        "局", "所", "站", "队", "馆", "厅", "署", "店", "厂", "院", "园", "场", "部", "社", "行",
+        "会",
+    ];
+    if LONG.iter().any(|k| out.ends_with(k)) {
+        return Some(out);
+    }
+    // 单字后缀：要求整体够长，否则「示例所」「某店」这种碎片会污染图
+    if cjk >= 5 && SHORT.iter().any(|k| out.ends_with(k)) {
+        return Some(out);
+    }
+    None
+}
+
+#[cfg(test)]
+mod org_tests {
+    use super::*;
+
+    #[test]
+    fn org_names_are_kept() {
+        assert_eq!(
+            norm_org("成都市示例建材有限公司").as_deref(),
+            Some("成都市示例建材有限公司")
+        );
+        assert_eq!(norm_org("示例区第三小学").as_deref(), Some("示例区第三小学"));
+        assert_eq!(
+            norm_org("示例社区卫生服务中心").as_deref(),
+            Some("示例社区卫生服务中心")
+        );
+        assert_eq!(norm_org("示例市示例运输车队").as_deref(), Some("示例市示例运输车队"));
+    }
+
+    #[test]
+    fn addresses_are_not_orgs() {
+        assert!(norm_org("示例市示例区示例路12号3栋2单元501室").is_none());
+        assert!(norm_org("示例路12号").is_none());
+        assert!(norm_org("张三").is_none());
+        assert!(norm_org("13900000001").is_none());
+    }
+}

@@ -32,6 +32,8 @@ pub enum Field {
     AddrWork,
     Postal,
     Agent,
+    /// 机构/单位名（公司、学校、医院、站所…）—— 用 Kind::Agent 存，但走 norm_org
+    Org,
     Ignore,
     Unknown,
 }
@@ -82,6 +84,13 @@ pub fn map_header(h: &str) -> Field {
     }
     if has(&["单位地址", "工作地址", "办公地址", "公司地址", "work_addr", "office"]) {
         return Field::AddrWork;
+    }
+    // 单位/公司名。必须排在「单位地址」判定之后（那是地址不是单位），
+    // 并且排掉「单位电话」「公司电话」这类——它们是电话列。
+    if !has(&["电话", "手机", "传真", "tel", "phone", "fax"])
+        && has(&["单位", "公司", "工作单位", "所属单位", "employer", "company", "org", "corp"])
+    {
+        return Field::Org;
     }
     if has(&[
         "地址", "住址", "住所", "居住地", "居住地址", "户籍地", "户籍所在", "通讯地址", "详细地址",
@@ -273,6 +282,18 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
         Field::Agent => {
             if let Some(n) = norm_name(raw) {
                 out.push(Entity::new(Kind::Agent, n.clone(), raw.to_string(), FLAG_AGENT));
+            }
+        }
+        Field::Org => {
+            // 单位列里塞地址是常见错位（「工作单位」写成门牌），按地址收
+            if addr_in_name_col {
+                if let Some(a) = norm_addr(raw) {
+                    out.push(Entity::new(Kind::Address, a.clone(), raw.to_string(), 0));
+                }
+            } else if let Some(o) = norm_org(raw) {
+                // 机构用 Kind::Agent 承载，打 FLAG_AGENT 标弱关联：
+                // 「同公司」不等于「同一个人」，图上不该和身份证同级。
+                out.push(Entity::new(Kind::Agent, o, raw.to_string(), FLAG_AGENT));
             }
         }
         Field::Ignore | Field::Unknown => {}
