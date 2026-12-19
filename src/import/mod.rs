@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use crate::parse::Format;
 
+pub mod dedup;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
     Labeled,
@@ -255,12 +257,15 @@ pub fn collect_dmp_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 /// `--only-dmp`：只处理输入里的 dmp 文件（自动抽取为 TSV 目录后再走正常导入），
 /// 返回抽取后的 TSV 目录列表。抽取缓存放在 `<db>.dmp-out/`，支持断点续跑。
 pub fn prepare_only_dmp(inputs: &[PathBuf], cache_root: &Path) -> Result<Vec<PathBuf>> {
-    let dmps = collect_dmp_files(inputs)?;
-    if dmps.is_empty() {
+    let dmps_raw = collect_dmp_files(inputs)?;
+    if dmps_raw.is_empty() {
         bail!(
             "输入中没有找到 .dmp 文件（检查 --input 路径；只处理 dmp 时请把目录或 .dmp 文件传进来）"
         );
     }
+    let dd = dedup::dedup_files(dmps_raw, None)?;
+    dedup::print_report(&dd);
+    let dmps = dd.kept;
     std::fs::create_dir_all(cache_root)?;
     let mut dirs = Vec::new();
     for (i, dmp) in dmps.iter().enumerate() {

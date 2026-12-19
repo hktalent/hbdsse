@@ -376,7 +376,8 @@ fn fmt_num(n: u64) -> String {
     out.chars().rev().collect()
 }
 
-pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+/// 只做目录遍历与后缀过滤，不做内容去重；需要去重的调用方用 `collect_files`。
+pub fn collect_files_raw(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let t0 = std::time::Instant::now();
     let mut last = std::time::Instant::now();
@@ -396,6 +397,14 @@ pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
         );
     }
     Ok(out)
+}
+
+/// 收集输入文件并做内容去重：多个 `--input` 下同内容（含同名拷贝）只保留一份。
+pub fn collect_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let raw = collect_files_raw(inputs)?;
+    let st = crate::import::dedup::dedup_files(raw, None)?;
+    crate::import::dedup::print_report(&st);
+    Ok(st.kept)
 }
 
 /// 目录很深、文件很多时，遍历本身就要几分钟。每 2 秒报一次「已经找到多少」，

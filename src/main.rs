@@ -167,7 +167,8 @@ enum Cmd {
     Build {
         #[arg(long, default_value = "db")]
         db: PathBuf,
-        #[arg(long)]
+        /// 文件或目录，可重复；也支持 `--input dir1 dir2`
+        #[arg(long, num_args = 1..)]
         input: Vec<PathBuf>,
         #[arg(long, default_value = "auto")]
         format: String,
@@ -564,7 +565,7 @@ fn main() -> Result<()> {
             };
             // 先确认「真的能读到文件」，再决定要不要清库。
             // 否则路径写错或没权限时，--reset 会先把旧库删掉，然后读不到任何东西，白删一次。
-            let files = match ingest::collect_files(&input) {
+            let files = match ingest::collect_files_raw(&input) {
                 Ok(f) => f,
                 Err(e) => {
                     eprintln!("❌ 遍历输入失败：{e}");
@@ -1615,6 +1616,19 @@ fn coverage(db: &std::path::Path, against: &[PathBuf], top: usize) -> Result<()>
         let _ = std::io::stdout().flush();
         let mut files: Vec<(PathBuf, u64)> = Vec::new();
         walk_files(dir, &mut files)?;
+        // 同名/同内容副本已被 build 去重跳过，这里也按同样规则对齐，避免误报成「没入库」
+        let raw_paths: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+        let rank = |p: &std::path::Path| -> i32 {
+            if done.contains_key(&seg::path_fp(p)) {
+                0
+            } else {
+                1
+            }
+        };
+        let dd = crate::import::dedup::dedup_files(raw_paths, Some(&rank))?;
+        crate::import::dedup::print_report(&dd);
+        let kept: std::collections::HashSet<PathBuf> = dd.kept.into_iter().collect();
+        files.retain(|(p, _)| kept.contains(p));
         let total_bytes: u64 = files.iter().map(|(_, b)| *b).sum();
         let mut by_ext: std::collections::BTreeMap<String, (usize, u64)> = Default::default();
         let mut missing: Vec<(PathBuf, u64)> = Vec::new();

@@ -2197,12 +2197,31 @@ pub fn plan_batches(
     part_bytes: u64,
     reset: bool,
 ) -> Result<Vec<(Vec<PathBuf>, u64)>> {
-    let all = crate::ingest::collect_files(&opts.inputs)?;
     let done = if reset {
         std::collections::HashMap::new()
     } else {
         imported_files_sized(&opts.dir)?
     };
+    // 先按原始候选做内容去重（同内容只保留一份）；代表文件优先选 --redo 命中或已入库的路径，
+    // 避免「A 已入库、本次又混入 A 的拷贝 B」时选了 B 而重复导入。
+    let raw = crate::ingest::collect_files_raw(&opts.inputs)?;
+    let redo = &opts.redo;
+    let rank = |p: &Path| -> i32 {
+        if !redo.is_empty() {
+            let s = p.to_string_lossy();
+            if redo.iter().any(|k| !k.is_empty() && s.contains(k.as_str())) {
+                return 0;
+            }
+        }
+        if done.contains_key(&path_fp(p)) {
+            1
+        } else {
+            2
+        }
+    };
+    let dd = crate::import::dedup::dedup_files(raw, Some(&rank))?;
+    crate::import::dedup::print_report(&dd);
+    let all = dd.kept;
     let mut items: Vec<(PathBuf, u64)> = Vec::with_capacity(all.len());
     let mut changed: Vec<PathBuf> = Vec::new();
     let mut skipped = 0usize;
@@ -2273,8 +2292,18 @@ pub struct Audit {
 }
 
 pub fn audit(db: &Path, inputs: &[PathBuf]) -> Result<Audit> {
-    let all = crate::ingest::collect_files(inputs)?;
     let done = imported_files_sized(db)?;
+    let raw = crate::ingest::collect_files_raw(inputs)?;
+    let rank = |p: &Path| -> i32 {
+        if done.contains_key(&path_fp(p)) {
+            0
+        } else {
+            1
+        }
+    };
+    let dd = crate::import::dedup::dedup_files(raw, Some(&rank))?;
+    crate::import::dedup::print_report(&dd);
+    let all = dd.kept;
     let mut a = Audit {
         input_files: 0,
         input_bytes: 0,
@@ -2417,7 +2446,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             (r.files, r.sizes, r.stage, r.jobs, bytes, r.sig, r.stamp, out, true)
         }
         None => {
-            let mut files = crate::ingest::collect_files(&opts.inputs)?;
+            let mut files = crate::ingest::collect_files_raw(&opts.inputs)?;
             // 大小 / mtime 只 stat 一次，预检、切段、指纹、统计全都用这一份
             let t_meta = std::time::Instant::now();
             let mut metas: Vec<(u64, u64)> = Vec::with_capacity(files.len());
