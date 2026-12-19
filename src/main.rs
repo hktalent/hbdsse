@@ -832,6 +832,10 @@ fn main() -> Result<()> {
             redo,
             part_bytes,
         } => {
+            // 并发闸门：普通 build 共享锁（多个不同 input 可同时跑），--reset 独占锁
+            // （等所有普通 build 结束后再清库，期间阻止其它 build 进入）。
+            std::fs::create_dir_all(&db)?;
+            let _build_gate = parts::lock_build_gate(&db, reset)?;
             let input = crate::import::expand_inputs(
                 &input,
                 &crate::import::dmp_cache_dir(&db),

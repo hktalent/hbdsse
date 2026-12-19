@@ -31,10 +31,19 @@ use crate::seg::{self, SegDb};
 use crate::store::{GraphStore, Neighbor, NodeRec};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// 段清单：每行 `<段号>\t<目录名>`，按段号升序。原子写（先写 tmp 再 rename）。
 pub const PARTS: &str = "PARTS";
+/// 整个库的 build 大门：普通 build 持共享锁可并行，--reset 持独占锁排他
+pub const BUILD_GATE: &str = ".build.gate";
+/// 选段目录/清理残段这类短临界区用的全局互斥锁
+pub const BUILD_LIFECYCLE: &str = ".build.lock";
+/// 段号分配 + 写 PARTS 时使用的锁
+pub const PARTS_LOCK: &str = ".parts.lock";
+/// 每个 gen-* 目录里的活跃标记锁：build 期间独占，其它 build 清理残段时跳过
+pub const GEN_LOCK: &str = ".gen.lock";
 /// 去重身份证/手机号统计缓存文件（放在库根目录，随段指纹失效重算）。
 pub const STATS_CACHE: &str = "stats-cache.json";
 const STATS_CACHE_VERSION: u32 = 1;
@@ -75,6 +84,92 @@ pub struct PartsDb {
     pub bytes_in: u64,
 }
 
+/// 跨进程 flock 文件锁。进程退出（包括被 kill）时内核自动释放，不会留下死锁文件。
+pub struct FileLock {
+    f: std::fs::File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.f.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+impl FileLock {
+    /// exclusive=true 独占，false 共享；nonblocking=true 拿不到返回 Ok(None)
+    pub fn acquire(path: &Path, exclusive: bool, nonblocking: bool) -> Result<Option<Self>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("打开锁文件失败 {}", path.display()))?;
+        let mut op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+        if nonblocking {
+            op |= libc::LOCK_NB;
+        }
+        let rc = unsafe { libc::flock(f.as_raw_fd(), op) };
+        if rc == 0 {
+            Ok(Some(FileLock { f }))
+        } else {
+            let e = std::io::Error::last_os_error();
+            if nonblocking && e.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(anyhow::anyhow!("文件锁失败 {}：{e}", path.display()))
+            }
+        }
+    }
+
+    fn blocking(path: &Path, exclusive: bool) -> Result<Self> {
+        Ok(Self::acquire(path, exclusive, false)?
+            .expect("阻塞式 flock 成功时必然返回 Some"))
+    }
+}
+
+/// build 总闸：普通 build 共享（可多个并行），--reset 独占（等所有普通 build 结束并阻止新 build 进入）
+pub fn lock_build_gate(root: &Path, reset: bool) -> Result<FileLock> {
+    FileLock::blocking(&root.join(BUILD_GATE), reset)
+}
+
+/// 短临界区：选 gen 目录、创建/锁定新 gen、清理未登记残段
+pub fn lock_build_lifecycle(root: &Path) -> Result<FileLock> {
+    FileLock::blocking(&root.join(BUILD_LIFECYCLE), true)
+}
+
+/// 段号分配 + PARTS 重写互斥
+pub fn lock_parts(root: &Path) -> Result<FileLock> {
+    FileLock::blocking(&root.join(PARTS_LOCK), true)
+}
+
+/// 尝试给某个 gen 目录加活跃锁；返回 None 表示另一个 build 正在使用它
+pub fn acquire_gen_lock(dir: &Path) -> Result<Option<FileLock>> {
+    std::fs::create_dir_all(dir)?;
+    FileLock::acquire(&dir.join(GEN_LOCK), true, true)
+}
+
+/// 探测某个 gen 目录是否有活跃 build（只探测已存在的锁文件，不创建）
+pub fn gen_dir_active(dir: &Path) -> bool {
+    let lp = dir.join(GEN_LOCK);
+    if !lp.is_file() {
+        return false;
+    }
+    match FileLock::acquire(&lp, true, true) {
+        Ok(Some(g)) => {
+            drop(g);
+            false
+        }
+        Ok(None) => true,
+        Err(_) => true,
+    }
+}
+
 // ---------------------------------------------------------------- 清单读写
 
 pub fn read_parts(root: &Path) -> Result<Vec<(u8, String)>> {
@@ -109,7 +204,7 @@ fn write_parts(root: &Path, list: &[(u8, String)]) -> Result<()> {
     for (no, dir) in list {
         s.push_str(&format!("{no}\t{dir}\n"));
     }
-    let tmp = root.join(format!(".{PARTS}.tmp"));
+    let tmp = root.join(format!(".{PARTS}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, s)?;
     std::fs::rename(&tmp, root.join(PARTS))?;
     Ok(())

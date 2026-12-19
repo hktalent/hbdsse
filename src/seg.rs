@@ -742,6 +742,9 @@ fn pick_gen(root: &Path, fresh: &str, sig: u64, want_orphan: bool) -> (String, P
             if p.join("manifest.json").exists() {
                 continue;
             }
+            if crate::parts::gen_dir_active(&p) {
+                continue; // 另一个 build 正在写这一代，不能删/不能抢
+            }
             let hit = fs::read_to_string(p.join("build.json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -1920,7 +1923,7 @@ fn plan_cache_key(opts: &BuildOpts, threads: usize) -> u64 {
 }
 
 fn save_json_atomic<T: serde::Serialize>(path: &Path, v: &T) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     fs::write(&tmp, serde_json::to_vec(v)?)?;
     fs::rename(&tmp, path)?;
     Ok(())
@@ -2337,14 +2340,22 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     fs::create_dir_all(&opts.dir)?;
     // 每次 build 写进一代新的子目录，全部写完后才原子替换 CURRENT。
     // 好处：serve 可以在同一个 --db 上一直跑，不会读到写了一半的文件。
-    let fresh_stamp = format!(
-        "gen-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
     fs::create_dir_all(&opts.dir)?;
+    // 纳秒时间戳 + 存在性探测：多个 build 并行启动也不会撞到同一个 gen-* 目录
+    let fresh_stamp = {
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut n = base;
+        loop {
+            let name = format!("gen-{n}");
+            if !opts.dir.join(&name).exists() {
+                break name;
+            }
+            n = n.wrapping_add(1);
+        }
+    };
 
     let threads = if opts.threads == 0 {
         std::thread::available_parallelism()
@@ -2408,6 +2419,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     }
     let plan_cache = opts.dir.join(format!("plan-{pkey:016x}.json"));
 
+    let gen_guard: crate::parts::FileLock;
     let (files, sizes, mut to_stage, jobs, bytes_in, sig, stamp, out, resumed_gen) = match resumed {
         Some(r) => {
             // 清单一来自缓存，就先核一遍「这些文件还是当初那么大吗」。
@@ -2443,6 +2455,16 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 r.stamp
             );
             let out = opts.dir.join(&r.stamp);
+            let g = {
+                let _life = crate::parts::lock_build_lifecycle(&opts.dir)?;
+                crate::parts::acquire_gen_lock(&out)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "未封段 {} 正被另一个 build 使用，请等它完成或稍后重试",
+                        r.stamp
+                    )
+                })?
+            };
+            gen_guard = g;
             (r.files, r.sizes, r.stage, r.jobs, bytes, r.sig, r.stamp, out, true)
         }
         None => {
@@ -2529,8 +2551,29 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             let sizes: Vec<u64> = metas.iter().map(|x| x.0).collect();
             let to_stage = crate::stage::plan(&files, opts.stage);
             let sig = build_sig(&files, &metas, opts, threads);
-            let (stamp, out, forced) = pick_gen(&opts.dir, &fresh_stamp, sig, opts.resume_merge);
-            let resumed_gen = stamp != fresh_stamp;
+            let (stamp, out, forced, resumed_gen, g) = {
+                // 选目录 + 创建 + 加锁放在同一个短临界区里，避免并发 build 互相删掉对方的未封段
+                let _life = crate::parts::lock_build_lifecycle(&opts.dir)?;
+                // 在锁内重新挑一个当前不存在的 fresh 名，避免两个进程恰好撞到同一纳秒
+                let mut fresh = fresh_stamp.clone();
+                loop {
+                    if !opts.dir.join(&fresh).exists() {
+                        break;
+                    }
+                    let n = fresh
+                        .strip_prefix("gen-")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    fresh = format!("gen-{}", n.wrapping_add(1));
+                }
+                let (stamp, out, forced) = pick_gen(&opts.dir, &fresh, sig, opts.resume_merge);
+                let g = crate::parts::acquire_gen_lock(&out)?.ok_or_else(|| {
+                    anyhow::anyhow!("段目录 {} 正被另一个 build 使用", out.display())
+                })?;
+                let resumed_here = stamp != fresh;
+                (stamp, out, forced, resumed_here, g)
+            };
+            gen_guard = g;
             let (jobs, bytes_in) = build_jobs(&files, &sizes, threads, opts);
             if jobs.is_empty() {
                 anyhow::bail!("没有可解析的段（输入为空？）");
@@ -2561,6 +2604,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             (files, sizes, to_stage, jobs, bytes_in, sig, stamp, out, resumed_gen)
         }
     };
+    // 活跃锁跟着本次 build 一直到函数结束（进程退出/panic 也会自动释放）
+    let _gen_guard = gen_guard;
     let stage_dir = if to_stage.iter().any(|b| *b) {
         Some(crate::stage::StageDir::new(opts.stage_dir.as_deref())?)
     } else {
@@ -3767,7 +3812,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         eprintln!("  ⚠️  来源表 {} 条记录，记录表 {} 条（来源信息可能不完整）", orig_n, nrec);
     }
 
-    // ---- 这一段是第几段：多段拼装靠它给实体 ID 编码（kind|part|idx）
+    // ---- 段号分配 + 写 manifest + 登记 PARTS 必须串行：
+    // 两个并发 build 若同时 next_part_no 会拿到同一个段号，后写的把先写的从 PARTS 覆盖掉。
+    let _parts_guard = crate::parts::lock_parts(&opts.dir)?;
     let part_no = crate::parts::next_part_no(&opts.dir)?;
 
     // 隐私：manifest.json 只留统计，绝不写源文件名/路径。
@@ -3800,22 +3847,30 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     // 多段拼装：这一段封好后就是只读的，**老段一个都不删**——查询时并集。
     // CURRENT 依然指向最新一段，是为了"只认 CURRENT 的老版本 / 老脚本"还能读到数据。
     crate::parts::register_part(&opts.dir, &stamp, part_no)?;
-    let tmp = opts.dir.join(format!(".{CURRENT}.tmp"));
+    drop(_parts_guard);
+    let tmp = opts.dir.join(format!(".{CURRENT}.{stamp}.tmp"));
     fs::write(&tmp, format!("{stamp}\n"))?;
     fs::rename(&tmp, opts.dir.join(CURRENT))?;
 
-    // 只清"没登记进 PARTS 的 gen-* 目录"：那是以前崩溃/被中断留下的半成品，
-    // 既查不到也没人引用，留着只吃磁盘。
-    let keep: std::collections::HashSet<String> =
-        crate::parts::read_parts(&opts.dir)?.into_iter().map(|(_, d)| d).collect();
-    if let Ok(rd) = fs::read_dir(&opts.dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("gen-") || name == stamp || keep.contains(&name) {
-                continue;
+    // 只清"没登记进 PARTS 且没有活跃 build 锁"的 gen-* 残段。
+    // 并发 build 正在写的段有 .gen.lock 独占锁，必须跳过，绝不能删。
+    {
+        let _life = crate::parts::lock_build_lifecycle(&opts.dir)?;
+        let keep: std::collections::HashSet<String> =
+            crate::parts::read_parts(&opts.dir)?.into_iter().map(|(_, d)| d).collect();
+        if let Ok(rd) = fs::read_dir(&opts.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("gen-") || name == stamp || keep.contains(&name) {
+                    continue;
+                }
+                let p = e.path();
+                if crate::parts::gen_dir_active(&p) {
+                    continue;
+                }
+                eprintln!("  清理未登记的残段 {name}");
+                let _ = fs::remove_dir_all(&p);
             }
-            eprintln!("  清理未登记的残段 {name}");
-            let _ = fs::remove_dir_all(e.path());
         }
     }
     let _ = fs::remove_dir_all(&spool);
@@ -5398,5 +5453,70 @@ mod tests {
         assert_eq!(v2["unique_idcard"], 999, "更新期间先展示上次缓存");
         let v3 = wait_ready(&parts);
         assert_eq!(v3["unique_idcard"], 2, "后台重算完成后应更新为新数字");
+    }
+
+    #[test]
+    fn concurrent_builds_different_inputs_same_db_do_not_clobber() {
+        let d = tmp("concurrent");
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        fs::write(
+            &a,
+            "张三|510104199001011230|13900000009|四川省成都市示例路1号\n\
+             李四|510111195506080384|13900000008|四川省成都市示例路2号\n",
+        )
+        .unwrap();
+        fs::write(
+            &b,
+            "王五|51010419900101123X|13900000007|四川省成都市示例路3号\n\
+             赵六|510104198211300351|13900000006|四川省成都市示例路4号\n",
+        )
+        .unwrap();
+        let db = d.join("db");
+        let mk = |input: PathBuf| BuildOpts {
+            dir: db.clone(),
+            inputs: vec![input],
+            format: crate::parse::Format::Auto,
+            pattern: None,
+            chunk: 1 << 20,
+            threads: 1,
+            stage: crate::stage::StageMode::Off,
+            stage_dir: None,
+            precheck: false,
+            job_cache: true,
+            job_cache_gb: 16.0,
+            rescan: false,
+            mem_gb: 0.000001,
+            ref_run_rows: 0,
+            orig: false,
+            resume_merge: false,
+            strict: false,
+            copy_threads: 1,
+            phone_segments: false,
+            redo: Vec::new(),
+        };
+        let (r1, r2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| build(&mk(a)));
+            let h2 = s.spawn(|| build(&mk(b)));
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        let s1 = r1.expect("build A 失败");
+        let s2 = r2.expect("build B 失败");
+        assert_eq!(s1.records + s2.records, 4);
+        let parts = crate::parts::PartsDb::open(&db).unwrap();
+        assert_eq!(parts.parts.len(), 2, "两个并发 build 必须各自登记一段，不能互相覆盖");
+        assert_eq!(parts.records, 4);
+        let gens = fs::read_dir(&db)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("gen-") && e.path().is_dir()
+            })
+            .count();
+        assert_eq!(gens, 2, "两个未封/已封段都应保留，不能被对方当残段清掉");
+        let list = crate::parts::read_parts(&db).unwrap();
+        let nums: Vec<u8> = list.iter().map(|(n, _)| *n).collect();
+        assert_eq!(nums, vec![0, 1], "段号不能重复");
     }
 }

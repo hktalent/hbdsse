@@ -52,9 +52,14 @@ pub struct StageDir {
 
 impl StageDir {
     pub fn new(custom: Option<&Path>) -> Result<Self> {
-        let dir = custom.map(|d| d.to_path_buf()).unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("pii-graph-stage-{}", std::process::id()))
-        });
+        // 每个 StageDir 实例独立子目录：同一进程多线程或不同进程并发 build 不互相覆盖暂存文件
+        static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tag = format!("{}-{}", std::process::id(), seq);
+        let dir = match custom {
+            Some(d) => d.join(format!("pii-graph-stage-{tag}")),
+            None => std::env::temp_dir().join(format!("pii-graph-stage-{tag}")),
+        };
         fs::create_dir_all(&dir).with_context(|| format!("无法创建暂存目录 {}", dir.display()))?;
         cleanup_stale(&dir);
         Ok(StageDir { dir })
