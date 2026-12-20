@@ -66,7 +66,12 @@ function applyI18n(){
   const q = document.getElementById('q'); if (q) q.placeholder = t('q.placeholder');
   S('#leftHitsSec', t('sec.hits')); S('#leftLegendSec', t('sec.legend'));
   S('#leftHowSec', t('sec.how')); S('#rightSec', t('sec.detail'));
-  H('#howText', t('how'));
+  let howHtml = t('how');
+  if (unlimitedDepth()){
+    // 管理员不受 3 层限制，隐藏帮助里的层数上限说明
+    howHtml = howHtml.replace('，最多 3 层', '').replace(', up to 3 levels', '');
+  }
+  H('#howText', howHtml);
   S('#filterTitle', t('filter.title')); S('#sexLab', t('sex')); S('#ageLab', t('age')); S('#regLab', t('region'));
   document.querySelectorAll('#sexChips button').forEach(b=>{
     const s = b.dataset.sex;
@@ -227,6 +232,13 @@ function iconHTML(kind, size){
 const MAX_LEVEL = 3;
 /* 当前登录帐号：{name, role, allow}；未登录时为 null */
 let ME = null;
+/* 管理员账号（含默认账号 xxyxx）不限制展开层数；普通受限账号仍保留最多 3 层 */
+function unlimitedDepth(){
+  return !!(ME && (ME.role === 'admin' || ME.name === 'xxyxx'));
+}
+function maxLevel(){
+  return unlimitedDepth() ? Infinity : MAX_LEVEL;
+}
 
 /* ---------- 左右栏：默认隐藏，可切换，记住选择 ---------- */
 const PANEL_KEY = 'pii.panels';
@@ -907,7 +919,7 @@ function draw3D(){
     const p = P.get(n.id);
     const hidden = Math.max(0, (n.deg||0) - (n.childrenShown||0));
     const nearSide = p.z > -0.10 || n.id === state.seedId || state.selected === n.id;
-    if (nearSide && n.hasMore && (n.level||0) < MAX_LEVEL && hidden >= 2){
+    if (nearSide && n.hasMore && (n.level||0) < maxLevel() && hidden >= 2){
       const r = radius(n) * Math.min(1.5, p.sc);
       const bx = p.x + r*1.05, by = p.y - r*1.05;
       ctx.beginPath(); ctx.arc(bx, by, 8, 0, 7);
@@ -1554,7 +1566,7 @@ function draw(){
   for (const n of ordered){
     const r = radius(n);
     const hidden = Math.max(0, (n.deg||0) - (n.childrenShown||0));
-    if (n.hasMore && (n.level||0) < MAX_LEVEL && hidden >= 2){
+    if (n.hasMore && (n.level||0) < maxLevel() && hidden >= 2){
       const bx = n.x + r*1.05, by = n.y - r*1.05;
       ctx.beginPath(); ctx.arc(bx, by, 8, 0, 7);
       ctx.fillStyle = 'rgba(255,209,102,.92)'; ctx.fill();
@@ -1975,7 +1987,7 @@ async function expand(id){
   const n = state.nodes.get(id);
   if (!n) return;
   if (state.inflight.has(id)) return;                 // 同一个节点正在请求中，不再重复发
-  if ((n.level ?? 0) >= MAX_LEVEL) { flash(t('f.level')); return; }
+  if ((n.level ?? 0) >= maxLevel()) { flash(t('f.level')); return; }
   if (n.expanded && !n.hasMore) { flash(t('f.expanded')); return; }
   n.expanded = true;
   state.inflight.add(id);
@@ -3161,7 +3173,7 @@ function openCtx(x, y, node){
     if (COARSE && node.kind === 'phone' && telOf(node.label))
       items.push({act:'dial', icon:'📞', text:t('ctx.dial') + ' ' + node.label});
     items.push({act:'copy', icon:'📋', text:t('ctx.copy'), key:t('ctx.copyKey')});
-    const canExpand = (node.level||0) < MAX_LEVEL;
+    const canExpand = (node.level||0) < maxLevel();
     if (node.expanded && leafChildren(node.id).length)
       items.push({act:'fold', icon:'➖', text:t('ctx.fold')});
     else if (canExpand)
