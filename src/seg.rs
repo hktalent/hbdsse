@@ -3041,6 +3041,15 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             *b = false;
         }
     } else if resumed_gen {
+        // 旧计划可能把 *.sql.zip 标记成需要暂存；现在 sql.zip 直接流式解压解析，
+        // 续跑时强制关闭暂存，避免又把几十 GB 网络卷文件整份拷到本地
+        for (i, p) in files.iter().enumerate() {
+            if crate::import::sqlzip::is_sql_zip_path(p) {
+                if let Some(b) = to_stage.get_mut(i) {
+                    *b = false;
+                }
+            }
+        }
         println!("断点续跑：复用上一代目录 {}（已完成的解析分段直接回放）", stamp);
     }
 

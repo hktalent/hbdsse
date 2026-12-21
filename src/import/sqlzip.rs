@@ -15,7 +15,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -35,10 +35,58 @@ impl Read for CountingReader {
 }
 
 fn boxed_input(f: File, counter: Option<Arc<AtomicU64>>) -> Box<dyn Read> {
+    // 网络卷单次小 read 延迟很高；先用 8MB 缓冲再交给解压器
+    let br = BufReader::with_capacity(8 << 20, f);
     match counter {
-        Some(c) => Box::new(CountingReader { inner: Box::new(f), counter: c }),
-        None => Box::new(f),
+        Some(c) => Box::new(CountingReader { inner: Box::new(br), counter: c }),
+        None => Box::new(br),
     }
+}
+
+/// 解析 gzip 头（含可选字段）得到 deflate 数据起始偏移
+fn gzip_header_end(f: &mut File, start: u64) -> std::io::Result<u64> {
+    f.seek(SeekFrom::Start(start))?;
+    let mut h = [0u8; 10];
+    f.read_exact(&mut h)?;
+    if !(h[0] == 0x1f && h[1] == 0x8b && h[2] == 0x08) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not gzip"));
+    }
+    let flg = h[3];
+    let mut pos = start + 10;
+    if flg & 4 != 0 {
+        let mut x = [0u8; 2];
+        f.read_exact(&mut x)?;
+        let n = u16::from_le_bytes(x) as u64;
+        pos += 2 + n;
+        f.seek(SeekFrom::Start(pos))?;
+    }
+    if flg & 8 != 0 {
+        loop {
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b)?;
+            pos += 1;
+            if b[0] == 0 {
+                break;
+            }
+        }
+    }
+    if flg & 16 != 0 {
+        loop {
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b)?;
+            pos += 1;
+            if b[0] == 0 {
+                break;
+            }
+        }
+    }
+    if flg & 2 != 0 {
+        f.seek(SeekFrom::Start(pos))?;
+        let mut c = [0u8; 2];
+        f.read_exact(&mut c)?;
+        pos += 2;
+    }
+    Ok(pos)
 }
 
 pub fn is_sql_zip_path(path: &Path) -> bool {
@@ -102,6 +150,28 @@ fn open_decoder_inner(
     let n = f.read(&mut head).with_context(|| format!("读取文件头失败 {}", src.display()))?;
     f.seek(SeekFrom::Start(0))?;
     if n >= 2 && head[0] == 0x1f && head[1] == 0x8b {
+        // 有些导出工具会在真正的 gzip 流前多写一个 10 字节空 gzip 头
+        // （1f 8b 08 00 00 00 00 00 00 00），直接交给解压器会报 invalid block type。
+        // 合法的 deflate 数据首字节不可能是 0x1f，所以头后紧跟 1f8b08 一定是空头前缀。
+        let mut start = 0u64;
+        loop {
+            let end = match gzip_header_end(&mut f, start) {
+                Ok(e) => e,
+                Err(_) => break,
+            };
+            f.seek(SeekFrom::Start(end))?;
+            let mut peek = [0u8; 3];
+            let pn = f.read(&mut peek)?;
+            if pn >= 3 && peek[0] == 0x1f && peek[1] == 0x8b && peek[2] == 0x08 {
+                start = end;
+                continue;
+            }
+            break;
+        }
+        if start > 0 {
+            eprintln!("  ℹ 跳过 {} 字节空 gzip 头前缀：{}", start, src.display());
+        }
+        f.seek(SeekFrom::Start(start))?;
         let inp = boxed_input(f, counter);
         return Ok((Box::new(MultiGzDecoder::new(inp)), counter_out, "gzip"));
     }
@@ -328,6 +398,26 @@ mod tests {
         fs::write(&gz, enc.finish().unwrap()).unwrap();
         let out = d.join("a.sql");
         let n = decompress_to(&gz, &out).unwrap();
+        assert_eq!(n as usize, sql.len());
+        assert_eq!(fs::read_to_string(&out).unwrap(), sql);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gzip_with_leading_empty_header_prefix_works() {
+        let d = std::env::temp_dir().join(format!("sqlzip-test-pre-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let sql = "INSERT INTO t VALUES ('张三', '510104199001011230', '13900000001');\n";
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(sql.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        let p = d.join("prefix.sql.zip");
+        let mut data = vec![0x1fu8, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0];
+        data.extend_from_slice(&gz);
+        fs::write(&p, &data).unwrap();
+        let out = d.join("prefix.sql");
+        let n = decompress_to(&p, &out).unwrap();
         assert_eq!(n as usize, sql.len());
         assert_eq!(fs::read_to_string(&out).unwrap(), sql);
         let _ = fs::remove_dir_all(&d);
