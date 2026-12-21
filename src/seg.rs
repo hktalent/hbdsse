@@ -1419,6 +1419,13 @@ fn rows_of_range(
     Ok(rows)
 }
 
+fn is_sql_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("sql"))
+        .unwrap_or(false)
+}
+
 fn push_sql_row(r: RawRow, stmt_no: u64, out: &mut Vec<Ent>, rows: &mut usize) {
     if r.ents.len() < 2 {
         return;
@@ -3460,6 +3467,17 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         });
         }
 
+        // 单个超大 SQL 文件内部并行：按「大 SQL 任务数」平分线程预算，避免多个 SQL 同时膨胀线程
+        const BIG_SQL_BYTES: u64 = 128 << 20;
+        let big_sql_jobs = jobs_ref
+            .iter()
+            .filter(|j| {
+                j.whole
+                    && j.end.saturating_sub(j.start) >= BIG_SQL_BYTES
+                    && (opts.format == crate::parse::Format::Sql
+                        || (opts.format == crate::parse::Format::Auto && is_sql_path(&j.path)))
+            })
+            .count();
         let files_ref_len = files.len();
         for _ in 0..threads.max(1) {
             let tx = tx.clone();
@@ -3535,16 +3553,17 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     };
                     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if job.whole {
-                            let ext_sql = job
-                                .path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(|e| e.eq_ignore_ascii_case("sql"))
-                                .unwrap_or(false);
                             let sql_job = opts.format == crate::parse::Format::Sql
-                                || (opts.format == crate::parse::Format::Auto && ext_sql);
-                            if sql_job && threads > 1 && jobs_ref.len() == 1 {
-                                rows_of_sql_parallel(path, threads, &mut ents, Some(&on_bytes))
+                                || (opts.format == crate::parse::Format::Auto
+                                    && is_sql_path(&job.path));
+                            let par_threads = if big_sql_jobs > 0 {
+                                (threads / big_sql_jobs.min(threads)).max(1)
+                            } else {
+                                1
+                            };
+                            let big_sql = job.end.saturating_sub(job.start) >= BIG_SQL_BYTES;
+                            if sql_job && big_sql && par_threads > 1 {
+                                rows_of_sql_parallel(path, par_threads, &mut ents, Some(&on_bytes))
                             } else {
                                 rows_of(
                                     path,
