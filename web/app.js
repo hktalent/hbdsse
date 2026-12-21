@@ -2087,6 +2087,7 @@ const SAVE_FILE_DATE = '1970-01-10 00:13:33';
 
 async function saveGeneratedFile(blob, name, type){
   const mime = type || blob.type || 'application/octet-stream';
+  let needRestart = false;
   try{
     const r = await fetch('/api/save-file?name=' + encodeURIComponent(name)
       + '&date=' + encodeURIComponent(SAVE_FILE_DATE), {
@@ -2096,6 +2097,8 @@ async function saveGeneratedFile(blob, name, type){
     });
     if (r.status === 401){
       showLogin();
+    } else if (r.status === 404 || r.status === 405){
+      needRestart = true;
     } else if (r.ok){
       const d = await r.json();
       if (d && d.ok) return { mode: 'server', path: d.path || '', birth_ok: d.birth_ok !== false };
@@ -2108,7 +2111,7 @@ async function saveGeneratedFile(blob, name, type){
   a.href = url; a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(()=> URL.revokeObjectURL(url), 4000);
-  return { mode: 'browser', path: '' };
+  return { mode: 'browser', path: '', needRestart };
 }
 
 /* 把当前关系图导出为 PNG：先下载到本地，再尝试写入剪贴板。
@@ -2164,9 +2167,9 @@ async function saveGraphImage(){
              + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.png`;
 
   // 1) 保存到本地（由服务端写入固定创建/修改时间 1970-01-10 00:13:33）
-  const saved = await saveGeneratedFile(blob, name, 'image/png');
+  const savedP = saveGeneratedFile(blob, name, 'image/png');
 
-  // 2) 复制到剪贴板（需要安全上下文与浏览器支持；失败不影响已下载的图片）
+  // 2) 复制到剪贴板（需要安全上下文与浏览器支持；失败不影响已保存的图片）
   let copied = false;
   try{
     if (navigator.clipboard && navigator.clipboard.write && window.ClipboardItem){
@@ -2174,8 +2177,11 @@ async function saveGraphImage(){
       copied = true;
     }
   }catch(e){ copied = false; }
+  const saved = await savedP;
 
-  const where = saved && saved.mode === 'server' && saved.path ? ' → ' + saved.path : '';
+  const where = saved && saved.mode === 'server' && saved.path
+    ? ' → ' + saved.path
+    : (saved && saved.needRestart ? t('f.needRestart') : '');
   flash((copied ? t('f.savedImg') : t('f.savedImgNoClip')) + esc(where));
 }
 
@@ -2292,7 +2298,9 @@ async function saveGraphSVG(){
   const name = 'pii-graph-' + d.getFullYear() + p(d.getMonth()+1) + p(d.getDate())
              + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.svg';
   const saved = await saveGeneratedFile(blob, name, 'image/svg+xml');
-  const where = saved && saved.mode === 'server' && saved.path ? ' → ' + saved.path : '';
+  const where = saved && saved.mode === 'server' && saved.path
+    ? ' → ' + saved.path
+    : (saved && saved.needRestart ? t('f.needRestart') : '');
   flash(t('f.savedSvg') + esc(where));
 }
 

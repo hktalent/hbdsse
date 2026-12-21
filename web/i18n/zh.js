@@ -79,6 +79,7 @@
     "f.savedImg": "已保存图片并复制到剪贴板",
     "f.savedImgNoClip": "已保存图片（浏览器不允许复制图片，可手动从下载文件取用）",
     "f.savedSvg": "已保存 SVG（用浏览器打开可拖动节点）",
+    "f.needRestart": "（请重启 pii-graph serve 后重试，才能设置文件创建/修改时间）",
     "f.svg3d": "三维视图暂不支持导出 SVG，请切回二维再试",
     "f.noPic": "当前没有可导出的画面",
     "f.noSvg": "当前没有可导出的节点",

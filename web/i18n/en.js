@@ -79,6 +79,7 @@
     "f.savedImg": "Image saved and copied to clipboard",
     "f.savedImgNoClip": "Image saved (browser blocked clipboard copy; use the downloaded file)",
     "f.savedSvg": "SVG saved (open in a browser to drag nodes)",
+    "f.needRestart": "(restart pii-graph serve to set the file timestamps)",
     "f.svg3d": "SVG export is unavailable in 3D — switch to 2D first",
     "f.noPic": "Nothing to export",
     "f.noSvg": "No nodes to export",
