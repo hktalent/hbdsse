@@ -541,20 +541,6 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Ingest { db, input, format, only_dmp, pattern, workers, per_disk, ckpt_secs, batch, limit, resume, durable_immediate, reset } => {
-            let input = if only_dmp {
-                input
-            } else {
-                match crate::import::sqlzip::expand_inputs(
-                    &input,
-                    &crate::import::sqlzip::cache_dir(&db),
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("❌ {e:#}");
-                        return Ok(());
-                    }
-                }
-            };
             let input = match crate::import::expand_inputs(
                 &input,
                 &crate::import::dmp_cache_dir(&db),
@@ -850,14 +836,6 @@ fn main() -> Result<()> {
             // （等所有普通 build 结束后再清库，期间阻止其它 build 进入）。
             std::fs::create_dir_all(&db)?;
             let _build_gate = parts::lock_build_gate(&db, reset)?;
-            let input = if only_dmp {
-                input
-            } else {
-                crate::import::sqlzip::expand_inputs(
-                    &input,
-                    &crate::import::sqlzip::cache_dir(&db),
-                )?
-            };
             let input = crate::import::expand_inputs(
                 &input,
                 &crate::import::dmp_cache_dir(&db),

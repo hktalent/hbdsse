@@ -1180,6 +1180,14 @@ pub fn precheck(
         }
         return Ok(skip("缺少同名 .frm，无法解析 .ibd".into()));
     }
+    if crate::import::sqlzip::is_sql_zip_path(path) {
+        return Ok(Verdict {
+            usable: true,
+            rows: 0,
+            kinds: 0,
+            why: "*.sql.zip 压缩 SQL 流（预检跳过）".into(),
+        });
+    }
 
     let is_sql = path
         .extension()
@@ -1424,6 +1432,7 @@ fn is_sql_path(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("sql"))
         .unwrap_or(false)
+        || crate::import::sqlzip::is_sql_zip_path(path)
 }
 
 fn push_sql_row(r: RawRow, stmt_no: u64, out: &mut Vec<Ent>, rows: &mut usize) {
@@ -1580,7 +1589,71 @@ fn rows_of_sql_parallel(
     out: &mut Vec<Ent>,
     on_bytes: Option<&dyn Fn(u64)>,
 ) -> Result<usize> {
+    let file = File::open(path).with_context(|| format!("打开失败 {}", path.display()))?;
+    rows_of_sql_reader(file, threads, out, on_bytes)
+}
+
+/// 直接流式解压 `*.sql.zip`（不落盘 100GB 临时文件），复用同一套 SQL 切分/并行解析
+fn rows_of_sql_zip(
+    path: &Path,
+    threads: usize,
+    out: &mut Vec<Ent>,
+    on_bytes: Option<&dyn Fn(u64)>,
+) -> Result<usize> {
+    let (dec, counter, kind) = crate::import::sqlzip::open_stream_counted(path)?;
+    let last = std::cell::Cell::new(0u64);
+    let progress = |_decompressed: u64| {
+        if let Some(f) = on_bytes {
+            let cur = counter.load(std::sync::atomic::Ordering::Relaxed);
+            let prev = last.get();
+            if cur > prev {
+                last.set(cur);
+                f(cur - prev);
+            }
+        }
+    };
+    eprintln!("  🗜 流式解压解析（{}）：{}", kind, path.display());
+    let cb: Option<&dyn Fn(u64)> = if on_bytes.is_some() { Some(&progress) } else { None };
+    rows_of_sql_reader(dec, threads, out, cb)
+}
+
+fn rows_of_sql_reader<R: Read>(
+    reader_in: R,
+    threads: usize,
+    out: &mut Vec<Ent>,
+    on_bytes: Option<&dyn Fn(u64)>,
+) -> Result<usize> {
     use crate::parse::sql::{SqlParser, SqlSplitter};
+    if threads <= 1 {
+        let mut reader = BufReader::with_capacity(8 << 20, reader_in);
+        let mut splitter = SqlSplitter::new();
+        let mut parser = SqlParser::new();
+        let mut buf = vec![0u8; 8 << 20];
+        let mut rows = 0usize;
+        let mut stmt_no = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(f) = on_bytes {
+                f(n as u64);
+            }
+            for stmt in splitter.push(&buf[..n]) {
+                stmt_no += 1;
+                for r in parser.parse(&stmt) {
+                    push_sql_row(r, stmt_no, out, &mut rows);
+                }
+            }
+        }
+        if let Some(s) = splitter.finish() {
+            stmt_no += 1;
+            for r in parser.parse(&s) {
+                push_sql_row(r, stmt_no, out, &mut rows);
+            }
+        }
+        return Ok(rows);
+    }
     let workers = threads.saturating_sub(1).max(1);
     let (tx, rx) = mpsc::channel::<(u64, SqlSchema, Vec<(u64, String)>)>();
     let (rtx, rrx) = mpsc::channel::<(u64, Vec<(u64, RawRow)>)>();
@@ -1635,9 +1708,8 @@ fn rows_of_sql_parallel(
     let mut batch: Vec<(u64, String)> = Vec::new();
     let mut batch_bytes = 0usize;
 
+    let mut reader = BufReader::with_capacity(8 << 20, reader_in);
     let res = (|| -> Result<()> {
-        let file = File::open(path).with_context(|| format!("打开失败 {}", path.display()))?;
-        let mut reader = BufReader::with_capacity(8 << 20, file);
         let mut splitter = SqlSplitter::new();
         let mut buf = vec![0u8; 8 << 20];
         loop {
@@ -2094,6 +2166,7 @@ fn build_jobs(files: &[PathBuf], sizes: &[u64], threads: usize, opts: &BuildOpts
         // 一个语句 / 一个工作簿 / 一张 vCard（BEGIN…END 可能跨任意行，还被 PHOTO 折行撑大）是整体
         let ext_vcf = crate::parse::vcf::ext_is_vcf(path);
         let ext_ibd = crate::parse::ibd::is_ibd(path);
+        let ext_sql = ext_sql || crate::import::sqlzip::is_sql_zip_path(path);
         let hard_whole = crate::parse::sheet::is_sheet(path) || ext_sql || ext_vcf || ext_ibd;
         if threads > 1 && size > 2 * TASK_BYTES && !hard_whole {
             let plan = match plan_for_file(path, opts.format, &opts.pattern) {
@@ -3562,7 +3635,10 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                                 1
                             };
                             let big_sql = job.end.saturating_sub(job.start) >= BIG_SQL_BYTES;
-                            if sql_job && big_sql && par_threads > 1 {
+                            if crate::import::sqlzip::is_sql_zip_path(&job.path) {
+                                let pt = if big_sql { par_threads } else { 1 };
+                                rows_of_sql_zip(path, pt, &mut ents, Some(&on_bytes))
+                            } else if sql_job && big_sql && par_threads > 1 {
                                 rows_of_sql_parallel(path, par_threads, &mut ents, Some(&on_bytes))
                             } else {
                                 rows_of(

@@ -8,15 +8,38 @@
 //!   - 标准单文件 ZIP（PK\x03\x04，method 8/0）
 //!   - 其余一律按 raw DEFLATE 流解压
 //!
-//! 解压结果按「源路径指纹 + 源大小/mtime」缓存到 `<db>.sqlzip-out/`，产出 `.sql`
-//! 文件再走正常的 SQL 解析流程（支持并行解析、断点续跑、去重等）。
+//! build/ingest 默认直接把压缩流喂给 SQL 解析器（`open_stream` / `open_stream_counted`），
+//! 不落盘百 GB 解压缓存，也支持 SQL 内部多线程并行解析与断点续跑。
+//! `decompress_to` / `expand_inputs` 保留给需要实体化 `.sql` 缓存的调试/工具场景。
 
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
+
+struct CountingReader {
+    inner: Box<dyn Read>,
+    counter: Arc<AtomicU64>,
+}
+
+impl Read for CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.counter.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+fn boxed_input(f: File, counter: Option<Arc<AtomicU64>>) -> Box<dyn Read> {
+    match counter {
+        Some(c) => Box::new(CountingReader { inner: Box::new(f), counter: c }),
+        None => Box::new(f),
+    }
+}
 
 pub fn is_sql_zip_path(path: &Path) -> bool {
     let name = path
@@ -69,13 +92,18 @@ fn collect_sql_zips(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn open_decoder(src: &Path) -> Result<(Box<dyn Read>, &'static str)> {
+fn open_decoder_inner(
+    src: &Path,
+    counter: Option<Arc<AtomicU64>>,
+) -> Result<(Box<dyn Read>, Arc<AtomicU64>, &'static str)> {
+    let counter_out = counter.clone().unwrap_or_default();
     let mut f = File::open(src).with_context(|| format!("打开失败 {}", src.display()))?;
     let mut head = [0u8; 4];
     let n = f.read(&mut head).with_context(|| format!("读取文件头失败 {}", src.display()))?;
     f.seek(SeekFrom::Start(0))?;
     if n >= 2 && head[0] == 0x1f && head[1] == 0x8b {
-        return Ok((Box::new(MultiGzDecoder::new(f)), "gzip"));
+        let inp = boxed_input(f, counter);
+        return Ok((Box::new(MultiGzDecoder::new(inp)), counter_out, "gzip"));
     }
     if n >= 4 && head[0] == b'P' && head[1] == b'K' && head[2] == 3 && head[3] == 4 {
         // 标准单文件 ZIP：跳过 30 字节本地文件头 + 文件名 + extra，直接解压内容
@@ -90,19 +118,36 @@ fn open_decoder(src: &Path) -> Result<(Box<dyn Read>, &'static str)> {
             bail!("{} 是加密 ZIP，无法解压", src.display());
         }
         f.seek(SeekFrom::Start(30 + fn_len + extra_len))?;
+        let inp = boxed_input(f, counter);
         return match method {
-            0 => Ok((Box::new(f), "zip-stored")),
-            8 => Ok((Box::new(DeflateDecoder::new(f)), "zip-deflate")),
+            0 => Ok((inp, counter_out, "zip-stored")),
+            8 => Ok((Box::new(DeflateDecoder::new(inp)), counter_out, "zip-deflate")),
             m => bail!("{} 使用不支持的 ZIP 压缩方法 {m}（仅支持 deflate/store）", src.display()),
         };
     }
     if n >= 2 && (head[0] & 0x0f) == 8 && (head[0] >> 4) <= 7 {
         let hdr16 = u16::from_be_bytes([head[0], head[1]]);
         if hdr16 % 31 == 0 {
-            return Ok((Box::new(ZlibDecoder::new(f)), "zlib"));
+            let inp = boxed_input(f, counter);
+            return Ok((Box::new(ZlibDecoder::new(inp)), counter_out, "zlib"));
         }
     }
-    Ok((Box::new(DeflateDecoder::new(f)), "raw-deflate"))
+    let inp = boxed_input(f, counter);
+    Ok((Box::new(DeflateDecoder::new(inp)), counter_out, "raw-deflate"))
+}
+
+/// 打开解压流供 SQL 解析器直接消费（不落盘）
+pub fn open_stream_counted(src: &Path) -> Result<(Box<dyn Read>, Arc<AtomicU64>, &'static str)> {
+    open_decoder_inner(src, Some(Arc::new(AtomicU64::new(0))))
+}
+
+pub fn open_stream(src: &Path) -> Result<(Box<dyn Read>, &'static str)> {
+    let (r, _c, kind) = open_decoder_inner(src, None)?;
+    Ok((r, kind))
+}
+
+fn open_decoder(src: &Path) -> Result<(Box<dyn Read>, &'static str)> {
+    open_stream(src)
 }
 
 fn valid_cache(done: &Path, out: &Path, src_len: u64, src_mtime: u64) -> Option<u64> {

@@ -205,7 +205,8 @@ pub fn run(opts: IngestOpts) -> Result<Summary> {
                         skipped_bytes += size;
                         continue;
                     }
-                    if c.offset > 0 {
+                    // *.sql.zip 是压缩流，无法按解压前字节偏移 seek，中断后从头解压
+                    if c.offset > 0 && !crate::import::sqlzip::is_sql_zip_path(p) {
                         start = c.offset;
                         resumed_files += 1;
                     }
@@ -385,10 +386,7 @@ pub fn collect_files_raw(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
         if p.is_dir() {
             walk(p, &mut out, t0, &mut last)?;
         } else if p.is_file() {
-            // *.sql.zip 由 expand 解压成缓存 .sql 后单独追加；原始压缩包不直接当文本收
-            if !crate::import::sqlzip::is_sql_zip_path(p) {
-                out.push(p.clone());
-            }
+            out.push(p.clone());
         }
     }
     out.sort();
@@ -466,9 +464,6 @@ fn supported(p: &Path) -> bool {
         if name.starts_with('.') {
             return false;
         }
-    }
-    if crate::import::sqlzip::is_sql_zip_path(p) {
-        return false; // 由 expand_sql_zip 解压为缓存 .sql 后另行加入输入
     }
     match p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()) {
         None => true, // 无扩展名的纯文本也收
@@ -668,10 +663,104 @@ fn looks_delimited(s: &str) -> bool {
 }
 
 fn is_sql(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()),
-        Some(ref e) if e == "sql"
-    )
+    crate::import::sqlzip::is_sql_zip_path(path)
+        || matches!(
+            path.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()),
+            Some(ref e) if e == "sql"
+        )
+}
+
+/// `*.sql.zip`：直接流式解压进 SQL 解析器（不落盘解压缓存）
+fn parse_sql_zip_file(
+    task: &FileTask,
+    tx: &SyncSender<Msg>,
+    ckpt_secs: u64,
+    limit: &Arc<AtomicU64>,
+    limit_on: bool,
+) {
+    let path = &task.path;
+    let key = format!("ckpt:v{}:{}", crate::parse::PARSE_VERSION, path.display());
+    let mut rows = 0u64;
+    let mut errs = 0u64;
+    let mut batch: Vec<RawRow> = Vec::with_capacity(4096);
+    let mut send = |b: &mut Vec<RawRow>| {
+        if !b.is_empty() {
+            let v = std::mem::take(b);
+            let _ = tx.send(Msg::Batch(v));
+            *b = Vec::with_capacity(4096);
+        }
+    };
+    let (dec, kind) = match crate::import::sqlzip::open_stream(path) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("打开 SQL.ZIP 失败 {}: {e:#}", path.display());
+            let _ = tx.send(Msg::Done {
+                key,
+                ck: Ckpt { offset: 0, rows: 0, size: task.size, mtime: task.mtime, done: false },
+                errs: 1,
+            });
+            return;
+        }
+    };
+    eprintln!("  🗜 流式解压解析（{}）：{}", kind, path.display());
+    let mut reader = BufReader::with_capacity(8 << 20, dec);
+    let mut splitter = SqlSplitter::new();
+    let mut parser = SqlParser::new();
+    let mut buf = vec![0u8; 8 << 20];
+    let mut last_ck = Instant::now();
+    let mut stopped = false;
+    'outer: loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("SQL.ZIP 解压读取失败 {}: {e:#}", path.display());
+                errs += 1;
+                break;
+            }
+        };
+        for stmt in splitter.push(&buf[..n]) {
+            for r in parser.parse(&stmt) {
+                rows += 1;
+                batch.push(r);
+                if batch.len() >= 4096 {
+                    send(&mut batch);
+                    if limit_on && limit.load(Ordering::Relaxed) == 0 {
+                        stopped = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if last_ck.elapsed() >= Duration::from_secs(ckpt_secs) {
+            let _ = tx.send(Msg::Ckpt {
+                key: key.clone(),
+                ck: Ckpt { offset: 0, rows, size: task.size, mtime: task.mtime, done: false },
+            });
+            last_ck = Instant::now();
+        }
+    }
+    if !stopped {
+        if let Some(last) = splitter.finish() {
+            for r in parser.parse(&last) {
+                rows += 1;
+                batch.push(r);
+            }
+        }
+    }
+    send(&mut batch);
+    let done = !stopped && errs == 0;
+    let _ = tx.send(Msg::Done {
+        key,
+        ck: Ckpt {
+            offset: if done { task.size } else { 0 },
+            rows,
+            size: task.size,
+            mtime: task.mtime,
+            done,
+        },
+        errs,
+    });
 }
 
 fn parse_file(
@@ -701,6 +790,10 @@ fn parse_file(
             return;
         }
         _ => {}
+    }
+    if crate::import::sqlzip::is_sql_zip_path(path) {
+        parse_sql_zip_file(task, tx, ckpt_secs, limit, limit_on);
+        return;
     }
     let fmt = if opts.format == Format::Auto && is_sql(path) { Format::Sql } else { opts.format };
 
