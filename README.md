@@ -599,6 +599,28 @@ physical device, not globally.
 
 ## Usage
 
+### Batch-edit file timestamps (`tools`)
+
+Sample files that get copied around end up with meaningless timestamps. This normalizes both the
+**mtime** and the **birth time** (on macOS the birth time is written with `setattrlist(ATTR_CMN_CRTIME)`,
+so no Xcode `SetFile` needed):
+
+```bash
+pii-graph tools --date "1970-01-10 00:13:33" --input a.txt b.txt c.dmp
+pii-graph tools --date "2020-01-01" --input data/*.txt --dry-run   # preview only
+```
+
+| Flag | Meaning |
+|---|---|
+| `--date` | Target time in local timezone: `YYYY-MM-DD` or `YYYY-MM-DD HH:MM[:SS]` (`T` separator accepted) |
+| `--input` | One or more files (globs are expanded by the shell) |
+| `--dry-run` | Print `before → after` without touching anything |
+
+Times are interpreted in the local timezone and verified by re-reading `stat` afterwards; impossible
+dates such as `1970-02-30` are rejected instead of being silently rolled over by `mktime`. If the birth
+time cannot be written (old filesystem, file not owned by you), only the mtime is changed and the output
+says so.
+
 ### Legacy Oracle export files (`.dmp`, exp 9i/10g)
 
 `imp` needs a running Oracle instance and `impdp` refuses a 9i dump. These old dumps are

@@ -590,6 +590,26 @@ pii-graph build --db ./data/db4 --input ./data/dmp-out --threads 8
 * 单遍顺序读，速度就是这块盘的读速：38 GB 的网络卷（约 10 MB/s）跑一遍约 1 小时，
   本地盘会快得多；中断后加 `--resume` 最多重做一张表。
 
+### 批量改文件时间（`tools`）
+
+样本文件拷来拷去，时间戳会变得乱七八糟；要统一到一个时间点时用这个（改**修改时间**和**创建时间**，
+macOS 上创建时间靠 `setattrlist(ATTR_CMN_CRTIME)` 直接写，不依赖 Xcode 的 `SetFile`）：
+
+```bash
+pii-graph tools --date "1970-01-10 00:13:33" --input a.txt b.txt c.dmp
+pii-graph tools --date "2020-01-01" --input data/*.txt --dry-run   # 先看会改成什么
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--date` | 目标时间，本地时区，`YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM[:SS]`（`T` 分隔也认） |
+| `--input` | 一个或多个文件（通配符由 shell 展开） |
+| `--dry-run` | 只打印「改前 → 改后」，不落盘 |
+
+时间按本地时区解释，改完会**回读** `stat` 校验，以文件系统回读为准（不是信系统调用的返回值）；
+不存在的日期（`1970-02-30`）直接报错，不会被 `mktime` 悄悄顺延成 3 月 2 日。
+创建时间写不进去（老文件系统、非本人文件）时只改修改时间，并在输出里注明。
+
 ### Web 界面
 
 | 操作 | 效果 |
