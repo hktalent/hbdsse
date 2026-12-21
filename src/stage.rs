@@ -149,8 +149,16 @@ pub fn plan(files: &[PathBuf], mode: StageMode) -> Vec<bool> {
     let force = mode == StageMode::On;
     let mut todo = Vec::with_capacity(files.len());
     let mut skipped_big = 0usize;
+    let mut skipped_sqlzip = 0usize;
     let mut total = 0u64;
     for p in files {
+        if crate::import::sqlzip::is_sql_zip_path(p) {
+            // *.sql.zip 是流式解压进 SQL 解析器：解析本身就可以边读边解压，
+            // 先整份拷到本地只会多一遍 100GB 级磁盘写入并推迟首条记录产出
+            skipped_sqlzip += 1;
+            todo.push(false);
+            continue;
+        }
         if !(force || is_volume_path(p)) {
             todo.push(false);
             continue;
@@ -169,6 +177,11 @@ pub fn plan(files: &[PathBuf], mode: StageMode) -> Vec<bool> {
             total += size;
             todo.push(true);
         }
+    }
+    if skipped_sqlzip > 0 {
+        eprintln!(
+            "  暂存：{skipped_sqlzip} 个 *.sql.zip 直接流式解压解析（不拷本地盘）"
+        );
     }
     let n = todo.iter().filter(|b| **b).count();
     if n > 0 {
