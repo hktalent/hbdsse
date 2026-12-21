@@ -1,11 +1,13 @@
 //! HTTP API + 静态前端 + 登录鉴权（按指定号码授权）
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -68,6 +70,7 @@ pub async fn serve(
         .route("/api/health", get(health))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
+        .route("/api/save-file", post(save_file))
         .route("/api/me", get(me))
         .route("/api/users", get(users_list).post(user_create))
         .route("/api/users/{name}", delete(user_delete))
@@ -349,6 +352,149 @@ async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
         }))
         .into_response(),
         None => unauthorized(),
+    }
+}
+
+/* ---------------- 导出图片保存（前端右键菜单） ---------------- */
+
+const SAVE_TIME_DEFAULT: &str = "1970-01-10 00:13:33";
+const SAVE_FILE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct SaveFileQuery {
+    name: String,
+    #[serde(default)]
+    date: Option<String>,
+}
+
+/// 只允许保存前端导出的 png/svg；不接受目录分隔符，防止路径穿越
+fn safe_export_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 200 || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return None;
+    }
+    if name == "." || name == ".." {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") || lower.ends_with(".svg") {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn export_save_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("PII_GRAPH_SAVE_DIR") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v.trim());
+        }
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        let d = PathBuf::from(h).join("Downloads");
+        if d.is_dir() {
+            return d;
+        }
+    }
+    PathBuf::from("exports")
+}
+
+/// 保存字节到指定目录，文件名冲突时像浏览器一样追加 ` (1)`；
+/// 写完立刻把创建/修改时间改成目标时间（默认 1970-01-10 00:13:33）。
+fn write_export_file(
+    dir: &std::path::Path,
+    base: &str,
+    bytes: &[u8],
+    secs: i64,
+) -> Result<(PathBuf, bool)> {
+    std::fs::create_dir_all(dir).with_context(|| format!("创建目录失败 {}", dir.display()))?;
+    let p = std::path::Path::new(base);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(base);
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let mut idx = 0usize;
+    let (path, mut f) = loop {
+        let fname = if idx == 0 {
+            base.to_string()
+        } else if ext.is_empty() {
+            format!("{stem} ({idx})")
+        } else {
+            format!("{stem} ({idx}).{ext}")
+        };
+        let cand = dir.join(&fname);
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                idx += 1;
+                if idx > 10000 {
+                    anyhow::bail!("同名文件过多");
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("创建文件失败 {}", cand.display())),
+        }
+    };
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e).with_context(|| format!("写入失败 {}", path.display()));
+    }
+    drop(f);
+    let (birth_ok, mtime, _birth) = crate::tools::set_file_time(&path, secs)?;
+    if mtime != Some(secs) {
+        let _ = std::fs::remove_file(&path);
+        anyhow::bail!("文件修改时间写入未生效");
+    }
+    Ok((path, birth_ok))
+}
+
+async fn save_file(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SaveFileQuery>,
+    body: axum::body::Body,
+) -> Response {
+    if session_of(&st, &headers).is_none() {
+        return unauthorized();
+    }
+    let base = match safe_export_name(&q.name) {
+        Some(n) => n,
+        None => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": "文件名非法（只允许 png/svg）"})))
+                .into_response()
+        }
+    };
+    let date = q.date.as_deref().unwrap_or(SAVE_TIME_DEFAULT);
+    let secs = match crate::tools::parse_date(date) {
+        Ok(s) => s,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("时间格式不对：{e}")})))
+                .into_response()
+        }
+    };
+    let bytes = match axum::body::to_bytes(body, SAVE_FILE_MAX_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"error": "文件过大"}))).into_response()
+        }
+    };
+    if bytes.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "文件内容为空"}))).into_response();
+    }
+    let dir = export_save_dir();
+    match write_export_file(&dir, &base, &bytes, secs) {
+        Ok((path, birth_ok)) => Json(json!({
+            "ok": true,
+            "path": path.display().to_string(),
+            "name": path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            "dir": dir.display().to_string(),
+            "date": crate::tools::format_local(secs),
+            "size": bytes.len(),
+            "birth_ok": birth_ok,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("保存失败：{e}")})),
+        )
+            .into_response(),
     }
 }
 
@@ -942,5 +1088,40 @@ mod clean_q_tests {
     fn missing_or_blank_is_empty() {
         assert_eq!(clean_q(None), "");
         assert_eq!(c("   "), "");
+    }
+}
+
+#[cfg(test)]
+mod save_file_tests {
+    use super::*;
+
+    #[test]
+    fn export_name_validation() {
+        assert_eq!(safe_export_name("pii-graph-20261221-101010.png").as_deref(), Some("pii-graph-20261221-101010.png"));
+        assert_eq!(safe_export_name("图.svg").as_deref(), Some("图.svg"));
+        assert!(safe_export_name("../a.png").is_none());
+        assert!(safe_export_name("a/b.png").is_none());
+        assert!(safe_export_name("a.exe").is_none());
+        assert!(safe_export_name("").is_none());
+    }
+
+    #[test]
+    fn writes_with_fixed_time_and_dedups_name() {
+        let dir = std::env::temp_dir().join(format!("pii-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secs = crate::tools::parse_date("1970-01-10 00:13:33").unwrap();
+        let (p1, _) = write_export_file(&dir, "a.png", b"one", secs).unwrap();
+        let (p2, _) = write_export_file(&dir, "a.png", b"two", secs).unwrap();
+        assert_eq!(p1.file_name().unwrap(), "a.png");
+        assert_eq!(p2.file_name().unwrap(), "a (1).png");
+        let m = std::fs::metadata(&p1).unwrap();
+        let mtime = {
+            use std::os::macos::fs::MetadataExt;
+            m.st_mtime()
+        };
+        assert_eq!(mtime, secs);
+        assert_eq!(std::fs::read(&p2).unwrap(), b"two");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

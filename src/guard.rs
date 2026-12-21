@@ -864,11 +864,14 @@ pub async fn middleware(State(st): State<std::sync::Arc<crate::api::AppState>>, 
         .unwrap_or("")
         .to_string();
 
-    // 只对可能带 payload 的方法读 body，且限量；读完原样塞回去给业务处理
+    // 只对可能带 payload 的方法读 body，且限量；读完原样塞回去给业务处理。
+    // 导出图片保存接口允许上传几 MB 的 PNG/SVG，二进制内容也不做 SQL 注入特征扫描。
     let (parts, body) = req.into_parts();
+    let is_save_file = parts.method == Method::POST && parts.uri.path() == "/api/save-file";
+    let body_limit = if is_save_file { 64 * 1024 * 1024 } else { BODY_SCAN_LIMIT };
     let mut body_bytes = Vec::new();
     if matches!(parts.method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
-        match axum::body::to_bytes(body, BODY_SCAN_LIMIT).await {
+        match axum::body::to_bytes(body, body_limit).await {
             Ok(b) => body_bytes = b.to_vec(),
             Err(_) => {
                 // 超限：当作可疑大包，但不因此误杀正常上传；交给业务层去拒绝
@@ -876,7 +879,11 @@ pub async fn middleware(State(st): State<std::sync::Arc<crate::api::AppState>>, 
             }
         }
     }
-    let body_text = String::from_utf8_lossy(&body_bytes);
+    let body_text = if is_save_file {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&body_bytes).into_owned()
+    };
     if let Some(what) = match_attack(&path_query, &body_text, &ua) {
         if let Some(b) = guard.block(ip, KIND_ATTACK, &what, guard.attack_days()) {
             eprintln!("[guard] {ip} 触发攻击特征：{what} → 已拉黑");

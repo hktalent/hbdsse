@@ -87,6 +87,12 @@ fn one(p: &Path, secs: i64, dry_run: bool) -> Result<(Option<i64>, Option<i64>, 
     Ok((mtime_before, birth_before, birth_ok && birth_after == Some(secs)))
 }
 
+/// 给其它模块（如保存导出图片的 API）复用：把单个文件的创建/修改/访问时间设为 epoch 秒。
+/// 返回 (创建时间是否成功, 回读的 mtime, 回读的创建时间)。
+pub fn set_file_time(p: &Path, secs: i64) -> Result<(bool, Option<i64>, Option<i64>)> {
+    apply(p, secs)
+}
+
 /// 返回：(创建时间是否成功, 回读的 mtime, 回读的创建时间)
 fn apply(p: &Path, secs: i64) -> Result<(bool, Option<i64>, Option<i64>)> {
     let c = CString::new(path_bytes(p)).with_context(|| "路径里有 NUL 字节")?;

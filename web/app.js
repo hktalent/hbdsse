@@ -2079,19 +2079,36 @@ async function copyNode(n){
   flash(ok ? (t('f.copied') + ' ' + kl + ': ' + n.label) : (t('f.copyFail') + n.label));
 }
 
-/* 浏览器下载前端生成的文件：一些浏览器直接下载 new Blob() 会丢失修改时间，
-   落盘后的创建/修改时间会变成 1970 年；包一层带当前 lastModified 的 File 再生成
-   object URL，下载文件属性里的时间才是本次保存时间。 */
-function downloadGeneratedFile(blob, name, type){
-  const file = new File([blob], name, {
-    type: type || blob.type || 'application/octet-stream',
-    lastModified: Date.now(),
-  });
+/* 右键导出的 PNG/SVG 保存时间：服务端写文件后会把创建/修改时间都设为这个值。
+   浏览器原生下载无法设置创建时间，所以优先由本机 pii-graph serve 的
+   /api/save-file 直接写文件（默认落到服务端 ~/Downloads，可用 PII_GRAPH_SAVE_DIR 覆盖）；
+   旧版服务没有该接口时再退回浏览器下载。 */
+const SAVE_FILE_DATE = '1970-01-10 00:13:33';
+
+async function saveGeneratedFile(blob, name, type){
+  const mime = type || blob.type || 'application/octet-stream';
+  try{
+    const r = await fetch('/api/save-file?name=' + encodeURIComponent(name)
+      + '&date=' + encodeURIComponent(SAVE_FILE_DATE), {
+      method: 'POST',
+      headers: {'content-type': mime},
+      body: blob,
+    });
+    if (r.status === 401){
+      showLogin();
+    } else if (r.ok){
+      const d = await r.json();
+      if (d && d.ok) return { mode: 'server', path: d.path || '', birth_ok: d.birth_ok !== false };
+    }
+  }catch(e){ /* 网络失败或旧版服务：走浏览器下载兜底 */ }
+  const ts = new Date(1970, 0, 10, 0, 13, 33).getTime();
+  const file = new File([blob], name, { type: mime, lastModified: ts });
   const url = URL.createObjectURL(file);
   const a = document.createElement('a');
   a.href = url; a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(()=> URL.revokeObjectURL(url), 4000);
+  return { mode: 'browser', path: '' };
 }
 
 /* 把当前关系图导出为 PNG：先下载到本地，再尝试写入剪贴板。
@@ -2146,8 +2163,8 @@ async function saveGraphImage(){
   const name = `pii-graph-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}`
              + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.png`;
 
-  // 1) 下载（带当前修改时间，避免落盘时间变成 1970 年）
-  downloadGeneratedFile(blob, name, 'image/png');
+  // 1) 保存到本地（由服务端写入固定创建/修改时间 1970-01-10 00:13:33）
+  const saved = await saveGeneratedFile(blob, name, 'image/png');
 
   // 2) 复制到剪贴板（需要安全上下文与浏览器支持；失败不影响已下载的图片）
   let copied = false;
@@ -2158,13 +2175,14 @@ async function saveGraphImage(){
     }
   }catch(e){ copied = false; }
 
-  flash(copied ? t('f.savedImg') : t('f.savedImgNoClip'));
+  const where = saved && saved.mode === 'server' && saved.path ? ' → ' + saved.path : '';
+  flash((copied ? t('f.savedImg') : t('f.savedImgNoClip')) + esc(where));
 }
 
 /* 把当前二维关系图导出为 SVG。节点包在 <g> 里，内嵌一小段脚本让用户在浏览器里直接拖动节点
    （拖节点时连着它的连线跟着走）。坐标按当前视图裁到内容包围盒，打开即是一张完整的图。
    三维视图用的是球面投影坐标，暂不导出。 */
-function saveGraphSVG(){
+async function saveGraphSVG(){
   if (state.mode === '3d'){ flash(t('f.svg3d')); return; }
   const ns = [...state.nodes.values()].filter(shown);
   if (!ns.length){ flash(t('f.noSvg')); return; }
@@ -2273,8 +2291,9 @@ function saveGraphSVG(){
   const d = new Date(), p = x => String(x).padStart(2, '0');
   const name = 'pii-graph-' + d.getFullYear() + p(d.getMonth()+1) + p(d.getDate())
              + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.svg';
-  downloadGeneratedFile(blob, name, 'image/svg+xml');
-  flash(t('f.savedSvg'));
+  const saved = await saveGeneratedFile(blob, name, 'image/svg+xml');
+  const where = saved && saved.mode === 'server' && saved.path ? ' → ' + saved.path : '';
+  flash(t('f.savedSvg') + esc(where));
 }
 
 let flashT = 0;
