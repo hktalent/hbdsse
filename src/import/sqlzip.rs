@@ -15,7 +15,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::sync::mpsc;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,12 +35,88 @@ impl Read for CountingReader {
     }
 }
 
+/// 后台预读线程：把 8MB 压缩数据块提前从文件读进有界队列。
+/// 解压和 SQL 解析消费当前块时，下一次磁盘/网络读已经在并行进行，隐藏 SMB 读延迟。
+struct PrefetchReader {
+    rx: Option<mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+    cur: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for PrefetchReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.cur.len() {
+                let n = (self.cur.len() - self.pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            self.cur.clear();
+            self.pos = 0;
+            let rx = match self.rx.as_ref() {
+                Some(r) => r,
+                None => return Ok(0),
+            };
+            match rx.recv() {
+                Ok(Ok(v)) => {
+                    if v.is_empty() {
+                        continue;
+                    }
+                    self.cur = v;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
+fn prefetch_file(mut f: File) -> PrefetchReader {
+    const CHUNK: usize = 8 << 20;
+    // 0 容量 rendezvous：当前块解析时后台只读下一块，最多同时占 2×8MB，避免预读队列囤积
+    let (tx, rx) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(0);
+    let _ = std::thread::Builder::new()
+        .name("sqlzip-read".into())
+        .spawn(move || loop {
+            let mut b = vec![0u8; CHUNK];
+            let mut filled = 0usize;
+            let mut send_err = None;
+            while filled < CHUNK {
+                match f.read(&mut b[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        send_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = send_err {
+                let _ = tx.send(Err(e));
+                break;
+            }
+            if filled == 0 {
+                break;
+            }
+            b.truncate(filled);
+            if tx.send(Ok(b)).is_err() {
+                break;
+            }
+        });
+    PrefetchReader { rx: Some(rx), cur: Vec::new(), pos: 0 }
+}
+
 fn boxed_input(f: File, counter: Option<Arc<AtomicU64>>) -> Box<dyn Read> {
-    // 网络卷单次小 read 延迟很高；先用 8MB 缓冲再交给解压器
-    let br = BufReader::with_capacity(8 << 20, f);
+    // 网络卷单次小 read 延迟很高：后台按 8MB 预读，解压/解析与读盘重叠进行
+    let pr = prefetch_file(f);
     match counter {
-        Some(c) => Box::new(CountingReader { inner: Box::new(br), counter: c }),
-        None => Box::new(br),
+        Some(c) => Box::new(CountingReader { inner: Box::new(pr), counter: c }),
+        None => Box::new(pr),
     }
 }
 

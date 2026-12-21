@@ -515,6 +515,39 @@ fn sanitize_ents(ents: &mut Vec<Ent>) {
     });
 }
 
+/// 严格校验过滤，返回 (丢弃身份证数, 丢弃手机号数)。
+fn filter_strict_ents(ents: &mut Vec<Ent>, phone_segments: bool) -> (u64, u64) {
+    let mut id_drop = 0u64;
+    let mut ph_drop = 0u64;
+    ents.retain(|e| match e.kind {
+        2 => {
+            let ok = crate::normalize::id_strict_ok(&e.key);
+            if !ok {
+                id_drop += 1;
+            }
+            ok
+        }
+        1 => {
+            let k = &e.key;
+            let ok = if k.len() == 11 && k.starts_with('1') {
+                if phone_segments {
+                    crate::normalize::mobile_segment_ok(k)
+                } else {
+                    crate::normalize::mobile_strict_ok(k)
+                }
+            } else {
+                true
+            };
+            if !ok {
+                ph_drop += 1;
+            }
+            ok
+        }
+        _ => true,
+    });
+    (id_drop, ph_drop)
+}
+
 fn write_run(path: &Path, v: &[Ent]) -> Result<()> {
     let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
     for e in v {
@@ -631,6 +664,155 @@ fn read_job(path: &Path) -> Result<(usize, Vec<Ent>)> {
         anyhow::bail!("job 文件损坏（长度不一致） {}", path.display());
     }
     Ok((rows, ents))
+}
+
+/// 流式写 PJ2 job 文件：解析过程中分批落本地 jobs 目录，内存里只留当前批，
+/// 不再等整份 100GB 级 SQL 解析完才把全部实体攒在内存里。
+const STREAM_JOB_MAGIC: &[u8; 4] = b"PJ2\0";
+
+struct JobStreamWriter {
+    path: PathBuf,
+    tmp: PathBuf,
+    w: Option<BufWriter<File>>,
+    finished: bool,
+}
+
+impl JobStreamWriter {
+    fn create(path: &Path) -> Result<Self> {
+        let tmp = path.with_extension("tmp");
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        w.write_all(STREAM_JOB_MAGIC)?;
+        // 行数最后回填，先占位
+        w.write_all(&0u32.to_le_bytes())?;
+        Ok(Self { path: path.to_path_buf(), tmp, w: Some(w), finished: false })
+    }
+
+    fn write_chunk(&mut self, ents: &[Ent]) -> Result<()> {
+        let w = self.w.as_mut().context("job 流已关闭")?;
+        for e in ents {
+            if (e.kind as usize) >= KIND_COUNT || e.key.len() > u16::MAX as usize {
+                anyhow::bail!("job 实体非法：kind={} key_len={}", e.kind, e.key.len());
+            }
+            w.write_all(&[e.kind, e.flags])?;
+            w.write_all(&e.rec.to_le_bytes())?;
+            w.write_all(&(e.key.len() as u16).to_le_bytes())?;
+            w.write_all(&e.meta.to_le_bytes())?;
+            w.write_all(e.key.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, rows: usize) -> Result<()> {
+        let mut w = self.w.take().context("job 流已关闭")?;
+        w.flush()?;
+        let mut f = w.into_inner().map_err(|e| anyhow::anyhow!("写 job 流失败：{}", e.error()))?;
+        f.seek(SeekFrom::Start(4))?;
+        f.write_all(&(rows as u32).to_le_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&self.tmp, &self.path)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for JobStreamWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.w.take();
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// PJ1 / PJ2 job 文件流式读：一次只返回一批实体，避免回放/合并时整段载入内存。
+struct JobReader {
+    r: BufReader<File>,
+    rows: usize,
+    /// PJ2 在写入前已做过严格校验；PJ1 旧缓存仍需在消费时过滤
+    pj2: bool,
+    eof: bool,
+}
+
+fn read_full_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        match r.read(&mut buf[off..]) {
+            Ok(0) => {
+                if off == 0 {
+                    return Ok(false);
+                }
+                anyhow::bail!("job 文件尾部截断");
+            }
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(true)
+}
+
+impl JobReader {
+    fn open(path: &Path) -> Result<Self> {
+        let f = File::open(path)?;
+        let mut r = BufReader::with_capacity(1 << 20, f);
+        let mut h = [0u8; 8];
+        if !read_full_or_eof(&mut r, &mut h)? {
+            anyhow::bail!("job 文件损坏 {}", path.display());
+        }
+        let pj2 = match &h[0..4] {
+            b"PJ1\0" => false,
+            b"PJ2\0" => true,
+            _ => anyhow::bail!("job 文件损坏 {}", path.display()),
+        };
+        let rows = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+        Ok(Self { r, rows, pj2, eof: false })
+    }
+
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn is_pj2(&self) -> bool {
+        self.pj2
+    }
+
+    fn next_chunk(&mut self, max_ents: usize) -> Result<Option<Vec<Ent>>> {
+        if self.eof {
+            return Ok(None);
+        }
+        let mut ents: Vec<Ent> = Vec::with_capacity(max_ents.min(4096));
+        while ents.len() < max_ents {
+            let mut hdr = [0u8; 16];
+            if !read_full_or_eof(&mut self.r, &mut hdr)? {
+                self.eof = true;
+                break;
+            }
+            let kind = hdr[0];
+            let flags = hdr[1];
+            let rec = u32::from_le_bytes(hdr[2..6].try_into().unwrap());
+            let kl = u16::from_le_bytes(hdr[6..8].try_into().unwrap()) as usize;
+            let meta = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            if (kind as usize) >= KIND_COUNT {
+                anyhow::bail!("job 文件损坏（非法类型）");
+            }
+            let mut kb = vec![0u8; kl];
+            if !read_full_or_eof(&mut self.r, &mut kb)? {
+                anyhow::bail!("job 文件截断");
+            }
+            let key = String::from_utf8(kb)?;
+            ents.push(Ent { kind, rec, flags, meta, key: key.into_boxed_str() });
+        }
+        if ents.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(ents))
+        }
+    }
+}
+
+fn job_header_rows(path: &Path) -> Result<usize> {
+    Ok(JobReader::open(path)?.rows())
 }
 
 // ---------- 「解析已完成、只差合并」检查点 ----------
@@ -1481,38 +1663,55 @@ impl SqlParCoord {
         Ok(())
     }
 
-    fn emit_ready(&mut self, out: &mut Vec<Ent>, rows: &mut usize) {
+    fn emit_ready(
+        &mut self,
+        out: &mut Vec<Ent>,
+        rows: &mut usize,
+        sink: &mut Option<EntSink<'_>>,
+    ) -> Result<()> {
         loop {
             let want = self.next_emit;
             match self.pending.remove(&want) {
                 Some(list) => {
                     for (no, r) in list {
                         push_sql_row(r, no, out, rows);
+                        maybe_flush_ents(out, sink)?;
                     }
                     self.next_emit = want + 1;
                 }
                 None => break,
             }
         }
+        Ok(())
     }
 
-    fn recv_one(&mut self, out: &mut Vec<Ent>, rows: &mut usize) -> Result<()> {
+    fn recv_one(
+        &mut self,
+        out: &mut Vec<Ent>,
+        rows: &mut usize,
+        sink: &mut Option<EntSink<'_>>,
+    ) -> Result<()> {
         match self.rx.recv() {
             Ok((seq, list)) => {
                 self.inflight = self.inflight.saturating_sub(1);
                 self.pending.insert(seq, list);
-                self.emit_ready(out, rows);
+                self.emit_ready(out, rows, sink)?;
                 Ok(())
             }
             Err(e) => Err(anyhow::anyhow!("SQL 并行解析线程异常退出：{e}")),
         }
     }
 
-    fn finish(&mut self, out: &mut Vec<Ent>, rows: &mut usize) -> Result<()> {
+    fn finish(
+        &mut self,
+        out: &mut Vec<Ent>,
+        rows: &mut usize,
+        sink: &mut Option<EntSink<'_>>,
+    ) -> Result<()> {
         while self.inflight > 0 {
-            self.recv_one(out, rows)?;
+            self.recv_one(out, rows, sink)?;
         }
-        self.emit_ready(out, rows);
+        self.emit_ready(out, rows, sink)?;
         if self.next_emit != self.next_seq {
             anyhow::bail!(
                 "SQL 并行解析结果不完整：已输出 {} / {} 批",
@@ -1528,6 +1727,29 @@ impl SqlParCoord {
     }
 }
 
+/// SQL 解析结果流式回调：攒到阈值就把当前批写走并清空 out，避免单文件把实体全攒在内存。
+type EntSink<'a> = &'a mut dyn FnMut(&mut Vec<Ent>) -> Result<()>;
+const STREAM_CHUNK_ENTS: usize = 262_144;
+
+fn maybe_flush_ents(out: &mut Vec<Ent>, sink: &mut Option<EntSink<'_>>) -> Result<()> {
+    if out.len() >= STREAM_CHUNK_ENTS {
+        if let Some(f) = sink.as_deref_mut() {
+            f(out)?;
+        }
+    }
+    Ok(())
+}
+
+fn final_flush_ents(out: &mut Vec<Ent>, sink: &mut Option<EntSink<'_>>) -> Result<()> {
+    if let Some(f) = sink.as_deref_mut() {
+        if !out.is_empty() {
+            f(out)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flush_sql_batch(
     coord: &mut SqlParCoord,
     schema: &SqlSchema,
@@ -1535,6 +1757,7 @@ fn flush_sql_batch(
     batch_bytes: &mut usize,
     out: &mut Vec<Ent>,
     rows: &mut usize,
+    sink: &mut Option<EntSink<'_>>,
 ) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
@@ -1542,7 +1765,7 @@ fn flush_sql_batch(
     coord.send_batch(schema, batch)?;
     *batch_bytes = 0;
     if coord.inflight >= coord.max_inflight {
-        coord.recv_one(out, rows)?;
+        coord.recv_one(out, rows, sink)?;
     }
     Ok(())
 }
@@ -1558,26 +1781,26 @@ fn process_sql_statement(
     batch_bytes: &mut usize,
     out: &mut Vec<Ent>,
     rows: &mut usize,
+    sink: &mut Option<EntSink<'_>>,
 ) -> Result<()> {
     use crate::parse::sql::{classify_stmt, SqlStmtKind};
     match classify_stmt(&stmt) {
-        SqlStmtKind::Other => Ok(()),
+        SqlStmtKind::Other => {}
         SqlStmtKind::Create => {
             // 建表语句之后的 INSERT 才使用新表结构；先把之前攒的批次按旧结构发出去
-            flush_sql_batch(coord, schema_arc, batch, batch_bytes, out, rows)?;
+            flush_sql_batch(coord, schema_arc, batch, batch_bytes, out, rows, sink)?;
             schema_parser.parse(&stmt);
             *schema_arc = Arc::new(schema_parser.schema_snapshot());
-            Ok(())
         }
         SqlStmtKind::Insert => {
             *batch_bytes += stmt.len();
             batch.push((stmt_no, stmt));
             if batch.len() >= 8192 || *batch_bytes >= (8 << 20) {
-                flush_sql_batch(coord, schema_arc, batch, batch_bytes, out, rows)?;
+                flush_sql_batch(coord, schema_arc, batch, batch_bytes, out, rows, sink)?;
             }
-            Ok(())
         }
     }
+    maybe_flush_ents(out, sink)
 }
 
 /// 单个大 SQL 文件内部并行解析：主线程顺序切语句并处理 CREATE TABLE，
@@ -1588,9 +1811,10 @@ fn rows_of_sql_parallel(
     threads: usize,
     out: &mut Vec<Ent>,
     on_bytes: Option<&dyn Fn(u64)>,
+    sink: Option<EntSink<'_>>,
 ) -> Result<usize> {
     let file = File::open(path).with_context(|| format!("打开失败 {}", path.display()))?;
-    rows_of_sql_reader(file, threads, out, on_bytes)
+    rows_of_sql_reader(file, threads, out, on_bytes, sink)
 }
 
 /// 直接流式解压 `*.sql.zip`（不落盘 100GB 临时文件），复用同一套 SQL 切分/并行解析
@@ -1599,6 +1823,7 @@ fn rows_of_sql_zip(
     threads: usize,
     out: &mut Vec<Ent>,
     on_bytes: Option<&dyn Fn(u64)>,
+    sink: Option<EntSink<'_>>,
 ) -> Result<usize> {
     let (dec, counter, kind) = crate::import::sqlzip::open_stream_counted(path)?;
     let last = std::cell::Cell::new(0u64);
@@ -1614,7 +1839,7 @@ fn rows_of_sql_zip(
     };
     eprintln!("  🗜 流式解压解析（{}）：{}", kind, path.display());
     let cb: Option<&dyn Fn(u64)> = if on_bytes.is_some() { Some(&progress) } else { None };
-    rows_of_sql_reader(dec, threads, out, cb)
+    rows_of_sql_reader(dec, threads, out, cb, sink)
 }
 
 fn rows_of_sql_reader<R: Read>(
@@ -1622,10 +1847,11 @@ fn rows_of_sql_reader<R: Read>(
     threads: usize,
     out: &mut Vec<Ent>,
     on_bytes: Option<&dyn Fn(u64)>,
+    mut sink: Option<EntSink<'_>>,
 ) -> Result<usize> {
     use crate::parse::sql::{SqlParser, SqlSplitter};
     if threads <= 1 {
-        let mut reader = BufReader::with_capacity(8 << 20, reader_in);
+        let mut reader = reader_in;
         let mut splitter = SqlSplitter::new();
         let mut parser = SqlParser::new();
         let mut buf = vec![0u8; 8 << 20];
@@ -1643,6 +1869,7 @@ fn rows_of_sql_reader<R: Read>(
                 stmt_no += 1;
                 for r in parser.parse(&stmt) {
                     push_sql_row(r, stmt_no, out, &mut rows);
+                    maybe_flush_ents(out, &mut sink)?;
                 }
             }
         }
@@ -1650,8 +1877,10 @@ fn rows_of_sql_reader<R: Read>(
             stmt_no += 1;
             for r in parser.parse(&s) {
                 push_sql_row(r, stmt_no, out, &mut rows);
+                maybe_flush_ents(out, &mut sink)?;
             }
         }
+        final_flush_ents(out, &mut sink)?;
         return Ok(rows);
     }
     let workers = threads.saturating_sub(1).max(1);
@@ -1708,7 +1937,8 @@ fn rows_of_sql_reader<R: Read>(
     let mut batch: Vec<(u64, String)> = Vec::new();
     let mut batch_bytes = 0usize;
 
-    let mut reader = BufReader::with_capacity(8 << 20, reader_in);
+    // 调用方按 8MB 大块读，Read 目标缓冲已经足够大，无需再套一层 8MB BufReader
+    let mut reader = reader_in;
     let res = (|| -> Result<()> {
         let mut splitter = SqlSplitter::new();
         let mut buf = vec![0u8; 8 << 20];
@@ -1732,6 +1962,7 @@ fn rows_of_sql_reader<R: Read>(
                     &mut batch_bytes,
                     out,
                     &mut rows,
+                    &mut sink,
                 )?;
             }
         }
@@ -1747,6 +1978,7 @@ fn rows_of_sql_reader<R: Read>(
                 &mut batch_bytes,
                 out,
                 &mut rows,
+                &mut sink,
             )?;
         }
         flush_sql_batch(
@@ -1756,8 +1988,10 @@ fn rows_of_sql_reader<R: Read>(
             &mut batch_bytes,
             out,
             &mut rows,
+            &mut sink,
         )?;
-        coord.finish(out, &mut rows)?;
+        coord.finish(out, &mut rows, &mut sink)?;
+        final_flush_ents(out, &mut sink)?;
         Ok(())
     })();
 
@@ -3452,7 +3686,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     };
     let mem_gate_ref = &mem_gate;
 
-    let (tx, rx) = mpsc::channel::<(usize, Vec<Ent>, usize, Option<String>, u64, bool)>();
+    let (tx, rx) = mpsc::channel::<(usize, Vec<Ent>, usize, Option<String>, u64, bool, bool)>();
     let jobs_ref = &jobs;
     let done_ref = &done_jobs;
     let jobs_dir_ref = &jobs_dir;
@@ -3549,17 +3783,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         });
         }
 
-        // 单个超大 SQL 文件内部并行：按「大 SQL 任务数」平分线程预算，避免多个 SQL 同时膨胀线程
+        // 单个超大 SQL 文件内部并行：按「未完成的大 SQL 任务数」平分线程预算，避免多个 SQL 同时膨胀线程
         const BIG_SQL_BYTES: u64 = 128 << 20;
-        let big_sql_jobs = jobs_ref
-            .iter()
-            .filter(|j| {
-                j.whole
-                    && j.end.saturating_sub(j.start) >= BIG_SQL_BYTES
-                    && (opts.format == crate::parse::Format::Sql
-                        || (opts.format == crate::parse::Format::Auto && is_sql_path(&j.path)))
-            })
-            .count();
         let files_ref_len = files.len();
         for _ in 0..threads.max(1) {
             let tx = tx.clone();
@@ -3600,17 +3825,24 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 let mut err: Option<String> = None;
                 let jf = job_file(&jobs_dir_ref, sig, job.ord);
                 let mut replayed = false;
+                let mut streamed = false;
                 if done_ref[i] {
-                    match read_job(&jf) {
-                        Ok((r, e)) => {
+                    // 断点文件只校验头，内容交给合并端流式读取；不再整段载入内存
+                    match job_header_rows(&jf) {
+                        Ok(r) => {
                             rows = r;
-                            ents = e;
                             replayed = true;
+                            streamed = true;
                         }
                         // 断点文件坏了不能当成"这段没数据"，老老实实重新解析
                         Err(e) => eprintln!("  断点文件损坏，重新解析 {}: {e}", jf.display()),
                     }
                 }
+                let is_zip = crate::import::sqlzip::is_sql_zip_path(&job.path);
+                let sql_job = opts.format == crate::parse::Format::Sql
+                    || (opts.format == crate::parse::Format::Auto && is_sql_path(&job.path));
+                let big_sql = job.end.saturating_sub(job.start) >= BIG_SQL_BYTES;
+                let mut jw: Option<JobStreamWriter> = None;
                 let read_bytes = AtomicU64::new(0);
                 if !replayed {
                     // 真要去解析了才核对大小（回放段压根不碰源文件）
@@ -3633,22 +3865,87 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         read_bytes.fetch_add(n, Ordering::Relaxed);
                         prog_ref.bytes_done.fetch_add(n, Ordering::Relaxed);
                     };
-                    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if job.whole {
-                            let sql_job = opts.format == crate::parse::Format::Sql
+                    // 按"还没完成的活跃大文件"均分线程预算（余数给前面的文件），
+                    // 避免 3 个文件/8 线程只用到 6 线程，或已回放完成的分段占用线程份额
+                    let is_big_sql_job = |jx: &Job| -> bool {
+                        jx.whole
+                            && jx.end.saturating_sub(jx.start) >= BIG_SQL_BYTES
+                            && (opts.format == crate::parse::Format::Sql
                                 || (opts.format == crate::parse::Format::Auto
-                                    && is_sql_path(&job.path));
-                            let par_threads = if big_sql_jobs > 0 {
-                                (threads / big_sql_jobs.min(threads)).max(1)
-                            } else {
-                                1
-                            };
-                            let big_sql = job.end.saturating_sub(job.start) >= BIG_SQL_BYTES;
-                            if crate::import::sqlzip::is_sql_zip_path(&job.path) {
+                                    && is_sql_path(&jx.path)))
+                    };
+                    let active_big = jobs_ref
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, jx)| !done_ref[*k] && is_big_sql_job(jx))
+                        .count();
+                    let par_threads = if active_big > 0 {
+                        let active = active_big.min(threads.max(1)).max(1);
+                        let mut rank = 0usize;
+                        for (k, jx) in jobs_ref.iter().enumerate() {
+                            if k == i {
+                                break;
+                            }
+                            if !done_ref[k] && is_big_sql_job(jx) {
+                                rank += 1;
+                            }
+                        }
+                        let base = (threads.max(1) / active).max(1);
+                        let rem = threads.max(1) % active;
+                        if rank < rem {
+                            base + 1
+                        } else {
+                            base
+                        }
+                    } else {
+                        1
+                    };
+                    let use_stream = job.whole
+                        && (is_zip || (sql_job && big_sql && par_threads > 1));
+                    if use_stream {
+                        match JobStreamWriter::create(&jf) {
+                            Ok(w) => jw = Some(w),
+                            Err(e) => {
+                                eprintln!(
+                                    "  流式 job 缓存创建失败，回退内存解析 {}: {e}",
+                                    jf.display()
+                                );
+                            }
+                        }
+                    }
+                    let have_jw = jw.is_some();
+                    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut sink_closure = |chunk: &mut Vec<Ent>| -> Result<()> {
+                            sanitize_ents(chunk);
+                            if opts.strict {
+                                let (idk, phk) = filter_strict_ents(chunk, opts.phone_segments);
+                                if idk > 0 {
+                                    prog_ref.id_drop.fetch_add(idk, Ordering::Relaxed);
+                                }
+                                if phk > 0 {
+                                    prog_ref.phone_drop.fetch_add(phk, Ordering::Relaxed);
+                                }
+                            }
+                            if let Some(w) = jw.as_mut() {
+                                w.write_chunk(chunk)?;
+                            }
+                            chunk.clear();
+                            Ok(())
+                        };
+                        let sink_opt: Option<EntSink> =
+                            if have_jw { Some(&mut sink_closure) } else { None };
+                        if job.whole {
+                            if is_zip {
                                 let pt = if big_sql { par_threads } else { 1 };
-                                rows_of_sql_zip(path, pt, &mut ents, Some(&on_bytes))
+                                rows_of_sql_zip(path, pt, &mut ents, Some(&on_bytes), sink_opt)
                             } else if sql_job && big_sql && par_threads > 1 {
-                                rows_of_sql_parallel(path, par_threads, &mut ents, Some(&on_bytes))
+                                rows_of_sql_parallel(
+                                    path,
+                                    par_threads,
+                                    &mut ents,
+                                    Some(&on_bytes),
+                                    sink_opt,
+                                )
                             } else {
                                 rows_of(
                                     path,
@@ -3675,13 +3972,33 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                             ));
                         }
                     }
+                    if err.is_none() {
+                        if let Some(w) = jw.take() {
+                            match w.finish(rows) {
+                                Ok(()) => {
+                                    streamed = true;
+                                    if job_cache_on {
+                                        cache_used_ref.fetch_add(
+                                            fs::metadata(&jf).map(|m| m.len()).unwrap_or(0),
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                                Err(e) => err = Some(format!("写流式断点失败 {}: {e}", jf.display())),
+                            }
+                        }
+                    }
+                    // 解析失败/panic 时 jw 在这里 drop，自动删掉半成品 tmp
+                    drop(jw);
                 }
                 // 解析或断点回放出来的实体，先做通用清洗再进缓存/排序/合并，
                 // 保证超长键和非法类型不会写坏 run/job 文件。
-                sanitize_ents(&mut ents);
+                if !streamed {
+                    sanitize_ents(&mut ents);
+                }
                 // 写完这个分段的结果，下次从这里接着跑。缓存超过上限就不再写，
                 // 保证「前缀连续」——续跑永远从第一段未被缓存的地方接上
-                if !replayed && err.is_none() && job_cache_on {
+                if !replayed && !streamed && err.is_none() && job_cache_on {
                     if cache_used_ref.load(Ordering::Relaxed) < job_cache_limit {
                         if write_job(&jf, &ents, rows).is_ok() {
                             cache_used_ref.fetch_add(
@@ -3691,42 +4008,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                         }
                     }
                 }
-                // ---- 严格校验：不合法的不落库。
-                // 身份证：18 位必须校验位正确（GB 11643）、生日真实、省码存在；14–22 位的
-                // "脏号"（导出时被截断/拼接的）既不是有效证件号也不足以唯一定位一个人，一律丢。
-                // 手机号：11 位 1 开头的必须是已分配号段，否则多半是订单号/流水号。
-                if opts.strict && !ents.is_empty() {
-                    let mut id_drop = 0u64;
-                    let mut ph_drop = 0u64;
-                    ents.retain(|e| match e.kind {
-                        2 => {
-                            let ok = crate::normalize::id_strict_ok(&e.key);
-                            if !ok {
-                                id_drop += 1;
-                            }
-                            ok
-                        }
-                        1 => {
-                            // 默认只做结构判定（11 位、1 开头、第二位 3–9）：154/160/163/168/194
-                            // 这些预留号段一律放行，因为号段表会过期，新放号的真人不能当脏号丢。
-                            // 只有显式 --phone-segments on 才按已分配表收紧。
-                            let k = &e.key;
-                            let ok = if k.len() == 11 && k.starts_with('1') {
-                                if opts.phone_segments {
-                                    crate::normalize::mobile_segment_ok(k)
-                                } else {
-                                    crate::normalize::mobile_strict_ok(k)
-                                }
-                            } else {
-                                true
-                            };
-                            if !ok {
-                                ph_drop += 1;
-                            }
-                            ok
-                        }
-                        _ => true,
-                    });
+                // ---- 严格校验：不合法的不落库（流式路径已在每批写盘前过滤）。
+                if !streamed && opts.strict && !ents.is_empty() {
+                    let (id_drop, ph_drop) = filter_strict_ents(&mut ents, opts.phone_segments);
                     if id_drop > 0 {
                         prog_ref.id_drop.fetch_add(id_drop, Ordering::Relaxed);
                     }
@@ -3768,28 +4052,35 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     );
                 }
                 // 实际占用 = Vec 容量 × 结构体 + 每个键的真实字节
-                let mut bytes = ents_bytes(&ents);
+                let mut bytes = if streamed && err.is_none() { 0 } else { ents_bytes(&ents) };
                 // 内存账满了：把这段的结果写进断点文件（格式一样，续跑还能用），
                 // 内存里只留一个「已落盘」标记，合并端按顺序需要时再读回来。
                 let mut spilled = false;
-                // 第二道闸：预算只覆盖了队列/排序缓冲/refs 三块，字典和 cnt 数组还在长。
-                // RSS 真的逼近物理内存时，不管账面上还有多少余量，一律先落盘。
-                let rss_hot = prog_ref.rss_now.load(Ordering::Relaxed) > rss_soft_limit;
-                if bytes > 0 && (rss_hot || !mem_gate_ref.try_hold(bytes)) {
-                    // 断点文件已经存在（回放段/已经缓存过）就不用再写一遍
-                    let ok = fs::metadata(&jf).is_ok() || write_job(&jf, &ents, rows).is_ok();
-                    if err.is_none() && ok {
-                        cache_used_ref.fetch_add(
-                            fs::metadata(&jf).map(|m| m.len()).unwrap_or(0),
-                            Ordering::Relaxed,
-                        );
-                        ents = Vec::new();
-                        ents.shrink_to_fit();
-                        bytes = 0;
-                        spilled = true;
-                    } else {
-                        // 落盘也失败（磁盘满/只读）：只能硬扛，不能丢数据
-                        mem_gate_ref.add(bytes);
+                if streamed && err.is_none() {
+                    // 流式路径：实体已经分批写进 PJ2 job 文件，内存中不再保留整段
+                    ents = Vec::new();
+                    bytes = 0;
+                    spilled = true;
+                } else {
+                    // 第二道闸：预算只覆盖了队列/排序缓冲/refs 三块，字典和 cnt 数组还在长。
+                    // RSS 真的逼近物理内存时，不管账面上还有多少余量，一律先落盘。
+                    let rss_hot = prog_ref.rss_now.load(Ordering::Relaxed) > rss_soft_limit;
+                    if bytes > 0 && (rss_hot || !mem_gate_ref.try_hold(bytes)) {
+                        // 断点文件已经存在（回放段/已经缓存过）就不用再写一遍
+                        let ok = fs::metadata(&jf).is_ok() || write_job(&jf, &ents, rows).is_ok();
+                        if err.is_none() && ok {
+                            cache_used_ref.fetch_add(
+                                fs::metadata(&jf).map(|m| m.len()).unwrap_or(0),
+                                Ordering::Relaxed,
+                            );
+                            ents = Vec::new();
+                            ents.shrink_to_fit();
+                            bytes = 0;
+                            spilled = true;
+                        } else {
+                            // 落盘也失败（磁盘满/只读）：只能硬扛，不能丢数据
+                            mem_gate_ref.add(bytes);
+                        }
                     }
                 }
                 prog_ref.queue_segs.fetch_add(1, Ordering::Relaxed);
@@ -3798,7 +4089,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 } else if spilled {
                     prog_ref.spilled_segs.fetch_add(1, Ordering::Relaxed);
                 }
-                if tx.send((job.ord, ents, rows, err, bytes, spilled)).is_err() {
+                let streamed_job = streamed && err.is_none();
+                if tx.send((job.ord, ents, rows, err, bytes, spilled, streamed_job)).is_err() {
                     break;
                 }
                 // #region debug-point B: observe ownership transfer
@@ -3811,71 +4103,98 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         drop(tx);
 
         // 按段号顺序合并：段内记录号是局部的，这里统一加偏移，全局顺序与单线程完全一致
-        let mut pending: BTreeMap<usize, (Vec<Ent>, usize, u64, bool)> = BTreeMap::new();
+        let mut pending: BTreeMap<usize, (Vec<Ent>, usize, u64, bool, bool)> = BTreeMap::new();
         let mut want = 0usize;
         while want < jobs_ref.len() {
-            let (ord, ents, rows, err, bytes, spilled) = match rx.recv() {
+            let (ord, ents, rows, err, bytes, spilled, streamed_job) = match rx.recv() {
                 Ok(v) => v,
                 Err(_) => break,
             };
             if let Some(e) = err {
                 eprintln!("跳过 {}: {e}", jobs_ref[ord].path.display());
             }
-            pending.insert(ord, (ents, rows, bytes, spilled));
-            while let Some((mut ents, mut rows, bytes, spilled)) = pending.remove(&want) {
-                // 内存账满时这段是落盘的：现在轮到它了，读回来（顺序消费，读一次就够）
-                if spilled {
-                    let jf = job_file(&jobs_dir_ref, sig, jobs_ref[want].ord);
-                    match read_job(&jf) {
-                        Ok((r, e)) => {
-                            rows = r;
-                            ents = e;
-                        }
-                        Err(e) => eprintln!("  读回落盘段失败 {}: {e}", jf.display()),
-                    }
-                }
+            pending.insert(ord, (ents, rows, bytes, spilled, streamed_job));
+            while let Some((mut ents, mut rows, bytes, spilled, streamed_job)) = pending.remove(&want) {
+                let jf = job_file(&jobs_dir_ref, sig, jobs_ref[want].ord);
                 let file_bits = (jobs_ref[want].file as u64) << 32;
                 let mut last: u64 = u64::MAX;
                 let mut nn = 0u32;
                 let mut ni = 0u32;
-                for e in ents.iter_mut() {
-                    e.rec += recno;
-                    e.meta |= file_bits;
-                    // 同一条记录的实体是连续的，取第一个的 meta 就够
-                    if e.rec != last as u32 {
-                        if nn > 1 {
-                            multi_name += 1;
+                // 每收到一批实体：加全局记录号/文件位、写原始记录 meta、并维护排序缓冲上限
+                let mut absorb_chunk = |mut ce: Vec<Ent>| -> Result<()> {
+                    for e in ce.iter_mut() {
+                        e.rec += recno;
+                        e.meta |= file_bits;
+                        // 同一条记录的实体是连续的，取第一个的 meta 就够
+                        if e.rec != last as u32 {
+                            if nn > 1 {
+                                multi_name += 1;
+                            }
+                            if ni > 1 {
+                                multi_id += 1;
+                            }
+                            nn = 0;
+                            ni = 0;
+                            if let Some(w) = orig_w.as_mut() {
+                                w.write_all(&e.meta.to_le_bytes())?;
+                                orig_n += 1;
+                            }
+                            last = e.rec as u64;
                         }
-                        if ni > 1 {
-                            multi_id += 1;
+                        match e.kind {
+                            0 => nn += 1,
+                            2 => ni += 1,
+                            _ => {}
                         }
-                        nn = 0;
-                        ni = 0;
-                        if let Some(w) = orig_w.as_mut() {
-                            w.write_all(&e.meta.to_le_bytes())?;
-                            orig_n += 1;
-                        }
-                        last = e.rec as u64;
                     }
-                    match e.kind {
-                        0 => nn += 1,
-                        2 => ni += 1,
-                        _ => {}
+                    let b = ents_bytes(&ce);
+                    chunk.extend(ce);
+                    // 排序缓冲自己也是一块几百 MB~GB 级的常驻内存，必须单独记账、单独设上限
+                    chunk_bytes += b;
+                    prog.chunk_bytes.store(chunk_bytes, Ordering::Relaxed);
+                    if chunk.len() >= opts.chunk || chunk_bytes >= chunk_budget {
+                        flush_chunk(&mut chunk, &mut runs)?;
+                        chunk_bytes = 0;
+                        prog.chunk_bytes.store(0, Ordering::Relaxed);
                     }
+                    Ok(())
+                };
+                if streamed_job {
+                    // 流式 job / 断点回放：边读边消费，不把整段实体一次性载入内存
+                    let mut jr = JobReader::open(&jf)
+                        .with_context(|| format!("读取流式断点失败 {}", jf.display()))?;
+                    rows = jr.rows();
+                    let pj2 = jr.is_pj2();
+                    while let Some(mut ce) = jr.next_chunk(STREAM_CHUNK_ENTS)? {
+                        if !pj2 {
+                            sanitize_ents(&mut ce);
+                            if opts.strict && !ce.is_empty() {
+                                let (idk, phk) = filter_strict_ents(&mut ce, opts.phone_segments);
+                                if idk > 0 {
+                                    prog.id_drop.fetch_add(idk, Ordering::Relaxed);
+                                }
+                                if phk > 0 {
+                                    prog.phone_drop.fetch_add(phk, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        absorb_chunk(ce)?;
+                    }
+                } else {
+                    // 内存账满时这段是落盘的旧格式：按原逻辑读回整段
+                    if spilled {
+                        match read_job(&jf) {
+                            Ok((r, e)) => {
+                                rows = r;
+                                ents = e;
+                            }
+                            Err(e) => eprintln!("  读回落盘段失败 {}: {e}", jf.display()),
+                        }
+                    }
+                    absorb_chunk(ents)?;
                 }
+                drop(absorb_chunk);
                 recno += rows as u32;
-                chunk.extend(ents);
-                // 排序缓冲自己也是一块几百 MB~GB 级的常驻内存，必须单独记账、单独设上限：
-                // 之前队列的账在这里立刻还回去了，但实体其实还躺在 chunk 里等排序
-                chunk_bytes += bytes;
-                prog.chunk_bytes.store(chunk_bytes, Ordering::Relaxed);
-                if chunk.len() >= opts.chunk || chunk_bytes >= chunk_budget {
-                    flush_chunk(&mut chunk, &mut runs)?;
-    chunk_bytes = 0;
-    prog.chunk_bytes.store(0, Ordering::Relaxed);
-                    chunk_bytes = 0;
-                    prog.chunk_bytes.store(0, Ordering::Relaxed);
-                }
                 prog.recs.store(recno as u64, Ordering::Relaxed);
                 want += 1;
                 // 这段已经进 chunk：内存账还回去（落盘的本来就只占一个标记）
@@ -5344,6 +5663,43 @@ mod tests {
     }
 
     #[test]
+    fn stream_job_writer_reader_roundtrip() {
+        let d = tmp("streamjob");
+        let p = d.join("x.bin");
+        let ents = vec![
+            Ent { kind: 0, rec: 0, flags: 1, meta: 7, key: "张三".into() },
+            Ent { kind: 2, rec: 0, flags: 0, meta: 7, key: "510104199001011230".into() },
+            Ent { kind: 3, rec: 1, flags: 0, meta: 9, key: "四川省成都市".into() },
+        ];
+        let mut w = JobStreamWriter::create(&p).unwrap();
+        w.write_chunk(&ents[..2]).unwrap();
+        w.write_chunk(&ents[2..]).unwrap();
+        w.finish(2).unwrap();
+        assert_eq!(job_header_rows(&p).unwrap(), 2);
+        assert!(!p.with_extension("tmp").exists());
+        let mut r = JobReader::open(&p).unwrap();
+        assert!(r.is_pj2());
+        assert_eq!(r.rows(), 2);
+        let c1 = r.next_chunk(2).unwrap().unwrap();
+        assert_eq!(c1.len(), 2);
+        assert_eq!(&*c1[0].key, "张三");
+        assert_eq!(c1[0].meta, 7);
+        let c2 = r.next_chunk(2).unwrap().unwrap();
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].rec, 1);
+        assert!(r.next_chunk(2).unwrap().is_none());
+        // 未 finish 的 writer 不能留下可回放的 job 文件
+        let p2 = d.join("y.bin");
+        {
+            let mut w2 = JobStreamWriter::create(&p2).unwrap();
+            w2.write_chunk(&ents[..1]).unwrap();
+        }
+        assert!(!p2.exists());
+        assert!(!p2.with_extension("tmp").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn precheck_separates_junk_from_data() {
         use crate::parse::Format;
         let d = std::env::temp_dir().join("pii-precheck-test");
@@ -5933,7 +6289,7 @@ mod tests {
         let mut seq_out = Vec::new();
         let nr = rows_of(&p, crate::parse::Format::Sql, &None, &mut seq_out, None).unwrap();
         let mut par_out = Vec::new();
-        let np = rows_of_sql_parallel(&p, 4, &mut par_out, None).unwrap();
+        let np = rows_of_sql_parallel(&p, 4, &mut par_out, None, None).unwrap();
         assert_eq!(nr, 9000);
         assert_eq!(np, nr, "并行解析行数与串行不一致");
         let norm = |v: &[Ent]| -> Vec<(u8, u32, u64, String)> {
