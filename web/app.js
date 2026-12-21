@@ -2079,6 +2079,21 @@ async function copyNode(n){
   flash(ok ? (t('f.copied') + ' ' + kl + ': ' + n.label) : (t('f.copyFail') + n.label));
 }
 
+/* 浏览器下载前端生成的文件：一些浏览器直接下载 new Blob() 会丢失修改时间，
+   落盘后的创建/修改时间会变成 1970 年；包一层带当前 lastModified 的 File 再生成
+   object URL，下载文件属性里的时间才是本次保存时间。 */
+function downloadGeneratedFile(blob, name, type){
+  const file = new File([blob], name, {
+    type: type || blob.type || 'application/octet-stream',
+    lastModified: Date.now(),
+  });
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=> URL.revokeObjectURL(url), 4000);
+}
+
 /* 把当前关系图导出为 PNG：先下载到本地，再尝试写入剪贴板。
    画布本身是全透明的，直接导出会"漏底"，所以先铺一层页面底色（--bg）再合成。
    导出前按"有内容的像素包围盒"自动裁掉四周空白，图再满屏也不会带一大圈空边。
@@ -2131,12 +2146,8 @@ async function saveGraphImage(){
   const name = `pii-graph-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}`
              + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.png`;
 
-  // 1) 下载
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = name;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(()=> URL.revokeObjectURL(url), 4000);
+  // 1) 下载（带当前修改时间，避免落盘时间变成 1970 年）
+  downloadGeneratedFile(blob, name, 'image/png');
 
   // 2) 复制到剪贴板（需要安全上下文与浏览器支持；失败不影响已下载的图片）
   let copied = false;
@@ -2262,11 +2273,7 @@ function saveGraphSVG(){
   const d = new Date(), p = x => String(x).padStart(2, '0');
   const name = 'pii-graph-' + d.getFullYear() + p(d.getMonth()+1) + p(d.getDate())
              + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.svg';
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = name;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(()=> URL.revokeObjectURL(url), 4000);
+  downloadGeneratedFile(blob, name, 'image/svg+xml');
   flash(t('f.savedSvg'));
 }
 
