@@ -20,6 +20,7 @@ mod seg;
 mod stage;
 use seg as seg_db;
 mod store;
+mod tools;
 
 use std::path::PathBuf;
 
@@ -131,6 +132,18 @@ enum Cmd {
         /// 顺便检查该字串在库里是否存在
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+    /// 运维小工具（目前：批量改文件的修改时间/创建时间）
+    Tools {
+        /// 目标时间，本地时区：`YYYY-MM-DD[ HH:MM[:SS]]`，例如 "1970-01-10 00:13:33"
+        #[arg(long)]
+        date: Option<String>,
+        /// 要改的文件，可写多个；也支持通配符展开后的列表
+        #[arg(long = "input", short = 'i', num_args = 1..)]
+        input: Vec<PathBuf>,
+        /// 只打印将要改成什么，不实际修改
+        #[arg(long)]
+        dry_run: bool,
     },
     /// 启动 Web 服务
     Serve {
@@ -945,6 +958,16 @@ fn main() -> Result<()> {
         Cmd::Verify { db, sample } => {
             let d = parts::PartsDb::open(&db)?;
             d.verify(sample)?;
+        }
+        Cmd::Tools { date, input, dry_run } => {
+            match date {
+                Some(d) => tools::set_times(&tools::SetTimeOpts { date: d, inputs: input, dry_run })?,
+                None => {
+                    anyhow::bail!(
+                        "tools 目前只有一个能力：--date \"YYYY-MM-DD[ HH:MM:SS]\" --input <文件...>（批量改修改时间/创建时间）"
+                    );
+                }
+            }
         }
         Cmd::Scan { input, limit, show } => {
             scan::run(scan::ScanOpts { inputs: input, limit, show })?;
