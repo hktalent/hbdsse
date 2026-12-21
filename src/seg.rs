@@ -1419,6 +1419,295 @@ fn rows_of_range(
     Ok(rows)
 }
 
+fn push_sql_row(r: RawRow, stmt_no: u64, out: &mut Vec<Ent>, rows: &mut usize) {
+    if r.ents.len() < 2 {
+        return;
+    }
+    let rec = *rows as u32;
+    *rows += 1;
+    for e in &r.ents {
+        out.push(Ent {
+            kind: e.kind as u8,
+            rec,
+            flags: e.flags,
+            meta: stmt_no & 0xffff_ffff,
+            key: e.key.clone().into_boxed_str(),
+        });
+    }
+}
+
+type SqlSchema = Arc<std::collections::HashMap<String, Vec<crate::parse::Field>>>;
+
+struct SqlParCoord {
+    tx: Option<mpsc::Sender<(u64, SqlSchema, Vec<(u64, String)>)>>,
+    rx: mpsc::Receiver<(u64, Vec<(u64, RawRow)>)>,
+    max_inflight: usize,
+    next_seq: u64,
+    next_emit: u64,
+    inflight: usize,
+    pending: std::collections::HashMap<u64, Vec<(u64, RawRow)>>,
+}
+
+impl SqlParCoord {
+    fn send_batch(&mut self, schema: &SqlSchema, batch: &mut Vec<(u64, String)>) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let b = std::mem::take(batch);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("SQL 并行调度器已关闭"))?
+            .send((seq, Arc::clone(schema), b))
+            .map_err(|e| anyhow::anyhow!("SQL 并行解析线程提前退出：{e}"))?;
+        self.inflight += 1;
+        Ok(())
+    }
+
+    fn emit_ready(&mut self, out: &mut Vec<Ent>, rows: &mut usize) {
+        loop {
+            let want = self.next_emit;
+            match self.pending.remove(&want) {
+                Some(list) => {
+                    for (no, r) in list {
+                        push_sql_row(r, no, out, rows);
+                    }
+                    self.next_emit = want + 1;
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn recv_one(&mut self, out: &mut Vec<Ent>, rows: &mut usize) -> Result<()> {
+        match self.rx.recv() {
+            Ok((seq, list)) => {
+                self.inflight = self.inflight.saturating_sub(1);
+                self.pending.insert(seq, list);
+                self.emit_ready(out, rows);
+                Ok(())
+            }
+            Err(e) => Err(anyhow::anyhow!("SQL 并行解析线程异常退出：{e}")),
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<Ent>, rows: &mut usize) -> Result<()> {
+        while self.inflight > 0 {
+            self.recv_one(out, rows)?;
+        }
+        self.emit_ready(out, rows);
+        if self.next_emit != self.next_seq {
+            anyhow::bail!(
+                "SQL 并行解析结果不完整：已输出 {} / {} 批",
+                self.next_emit,
+                self.next_seq
+            );
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.tx.take();
+    }
+}
+
+fn flush_sql_batch(
+    coord: &mut SqlParCoord,
+    schema: &SqlSchema,
+    batch: &mut Vec<(u64, String)>,
+    batch_bytes: &mut usize,
+    out: &mut Vec<Ent>,
+    rows: &mut usize,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    coord.send_batch(schema, batch)?;
+    *batch_bytes = 0;
+    if coord.inflight >= coord.max_inflight {
+        coord.recv_one(out, rows)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_sql_statement(
+    stmt: String,
+    stmt_no: u64,
+    schema_parser: &mut crate::parse::sql::SqlParser,
+    schema_arc: &mut SqlSchema,
+    coord: &mut SqlParCoord,
+    batch: &mut Vec<(u64, String)>,
+    batch_bytes: &mut usize,
+    out: &mut Vec<Ent>,
+    rows: &mut usize,
+) -> Result<()> {
+    use crate::parse::sql::{classify_stmt, SqlStmtKind};
+    match classify_stmt(&stmt) {
+        SqlStmtKind::Other => Ok(()),
+        SqlStmtKind::Create => {
+            // 建表语句之后的 INSERT 才使用新表结构；先把之前攒的批次按旧结构发出去
+            flush_sql_batch(coord, schema_arc, batch, batch_bytes, out, rows)?;
+            schema_parser.parse(&stmt);
+            *schema_arc = Arc::new(schema_parser.schema_snapshot());
+            Ok(())
+        }
+        SqlStmtKind::Insert => {
+            *batch_bytes += stmt.len();
+            batch.push((stmt_no, stmt));
+            if batch.len() >= 8192 || *batch_bytes >= (8 << 20) {
+                flush_sql_batch(coord, schema_arc, batch, batch_bytes, out, rows)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 单个大 SQL 文件内部并行解析：主线程顺序切语句并处理 CREATE TABLE，
+/// INSERT 按批分发给 worker；每个 worker 用自己的 SqlParser 继续按值学习未知列，
+/// 结果按批次序号重新排序，记录号/语句号与单线程解析保持一致。
+fn rows_of_sql_parallel(
+    path: &Path,
+    threads: usize,
+    out: &mut Vec<Ent>,
+    on_bytes: Option<&dyn Fn(u64)>,
+) -> Result<usize> {
+    use crate::parse::sql::{SqlParser, SqlSplitter};
+    let workers = threads.saturating_sub(1).max(1);
+    let (tx, rx) = mpsc::channel::<(u64, SqlSchema, Vec<(u64, String)>)>();
+    let (rtx, rrx) = mpsc::channel::<(u64, Vec<(u64, RawRow)>)>();
+    let rx_shared = Arc::new(std::sync::Mutex::new(rx));
+    let mut handles = Vec::with_capacity(workers);
+    for wi in 0..workers {
+        let rx_w = Arc::clone(&rx_shared);
+        let rtx_w = rtx.clone();
+        match std::thread::Builder::new()
+            .name(format!("sql-parse-{wi}"))
+            .spawn(move || loop {
+                let msg = {
+                    let guard = rx_w.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                let (seq, schema, stmts) = match msg {
+                    Ok(x) => x,
+                    Err(_) => break,
+                };
+                let mut parser = SqlParser::from_schema((*schema).clone());
+                let mut rows: Vec<(u64, RawRow)> = Vec::new();
+                for (no, stmt) in stmts {
+                    for r in parser.parse(&stmt) {
+                        rows.push((no, r));
+                    }
+                }
+                if rtx_w.send((seq, rows)).is_err() {
+                    break;
+                }
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                coord_cleanup_spawn(tx, rtx, handles);
+                anyhow::bail!("启动 SQL 并行解析线程失败：{e}");
+            }
+        }
+    }
+    drop(rtx);
+    let mut coord = SqlParCoord {
+        tx: Some(tx),
+        rx: rrx,
+        max_inflight: workers * 2 + 2,
+        next_seq: 0,
+        next_emit: 0,
+        inflight: 0,
+        pending: std::collections::HashMap::new(),
+    };
+    let mut rows = 0usize;
+    let mut stmt_no = 0u64;
+    let mut schema_parser = SqlParser::new();
+    let mut schema_arc: SqlSchema = Arc::new(schema_parser.schema_snapshot());
+    let mut batch: Vec<(u64, String)> = Vec::new();
+    let mut batch_bytes = 0usize;
+
+    let res = (|| -> Result<()> {
+        let file = File::open(path).with_context(|| format!("打开失败 {}", path.display()))?;
+        let mut reader = BufReader::with_capacity(8 << 20, file);
+        let mut splitter = SqlSplitter::new();
+        let mut buf = vec![0u8; 8 << 20];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(f) = on_bytes {
+                f(n as u64);
+            }
+            for stmt in splitter.push(&buf[..n]) {
+                stmt_no += 1;
+                process_sql_statement(
+                    stmt,
+                    stmt_no,
+                    &mut schema_parser,
+                    &mut schema_arc,
+                    &mut coord,
+                    &mut batch,
+                    &mut batch_bytes,
+                    out,
+                    &mut rows,
+                )?;
+            }
+        }
+        if let Some(stmt) = splitter.finish() {
+            stmt_no += 1;
+            process_sql_statement(
+                stmt,
+                stmt_no,
+                &mut schema_parser,
+                &mut schema_arc,
+                &mut coord,
+                &mut batch,
+                &mut batch_bytes,
+                out,
+                &mut rows,
+            )?;
+        }
+        flush_sql_batch(
+            &mut coord,
+            &schema_arc,
+            &mut batch,
+            &mut batch_bytes,
+            out,
+            &mut rows,
+        )?;
+        coord.finish(out, &mut rows)?;
+        Ok(())
+    })();
+
+    coord.close();
+    let mut worker_panicked = false;
+    for h in handles {
+        if h.join().is_err() {
+            worker_panicked = true;
+        }
+    }
+    res?;
+    if worker_panicked {
+        anyhow::bail!("SQL 并行解析线程异常退出");
+    }
+    Ok(rows)
+}
+
+fn coord_cleanup_spawn(
+    tx: mpsc::Sender<(u64, SqlSchema, Vec<(u64, String)>)>,
+    rtx: mpsc::Sender<(u64, Vec<(u64, RawRow)>)>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+) {
+    drop(tx);
+    drop(rtx);
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
 fn rows_of(
     path: &Path,
     format: crate::parse::Format,
@@ -1569,22 +1858,6 @@ fn rows_of(
         let mut buf = vec![0u8; 8 << 20];
         // SQL 的行号按「第几条语句」记，配合 why 能定位到语句
         let mut stmt_no: u64 = 0;
-        let mut push = |r: RawRow, stmt_no: u64, rows: &mut usize| {
-            if r.ents.len() < 2 {
-                return;
-            }
-            let rec = *rows as u32;
-            *rows += 1;
-            for e in &r.ents {
-                out.push(Ent {
-                    kind: e.kind as u8,
-                    rec,
-                    flags: e.flags,
-                    meta: stmt_no & 0xffff_ffff,
-                    key: e.key.clone().into_boxed_str(),
-                });
-            }
-        };
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
@@ -1596,14 +1869,14 @@ fn rows_of(
             for stmt in splitter.push(&buf[..n]) {
                 stmt_no += 1;
                 for r in parser.parse(&stmt) {
-                    push(r, stmt_no, &mut rows);
+                    push_sql_row(r, stmt_no, out, &mut rows);
                 }
             }
         }
         if let Some(s) = splitter.finish() {
             stmt_no += 1;
             for r in parser.parse(&s) {
-                push(r, stmt_no, &mut rows);
+                push_sql_row(r, stmt_no, out, &mut rows);
             }
         }
         return Ok(rows);
@@ -3262,7 +3535,25 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     };
                     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if job.whole {
-                            rows_of(path, opts.format, &opts.pattern, &mut ents, Some(&on_bytes))
+                            let ext_sql = job
+                                .path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("sql"))
+                                .unwrap_or(false);
+                            let sql_job = opts.format == crate::parse::Format::Sql
+                                || (opts.format == crate::parse::Format::Auto && ext_sql);
+                            if sql_job && threads > 1 && jobs_ref.len() == 1 {
+                                rows_of_sql_parallel(path, threads, &mut ents, Some(&on_bytes))
+                            } else {
+                                rows_of(
+                                    path,
+                                    opts.format,
+                                    &opts.pattern,
+                                    &mut ents,
+                                    Some(&on_bytes),
+                                )
+                            }
                         } else {
                             let plan = job.plan.as_ref().unwrap();
                             rows_of_range(path, plan, job.start, job.end, &mut ents)
@@ -5518,5 +5809,36 @@ mod tests {
         let list = crate::parts::read_parts(&db).unwrap();
         let nums: Vec<u8> = list.iter().map(|(n, _)| *n).collect();
         assert_eq!(nums, vec![0, 1], "段号不能重复");
+    }
+
+    #[test]
+    fn sql_parallel_matches_sequential() {
+        let d = tmp("sql_par");
+        let p = d.join("big.sql");
+        let mut s = String::new();
+        s.push_str("CREATE TABLE `AC01` (`AAC001` varchar(20), `AAC002` varchar(20), `AAC003` varchar(20), `AAC004` varchar(100));\n");
+        // >8192 条 INSERT，确保触发多个并行批次
+        for i in 0..9000 {
+            s.push_str(&format!(
+                "INSERT INTO `AC01` VALUES ('{:06}', '510104199001011230', '张三', '13900000001', '四川省成都市青羊区示例路1号');\n",
+                i
+            ));
+        }
+        fs::write(&p, &s).unwrap();
+
+        let mut seq_out = Vec::new();
+        let nr = rows_of(&p, crate::parse::Format::Sql, &None, &mut seq_out, None).unwrap();
+        let mut par_out = Vec::new();
+        let np = rows_of_sql_parallel(&p, 4, &mut par_out, None).unwrap();
+        assert_eq!(nr, 9000);
+        assert_eq!(np, nr, "并行解析行数与串行不一致");
+        let norm = |v: &[Ent]| -> Vec<(u8, u32, u64, String)> {
+            v.iter()
+                .map(|e| (e.kind, e.rec, e.meta, e.key.to_string()))
+                .collect()
+        };
+        assert_eq!(norm(&par_out), norm(&seq_out), "并行与串行实体结果不一致");
+        assert!(par_out.iter().any(|e| e.kind == crate::model::Kind::IdCard as u8));
+        assert!(par_out.iter().any(|e| e.kind == crate::model::Kind::Name as u8));
     }
 }

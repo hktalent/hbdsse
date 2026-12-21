@@ -342,6 +342,28 @@ pub(crate) fn vote_columns(rows: &[Vec<String>]) -> Vec<Field> {
     sniff_columns_voted(rows, width)
 }
 
+/// 单行样本的列类型判断：单值情况下多数票阈值 0.6/0.8 等价于命中即判定。
+/// 单行 INSERT 的 dump 用它可避免每次 clone + 全表投票。
+pub(crate) fn sniff_single_value(v: &str) -> Field {
+    let t = v.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("null") {
+        return Field::Unknown;
+    }
+    if looks_like_id(t) {
+        Field::IdCard
+    } else if looks_like_addr(t) {
+        Field::AddrHome
+    } else if looks_like_postal(t) {
+        Field::Postal
+    } else if looks_like_phone(t) {
+        Field::Phone
+    } else if looks_like_person_name(t) {
+        Field::Name
+    } else {
+        Field::Unknown
+    }
+}
+
 /// 像不像一个「人名」（用于没有表头、只能靠内容判列的场景）。
 ///
 /// 关键是否定词表：漏了它，`工作单位` 列里的「青羊分局」「金牛分局」会被判成姓名，

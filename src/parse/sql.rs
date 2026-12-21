@@ -8,6 +8,61 @@ use super::{field_to_entities, map_header, Field};
 use crate::model::RawRow;
 use crate::parse::decode_bytes;
 
+/// 热路径里不需要把整条（可能几十 MB 的）INSERT 再复制一份小写串
+fn find_ci(hay: &str, needle: &[u8]) -> Option<usize> {
+    let hb = hay.as_bytes();
+    if needle.is_empty() || hb.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    let mut i = 0usize;
+    let last = hb.len() - needle.len();
+    while i <= last {
+        if hb[i].to_ascii_lowercase() == first {
+            if hb[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn starts_with_ci(b: &[u8], prefix: &[u8]) -> bool {
+    b.len() >= prefix.len() && b[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// 轻量判断语句类型，供单文件 SQL 并行解析时把 CREATE 留给协调线程、INSERT 分发给 worker
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlStmtKind {
+    Create,
+    Insert,
+    Other,
+}
+
+pub fn classify_stmt(stmt: &str) -> SqlStmtKind {
+    let s = strip_leading_comments(stmt).trim();
+    if s.is_empty() {
+        return SqlStmtKind::Other;
+    }
+    let b = s.as_bytes();
+    if starts_with_ci(b, b"create") {
+        let mut i = 6;
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if starts_with_ci(&b[i..], b"table") {
+            return SqlStmtKind::Create;
+        }
+        return SqlStmtKind::Other;
+    }
+    if starts_with_ci(b, b"insert") || starts_with_ci(b, b"replace") {
+        SqlStmtKind::Insert
+    } else {
+        SqlStmtKind::Other
+    }
+}
+
 /// 增量语句切分器：按块喂入原始字节，吐出一条条完整 SQL
 pub struct SqlSplitter {
     buf: Vec<u8>,
@@ -90,13 +145,35 @@ fn strip_leading_comments(s: &str) -> &str {
     }
 }
 
+#[derive(Clone, Default)]
 pub struct SqlParser {
     table_cols: HashMap<String, Vec<Field>>,
+    /// 同一张表的连续 INSERT 复用已小写化的表名，避免每条语句都分配表名字符串
+    last_table_raw: String,
+    last_table_lower: String,
 }
 
 impl SqlParser {
     pub fn new() -> Self {
-        SqlParser { table_cols: HashMap::new() }
+        SqlParser {
+            table_cols: HashMap::new(),
+            last_table_raw: String::new(),
+            last_table_lower: String::new(),
+        }
+    }
+
+    /// 并行解析：每个 worker 从一个共享的表结构快照出发
+    pub fn from_schema(table_cols: HashMap<String, Vec<Field>>) -> Self {
+        SqlParser {
+            table_cols,
+            last_table_raw: String::new(),
+            last_table_lower: String::new(),
+        }
+    }
+
+    /// 当前已学到的 CREATE TABLE 列映射快照
+    pub fn schema_snapshot(&self) -> HashMap<String, Vec<Field>> {
+        self.table_cols.clone()
     }
 
     pub fn parse(&mut self, stmt: &str) -> Vec<RawRow> {
@@ -107,12 +184,18 @@ impl SqlParser {
         if s.is_empty() {
             return Vec::new();
         }
-        let head = s.get(..16.min(s.len())).unwrap_or(s).to_ascii_lowercase();
-        if head.starts_with("create table") || head.starts_with("create  table") {
-            self.register_create(s);
+        let b = s.as_bytes();
+        if starts_with_ci(b, b"create") {
+            let head = s.get(..16.min(s.len())).unwrap_or(s);
+            // 保持原来的识别规则：create table / create  table
+            if starts_with_ci(head.as_bytes(), b"create table")
+                || starts_with_ci(head.as_bytes(), b"create  table")
+            {
+                self.register_create(s);
+            }
             return Vec::new();
         }
-        if !(head.starts_with("insert") || head.starts_with("replace")) {
+        if !(starts_with_ci(b, b"insert") || starts_with_ci(b, b"replace")) {
             return Vec::new();
         }
         self.parse_insert(s)
@@ -167,13 +250,20 @@ impl SqlParser {
     }
 
     fn parse_insert(&mut self, stmt: &str) -> Vec<RawRow> {
-        let lower = stmt.to_ascii_lowercase();
-        let into = match lower.find("into") {
+        let into = match find_ci(stmt, b"into") {
             Some(p) => p + 4,
             None => return Vec::new(),
         };
-        let (table, rest) = take_ident(stmt[into..].trim_start());
-        let table = table.trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase();
+        let (raw_table, rest) = take_ident_ref(stmt[into..].trim_start());
+        let raw_table = raw_table.trim_matches(|c| c == '`' || c == '"');
+        if raw_table != self.last_table_raw {
+            self.last_table_raw.clear();
+            self.last_table_raw.push_str(raw_table);
+            self.last_table_lower.clear();
+            self.last_table_lower.push_str(raw_table);
+            self.last_table_lower.make_ascii_lowercase();
+        }
+        let table: &str = &self.last_table_lower;
         let rest = rest.trim_start();
 
         // 可选的列名清单
@@ -195,7 +285,7 @@ impl SqlParser {
                 body = body[end + 1..].trim_start();
             }
         }
-        let vpos = match body.to_ascii_lowercase().find("values") {
+        let vpos = match find_ci(body, b"values") {
             Some(p) => p + 6,
             None => return Vec::new(),
         };
@@ -204,51 +294,133 @@ impl SqlParser {
             return Vec::new();
         }
 
-        // 没有列名清单、也没有 CREATE TABLE 时，不能按位置硬猜（张冠李戴比丢数据更糟），
-        // 但也不能整份丢掉：用和文本文件同一套「整列多数投票」从值本身定列类型。
-        let sample: Vec<Vec<String>> = tuples.iter().take(200).cloned().collect();
-        let mut mapping = cols
-            .or_else(|| self.table_cols.get(&table).cloned())
-            .unwrap_or_default();
-        // 真实 dump 的表头常是 AAC001/AAC002 这类内部列名，建表语句能给出的列映射
-        // 可能全是 Unknown；此时不能直接放弃，要像分隔文本一样按值多数投票补齐未知列。
-        // 列数对不上（INSERT 少写了列）时才整体改用投票结果，避免把值投到错误列上。
-        let voted = crate::parse::delimited::vote_columns(&sample);
-        if mapping.len() == voted.len() && !mapping.is_empty() {
-            for (i, f) in mapping.iter_mut().enumerate() {
-                if matches!(*f, Field::Unknown | Field::Ignore)
-                    && !matches!(voted[i], Field::Unknown | Field::Ignore)
-                {
-                    *f = voted[i];
+        let width = if tuples.len() == 1 {
+            tuples[0].len()
+        } else {
+            tuples.iter().map(|t| t.len()).max().unwrap_or(0)
+        };
+        let explicit_cols = cols.is_some();
+        // 快路径：表结构已经完全认识（无 Unknown/Ignore），直接借用映射提取实体，
+        // 既不 clone 列映射，也不做逐语句投票。
+        if !explicit_cols {
+            if let Some(existing) = self.table_cols.get(table) {
+                if existing.len() == width {
+                    if existing
+                        .iter()
+                        .all(|f| !matches!(*f, Field::Unknown | Field::Ignore))
+                    {
+                        return rows_from_tuples(tuples, existing);
+                    }
+                    if tuples.len() == 1 {
+                        // 单行 INSERT 且表里还有未知列：只检查未知列，没有新发现时
+                        // 连 mapping 都不 clone，直接按现有映射取实体（大 dump 常见场景）。
+                        let row = &tuples[0];
+                        let mut upgrades: Vec<(usize, Field)> = Vec::new();
+                        for (i, f) in existing.iter().enumerate() {
+                            if matches!(*f, Field::Unknown | Field::Ignore) {
+                                if let Some(v) = row.get(i) {
+                                    let got = crate::parse::delimited::sniff_single_value(v);
+                                    if !matches!(got, Field::Unknown | Field::Ignore) {
+                                        upgrades.push((i, got));
+                                    }
+                                }
+                            }
+                        }
+                        if upgrades.is_empty() {
+                            return rows_from_tuples(tuples, existing);
+                        }
+                        let mut mapping = existing.clone();
+                        for (i, got) in upgrades {
+                            mapping[i] = got;
+                        }
+                        self.table_cols.insert(table.to_string(), mapping.clone());
+                        return rows_from_tuples(tuples, &mapping);
+                    }
                 }
             }
-            self.table_cols.insert(table.clone(), mapping.clone());
-        } else if !voted.is_empty()
-            && voted.iter().any(|f| !matches!(f, Field::Unknown | Field::Ignore))
-        {
-            self.table_cols.insert(table.clone(), voted.clone());
-            mapping = voted;
+        }
+        let mut mapping = cols
+            .or_else(|| self.table_cols.get(table).cloned())
+            .unwrap_or_default();
+        // 只有列映射不完整/存在未知列时才需要投票；已知列的表不必每条 INSERT 都把前
+        // 200 行复制一遍再全列重投，这是 100GB SQL 单行 INSERT 场景的主要 CPU 浪费之一。
+        let need_vote = mapping.len() != width
+            || mapping
+                .iter()
+                .any(|f| matches!(*f, Field::Unknown | Field::Ignore));
+        if need_vote {
+            if tuples.len() == 1 && mapping.len() == width && !mapping.is_empty() {
+                // 单行 INSERT（Oracle/Navicat 常见）：只补未知列，避免 clone 样本 + 全列投票
+                let mut changed = false;
+                for (i, f) in mapping.iter_mut().enumerate() {
+                    if matches!(*f, Field::Unknown | Field::Ignore) {
+                        if let Some(v) = tuples[0].get(i) {
+                            let got = crate::parse::delimited::sniff_single_value(v);
+                            if !matches!(got, Field::Unknown | Field::Ignore) {
+                                *f = got;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    self.table_cols.insert(table.to_string(), mapping.clone());
+                }
+            } else {
+                let sample: Vec<Vec<String>> = tuples.iter().take(200).cloned().collect();
+                // 真实 dump 的表头常是 AAC001/AAC002 这类内部列名，建表语句能给出的列映射
+                // 可能全是 Unknown；此时不能直接放弃，要像分隔文本一样按值多数投票补齐未知列。
+                // 列数对不上（INSERT 少写了列）时才整体改用投票结果，避免把值投到错误列上。
+                let voted = crate::parse::delimited::vote_columns(&sample);
+                if mapping.len() == voted.len() && !mapping.is_empty() {
+                    let mut changed = false;
+                    for (i, f) in mapping.iter_mut().enumerate() {
+                        if matches!(*f, Field::Unknown | Field::Ignore)
+                            && !matches!(voted[i], Field::Unknown | Field::Ignore)
+                        {
+                            *f = voted[i];
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.table_cols.insert(table.to_string(), mapping.clone());
+                    }
+                } else if !voted.is_empty()
+                    && voted.iter().any(|f| !matches!(f, Field::Unknown | Field::Ignore))
+                {
+                    self.table_cols.insert(table.to_string(), voted.clone());
+                    mapping = voted;
+                }
+            }
+        }
+        if explicit_cols {
+            // 显式列清单的 INSERT 本身也提供了一份表结构，供后续不带列名的 INSERT 使用
+            self.table_cols.insert(table.to_string(), mapping.clone());
         }
 
-        let mut out = Vec::with_capacity(tuples.len());
-        for t in tuples {
-            let mut ents = Vec::with_capacity(t.len());
-            for (i, v) in t.iter().enumerate() {
-                let f = mapping.get(i).copied().unwrap_or(Field::Unknown);
-                if f == Field::Unknown {
-                    continue;
-                }
-                field_to_entities(f, v, &mut ents);
-            }
-            if ents.len() >= 2 {
-                out.push(RawRow { ents, src: 0, line: 0 });
-            }
-        }
-        out
+        rows_from_tuples(tuples, &mapping)
     }
 }
 
-fn take_ident(s: &str) -> (String, &str) {
+fn rows_from_tuples(tuples: Vec<Vec<String>>, mapping: &[Field]) -> Vec<RawRow> {
+    let mut out = Vec::with_capacity(tuples.len());
+    for t in tuples {
+        let mut ents = Vec::with_capacity(t.len());
+        for (i, v) in t.iter().enumerate() {
+            let f = mapping.get(i).copied().unwrap_or(Field::Unknown);
+            if f == Field::Unknown {
+                continue;
+            }
+            field_to_entities(f, v, &mut ents);
+        }
+        if ents.len() >= 2 {
+            out.push(RawRow { ents, src: 0, line: 0 });
+        }
+    }
+    out
+}
+
+fn take_ident_ref(s: &str) -> (&str, &str) {
     let end;
     let b = s.as_bytes();
     let mut i = 0;
@@ -259,7 +431,7 @@ fn take_ident(s: &str) -> (String, &str) {
             i += 1;
         }
         i += 1;
-        end = i;
+        end = i.min(s.len());
     } else {
         while i < b.len()
             && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 0x80)
@@ -268,7 +440,12 @@ fn take_ident(s: &str) -> (String, &str) {
         }
         end = i;
     }
-    (s[..end].to_string(), &s[end..])
+    (&s[..end], &s[end..])
+}
+
+fn take_ident(s: &str) -> (String, &str) {
+    let (id, rest) = take_ident_ref(s);
+    (id.to_string(), rest)
 }
 
 fn find_matching_paren(s: &str) -> Option<usize> {
@@ -346,71 +523,97 @@ fn split_top_level(s: &str) -> Vec<String> {
     out
 }
 
-/// 从 VALUES 之后提取所有 (..) 元组
+fn utf8_char_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else if b >> 3 == 0b11110 {
+        4
+    } else {
+        1
+    }
+}
+
+/// 从 VALUES 之后提取所有 (..) 元组。
+/// 按字节扫描（UTF-8 多字节只整体拷贝），避免 100GB 级 SQL 在 chars() 逐字符解码上的开销。
 fn extract_tuples(s: &str) -> Vec<Vec<String>> {
+    let b = s.as_bytes();
     let mut rows = Vec::new();
     let mut cur: Option<Vec<String>> = None;
-    let mut val = String::new();
+    let mut val: Vec<u8> = Vec::with_capacity(64);
     let mut in_str = false;
     let mut esc = false;
     let mut depth = 0usize; // 元组内嵌括号深度（to_date(...)、函数调用、表达式）
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut i = 0usize;
+    let finish = |val: &mut Vec<u8>| -> String {
+        let out = std::str::from_utf8(val).unwrap_or("").trim().to_string();
+        val.clear();
+        out
+    };
+    while i < b.len() {
+        let c = b[i];
         if in_str {
             if esc {
-                val.push(match c {
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    '0' => '\0',
-                    other => other,
-                });
                 esc = false;
-            } else if c == '\\' {
+                match c {
+                    b'n' => val.push(b'\n'),
+                    b't' => val.push(b'\t'),
+                    b'r' => val.push(b'\r'),
+                    b'0' => val.push(0),
+                    _ => {
+                        let cl = utf8_char_len(c);
+                        let end = (i + cl).min(b.len());
+                        val.extend_from_slice(&b[i..end]);
+                        i = end.saturating_sub(1);
+                    }
+                }
+            } else if c == b'\\' {
                 esc = true;
-            } else if c == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    val.push('\'');
-                    chars.next();
+            } else if c == b'\'' {
+                if i + 1 < b.len() && b[i + 1] == b'\'' {
+                    val.push(b'\'');
+                    i += 1;
                 } else {
                     in_str = false;
                 }
             } else {
                 val.push(c);
             }
+            i += 1;
             continue;
         }
         match c {
-            '\'' => in_str = true,
-            '(' => {
+            b'\'' => in_str = true,
+            b'(' => {
                 if cur.is_some() {
                     // Oracle/MySQL 的值里可能有 to_date(...)、point(...) 等函数调用
                     depth += 1;
-                    val.push('(');
+                    val.push(b'(');
                 } else {
                     cur = Some(Vec::new());
                     val.clear();
                     depth = 0;
                 }
             }
-            ')' => {
+            b')' => {
                 if cur.is_some() && depth > 0 {
                     depth -= 1;
-                    val.push(')');
+                    val.push(b')');
                 } else if let Some(mut r) = cur.take() {
-                    r.push(val.trim().to_string());
-                    val.clear();
+                    r.push(finish(&mut val));
                     depth = 0;
                     rows.push(r);
                 }
             }
-            ',' => {
+            b',' => {
                 if let Some(r) = cur.as_mut() {
                     if depth == 0 {
-                        r.push(val.trim().to_string());
-                        val.clear();
+                        r.push(finish(&mut val));
                     } else {
-                        val.push(',');
+                        val.push(b',');
                     }
                 }
             }
@@ -420,6 +623,7 @@ fn extract_tuples(s: &str) -> Vec<Vec<String>> {
                 }
             }
         }
+        i += 1;
     }
     rows
 }
