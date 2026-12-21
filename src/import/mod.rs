@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::parse::Format;
 
 pub mod dedup;
+pub mod sqlzip;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
@@ -75,6 +76,7 @@ pub const IMPLS: &[ImplSpec] = &[
     ImplSpec { id: "sql.mysql", family: Family::Sql, extensions: &["sql"], priority: 100, description: "MySQL dump：反引号标识符 + 批量 INSERT" },
     ImplSpec { id: "sql.oracle", family: Family::Sql, extensions: &["sql"], priority: 90, description: "Oracle/ANSI dump：双引号标识符 + INSERT INTO ... VALUES" },
     ImplSpec { id: "sql.generic", family: Family::Sql, extensions: &["sql", "ddl"], priority: 50, description: "通用 SQL INSERT 解析兜底" },
+    ImplSpec { id: "sql.sqlzip", family: Family::Sql, extensions: &["sql.zip"], priority: 110, description: "*.sql.zip：非标准压缩数据流（raw deflate / gzip / zlib / 单文件 zip）" },
     ImplSpec { id: "labeled.zh", family: Family::Labeled, extensions: &["txt", "log"], priority: 80, description: "姓名/身份证/电话/地址 中文键值文本" },
     ImplSpec { id: "labeled.auto", family: Family::Labeled, extensions: &[], priority: 40, description: "无扩展名文本自动嗅探" },
     ImplSpec { id: "regex.named", family: Family::Regex, extensions: &[], priority: 60, description: "用户自定义命名捕获组" },
@@ -135,6 +137,9 @@ pub fn resolve_impl(path: &Path, forced: Format) -> Option<&'static ImplSpec> {
 }
 
 pub fn resolve_by_ext(path: &Path) -> Option<&'static ImplSpec> {
+    if sqlzip::is_sql_zip_path(path) {
+        return IMPLS.iter().find(|s| s.id == "sql.sqlzip");
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())

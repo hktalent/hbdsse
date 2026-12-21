@@ -614,6 +614,7 @@ dependencies = [
  "calamine",
  "clap",
  "encoding_rs",
+ "flate2",
  "libc",
  "redb",
  "regex",

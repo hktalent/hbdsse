@@ -541,6 +541,20 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Ingest { db, input, format, only_dmp, pattern, workers, per_disk, ckpt_secs, batch, limit, resume, durable_immediate, reset } => {
+            let input = if only_dmp {
+                input
+            } else {
+                match crate::import::sqlzip::expand_inputs(
+                    &input,
+                    &crate::import::sqlzip::cache_dir(&db),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("❌ {e:#}");
+                        return Ok(());
+                    }
+                }
+            };
             let input = match crate::import::expand_inputs(
                 &input,
                 &crate::import::dmp_cache_dir(&db),
@@ -580,7 +594,7 @@ fn main() -> Result<()> {
                 for p in &input {
                     eprintln!("     {}", p.display());
                 }
-                eprintln!("   收的后缀：txt csv tsv psv dsv dat log lst data sql vcf vcard xls xlsx xlsm xlsb ods ibd dmp，以及无扩展名文件；");
+                eprintln!("   收的后缀：txt csv tsv psv dsv dat log lst data sql sql.zip vcf vcard xls xlsx xlsm xlsb ods ibd dmp，以及无扩展名文件；");
                 eprintln!("   Oracle .dmp 请加 --only-dmp（自动抽取为 TSV 再导入）；具体实现见 src/import 注册表。");
                 eprintln!("   先跑一次诊断：pii-graph scan --input <路径>");
                 eprintln!("   数据库没有被动过：{}", db.display());
@@ -836,6 +850,14 @@ fn main() -> Result<()> {
             // （等所有普通 build 结束后再清库，期间阻止其它 build 进入）。
             std::fs::create_dir_all(&db)?;
             let _build_gate = parts::lock_build_gate(&db, reset)?;
+            let input = if only_dmp {
+                input
+            } else {
+                crate::import::sqlzip::expand_inputs(
+                    &input,
+                    &crate::import::sqlzip::cache_dir(&db),
+                )?
+            };
             let input = crate::import::expand_inputs(
                 &input,
                 &crate::import::dmp_cache_dir(&db),

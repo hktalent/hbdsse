@@ -385,7 +385,10 @@ pub fn collect_files_raw(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
         if p.is_dir() {
             walk(p, &mut out, t0, &mut last)?;
         } else if p.is_file() {
-            out.push(p.clone());
+            // *.sql.zip 由 expand 解压成缓存 .sql 后单独追加；原始压缩包不直接当文本收
+            if !crate::import::sqlzip::is_sql_zip_path(p) {
+                out.push(p.clone());
+            }
         }
     }
     out.sort();
@@ -463,6 +466,9 @@ fn supported(p: &Path) -> bool {
         if name.starts_with('.') {
             return false;
         }
+    }
+    if crate::import::sqlzip::is_sql_zip_path(p) {
+        return false; // 由 expand_sql_zip 解压为缓存 .sql 后另行加入输入
     }
     match p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()) {
         None => true, // 无扩展名的纯文本也收
