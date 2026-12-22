@@ -447,7 +447,10 @@ function reduceCrossings(iters, keepFixed){
   let cur = edgeCrossings();
   if (cur === 0) return 0;
   const tries = iters || 240;
+  // 交叉消除每步是 O(E²) 的局部评估：给它一个时间预算，节点一多也不会把界面卡住
+  const deadline = Date.now() + (tries > 150 ? 160 : 80);
   for (let k = 0; k < tries && cur > 0; k++){
+    if ((k & 31) === 0 && Date.now() > deadline) break;
     const n = movable[(Math.random()*movable.length)|0];
     const p = parentOfNode(n);
     if (!p) continue;
@@ -488,20 +491,23 @@ function reduceCrossings(iters, keepFixed){
 /* ---------- 力导向 ---------- */
 
 /* 子节点一多，父子之间的连线就该主动变长，否则新拉出来的子节点只能叠在旧节点身上。
-   规则：同一圈上相邻两个子节点之间至少留 MIN_GAP 的弧（世界坐标，够放下图标 + 两行标签），
-   一圈装不下就往外再开一圈，而不是把半径无限制拉长 —— 半径拉到天上，
-   一按"适配"把整张图缩进窗口，屏幕上照样挤成一团，还白白浪费了可视区域。 */
-const MIN_GAP = 62;     // 同圈相邻子节点的最小弧长：够放下图标和标签，又不会把线拉得老长
-const RING0   = 72;     // 第一圈半径（父节点到子节点）；整体收紧，适配后文字才看得清
-const RING_MAX = 12;    // 最多往外铺几圈，防病态数据
+   但「变长」要按面积算，不能按周长算：老做法把第 k 个孩子摆到同一圈上、半径随 k 线性增长
+   （r ≈ k·gap/2π），45 个孩子就要 600px 的辐条，一按「适配」整张图缩成小字。
+   现在改成「同心带」：一圈装不下就往外再开一圈，每圈只加一个带间距，
+   半径随孩子数按 √k 增长（45 个孩子最外圈约 360px），线短了，图也不散。 */
+const GAP_MIN  = 76;    // 同圈相邻子节点的最小弧长（世界坐标）：够放图标 + 两行标签
+const RING0    = 96;    // 第一圈半径（父 → 子）
+const BAND_GAP = 88;    // 带与带之间的径向间距
+const RING_MAX = 8;     // 最多往外铺几带，防病态数据把图拉飞
 
-/* 第 idx 个子节点（从 0 开始）落在第几圈、该圈半径与容量 */
-function ringSlot(idx){
-  let r = RING0, i = Math.max(0, idx|0), ring = 0;
+/* 第 idx 个子节点落在第几带、带内第几个、这一带能放几个 */
+function ringSlot(idx, gap){
+  const g = gap || GAP_MIN;
+  let r = RING0, i = Math.max(0, idx|0), band = 0;
   for (;;){
-    const cap = Math.max(6, Math.floor(2*Math.PI*r / MIN_GAP));
-    if (i < cap || ring >= RING_MAX) return {r, i, cap};
-    i -= cap; r += MIN_GAP; ring++;
+    const cap = Math.max(6, Math.floor(2*Math.PI*r / g));
+    if (i < cap || band >= RING_MAX) return {r, i, cap, band};
+    i -= cap; r += BAND_GAP; band++;
   }
 }
 
@@ -630,8 +636,12 @@ function layoutGapFor(N){
   return N > 500 ? 74 : (N > 250 ? 80 : 88);
 }
 
-/* 按“父节点附近多圈排布”做树状初始位置：连线从一开始就短且局部，
-   再由力导向把各分支均匀撑开；比把节点随机撒在圆盘里更容易收敛得均匀。 */
+/* 树状初始位置：以根为极坐标原点，按「子树叶子数」分配角度扇区，
+   子节点按同心带铺开（见 ringSlot）。这样：
+   - 分支多的地方扇区宽、分支少的地方扇区窄，四周密度自然均匀，不会一边挤成坨一边空着；
+   - 每个孩子的落点半径只由「它在本父节点的第几带」决定，父子连线长度有上界，
+     不会再出现一根 900px 的辐条把整张图撑开、其余节点挤成一团；
+   - 不同重启（variant）只改起始角与微小抖动，用来挑分布最好的一次。 */
 function seedTreeLayout(ns, variant){
   if (!ns.length) return;
   const known = new Set(ns.map(n => n.id));
@@ -657,62 +667,120 @@ function seedTreeLayout(ns, variant){
   }
   const aspect = layoutAspect();
   const ga = Math.PI * (3 - Math.sqrt(5));
-  const gap = 82;
+  const cx0 = W / 2, cy0 = H / 2;
+  const vj = (variant || 0) * 0.41;
+
   comps.forEach((comp, ci) => {
-    // 多个连通分量时，根节点沿椭圆均匀分布；单个分量就放在画布中央
     const rootId = comp.find(id => (state.nodes.get(id).level || 0) === 0) || comp[0];
     const root = state.nodes.get(rootId);
+    if (!root) return;
+    // 多个连通分量：根沿椭圆散开，各自的子树绕自己展开，不会互相压在同一处
     if (comps.length > 1){
-      const rr = Math.sqrt((ci + 0.5) / comps.length) * 0.42 * Math.min(W, H);
-      const ang = ci * ga + (variant || 0) * 0.7;
-      root.x = W / 2 + Math.cos(ang) * rr * aspect * 0.6;
-      root.y = H / 2 + Math.sin(ang) * rr;
+      const rr = Math.sqrt((ci + 0.5) / comps.length) * 0.38 * Math.min(W, H);
+      const ang = ci * ga + vj;
+      root.x = cx0 + Math.cos(ang) * rr * Math.min(1.9, aspect);
+      root.y = cy0 + Math.sin(ang) * rr;
     } else {
-      root.x = W / 2; root.y = H / 2;
+      root.x = cx0; root.y = cy0;
     }
     root.vx = root.vy = 0;
-    const placed = new Set([root.id]);
-    const placedNodes = [root.id];
-    const queue = [root];
-    while (queue.length){
-      const p = queue.shift();
-      const kids = adj.get(p.id)
-        .filter(id => !placed.has(id))
-        .map(id => state.nodes.get(id))
-        .filter(Boolean)
-        .sort((a, b) => ((a.level || 0) - (b.level || 0)) || (a.id < b.id ? -1 : (a.id > b.id ? 1 : 0)));
-      if (!kids.length) continue;
-      const outward = Math.atan2(p.y - H / 2, p.x - W / 2);
-      const baseAng = (comps.length > 1 || p !== root) ? outward + (variant || 0) * 0.6 : (variant || 0) * 1.1;
-      let idx = 0, r = 108;
-      for (const k of kids){
-        while (true){
-          const cap = Math.max(6, Math.floor(2 * Math.PI * r / gap));
-          if (idx < cap) break;
-          idx -= cap; r += gap;
-        }
-        const cap = Math.max(6, Math.floor(2 * Math.PI * r / gap));
-        const ang = baseAng + (idx + 0.5) / cap * Math.PI * 2;
-        k.x = p.x + Math.cos(ang) * r;
-        k.y = p.y + Math.sin(ang) * r;
-        k.vx = k.vy = 0;
-        placed.add(k.id); placedNodes.push(k.id); queue.push(k);
-        idx++;
+    const rootX = root.x, rootY = root.y;
+
+    // BFS 生成树：交叉边不参与摆位（交给力学与交叉消除处理）
+    const parent = new Map([[rootId, null]]);
+    const kids = new Map([[rootId, []]]);
+    const q = [rootId];
+    while (q.length){
+      const id = q.shift();
+      for (const oid of adj.get(id)){
+        if (parent.has(oid)) continue;
+        parent.set(oid, id);
+        kids.get(id).push(oid);
+        kids.set(oid, []);
+        q.push(oid);
       }
     }
-    // 理论上有孤立节点：散在根节点附近
+    // 子树权重 = 叶子数：扇区按它分，分支多的占更宽的角度
+    const weight = new Map();
+    const order = [];
+    const st = [[rootId, 0]];
+    while (st.length){
+      const [id, phase] = st.pop();
+      if (phase === 0){ st.push([id, 1]); for (const k of kids.get(id) || []) st.push([k, 0]); }
+      else order.push(id);
+    }
+    for (const id of order){
+      let w = 0;
+      for (const k of kids.get(id) || []) w += weight.get(k) || 1;
+      weight.set(id, Math.max(1, w));
+    }
+
+    const put = (n, r, ang) => {
+      n.x = rootX + Math.cos(ang) * r;
+      n.y = rootY + Math.sin(ang) * r;
+      n.vx = n.vy = 0;
+      n.rr = r;          // 到根的半径，用来识别「还没被摆过」的孤立节点
+    };
+    const rec = (id, r, a0, a1) => {
+      const list = (kids.get(id) || [])
+        .map(k => state.nodes.get(k))
+        .filter(Boolean)
+        .sort((a, b) => (weight.get(b.id) || 1) - (weight.get(a.id) || 1)
+          || ((a.level || 0) - (b.level || 0))
+          || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      if (!list.length) return;
+      const width = a1 - a0;
+      let idx = 0, band = 0;
+      while (idx < list.length && band < RING_MAX){
+        band++;
+        const rk = r + RING0 + (band - 1) * BAND_GAP;
+        // 这一带在扇区里放得下几个：按弧长算
+        const capArc = Math.max(1, Math.floor(width * rk / GAP_MIN));
+        const take = Math.min(capArc, list.length - idx);
+        const slice = list.slice(idx, idx + take);
+        idx += take;
+        let tw = 0;
+        for (const c of slice) tw += weight.get(c.id) || 1;
+        let cur = a0;
+        for (const c of slice){
+          const wc = width * ((weight.get(c.id) || 1) / Math.max(1, tw));
+          const jit = variant ? ((Math.sin((variant + 1) * 12.9898 + cur * 78.233) * 43758.5453) % 1) * 0.02 : 0;
+          put(c, rk, cur + wc / 2 + jit);
+          c.homeR = Math.max(GAP_MIN * 0.92, rk - r);
+          rec(c.id, rk, cur, cur + wc);
+          cur += wc;
+        }
+      }
+      // 病态数据超出 RING_MAX：剩下的沿最外带绕一圈，交给重叠消除去推
+      if (idx < list.length){
+        const rk = r + RING0 + RING_MAX * BAND_GAP;
+        const rest = list.slice(idx);
+        rest.forEach((c, i) => {
+          put(c, rk, a0 + (i + 0.5) / rest.length * width);
+          c.homeR = Math.max(GAP_MIN * 0.92, rk - r);
+          rec(c.id, rk, a0, a1);
+        });
+      }
+    };
+    put(root, 0, 0);
+    rec(rootId, 0, -Math.PI / 2 + vj, -Math.PI / 2 + vj + Math.PI * 2);
+
+    // 理论上没有的孤立节点：散在根附近，别留在 (0,0)
     let ai = 0;
     for (const id of comp){
-      if (placed.has(id)) continue;
       const n = state.nodes.get(id);
-      const a = ai++ * ga + (variant || 0);
-      n.x = root.x + Math.cos(a) * 150;
-      n.y = root.y + Math.sin(a) * 150;
-      n.vx = n.vy = 0;
+      if (!n || id === rootId || (n.rr || 0) > 0) continue;
+      put(n, 150, ai++ * ga + vj);
     }
   });
 }
 
+/* 力导向微调。跟旧版的区别：
+   1. 期望边长沿用种子/当前几何长度（clamp 到 [76, 360]），不再压到 112 的封顶值
+      —— 否则种子刚按带铺好的结构会被弹簧一把拽回去，长边短边重新搅成团；
+   2. 斥力改成空间网格内的近场（单元格 320px，只算 3×3 邻格），N² 变 O(N·k)；
+      远处靠软椭圆边界与弹簧维持，不再用 1/d 长程项把整张图撑成一个空心环；
+   3. 保留硬碰撞与退火，手动钉住的节点（keepFixed）不动。 */
 function relaxLayout(iterations, opts){
   opts = opts || {};
   const nodes = [...state.nodes.values()].filter(shown);
@@ -728,10 +796,15 @@ function relaxLayout(iterations, opts){
     deg[ai]++; deg[bi]++;
     raw.push({ai, bi, w: Math.max(1, Math.min(20, e.weight || 1))});
   }
+  // 期望边长用「结构」算，不用「当前位置」算：位置会随多次查询漂移，
+  // 拿漂移后的距离当目标，图就一轮比一轮散（这正是「线越来越长」的来源）。
+  // 具体目标：基础 96 + 按两端度数温和加长，封顶 200；子节点一多，
+  // 硬碰撞自然会把它推到外一带去，不会把线拉到 600+。
+  const LEN_MAX = 200;
   const edges = raw.map(it => {
     const da = deg[it.ai], db = deg[it.bi];
-    let len = 88 + 12 * Math.log2(1 + it.w) + 4 * Math.log2(1 + Math.min(18, Math.max(da, db) * 0.75));
-    len = Math.max(88, Math.min(112, len));
+    let len = 96 + 10 * Math.log2(1 + it.w) + 6 * Math.log2(1 + Math.min(40, Math.max(da, db)));
+    len = Math.max(GAP_MIN * 0.95, Math.min(LEN_MAX, len));
     return {ai: it.ai, bi: it.bi, len};
   });
   const keepFixed = !!opts.keepFixed;
@@ -742,49 +815,65 @@ function relaxLayout(iterations, opts){
   for (let i = 0; i < N; i++){
     const n = nodes[i];
     pinned[i] = keepFixed && (!!n.fixed || n.id === dragId) ? 1 : 0;
-    clear[i] = nodeClearance(n);               // 已包含基础安全半径与额外空隙
-    charge[i] = 1 + 0.05 * Math.min(12, deg[i]);
+    clear[i] = nodeClearance(n);
+    charge[i] = 1 + 0.10 * Math.min(18, deg[i]);
   }
   const aspect = layoutAspect();
   const cx = W / 2, cy = H / 2;
   const gap = layoutGapFor(N);
-  const softB = Math.max(220, Math.sqrt(N * gap * gap * 1.18 / (Math.PI * aspect)));
+  const softB = Math.max(240, Math.sqrt(N * gap * gap * 1.05 / (Math.PI * aspect)));
   const softA = softB * aspect;
-  const softOuter = Math.max(softA, softB) * 3.5;
-  const farC = 600 / Math.max(30, N);
+  const softOuter = Math.max(softA, softB) * 2.6;
   const total = Math.max(1, iterations | 0);
   const startAlpha = opts.startAlpha != null ? opts.startAlpha : 1;
   const fxArr = new Float64Array(N), fyArr = new Float64Array(N);
 
+  // 空间网格
+  const CELL = 320;
+  const grid = new Map();
+  const gkey = (gx, gy) => gx * 8192 + gy;
+
   for (let it = 0; it < total; it++){
     const t = total > 1 ? it / (total - 1) : 0;
-    const alpha = startAlpha * (1 - 0.95 * Math.min(1, t));
+    const alpha = startAlpha * (1 - 0.94 * Math.min(1, t));
     fxArr.fill(0); fyArr.fill(0);
-    // 长程斥力 + 中程 1/d² + 近距硬碰撞；都按 alpha 退火
+
+    grid.clear();
+    for (let i = 0; i < N; i++){
+      const k = gkey(Math.floor(nodes[i].x / CELL), Math.floor(nodes[i].y / CELL));
+      let arr = grid.get(k);
+      if (!arr){ arr = []; grid.set(k, arr); }
+      arr.push(i);
+    }
     for (let i = 0; i < N; i++){
       const a = nodes[i], ra = clear[i], qa = charge[i];
-      const ax = a.x, ay = a.y;
-      for (let j = i + 1; j < N; j++){
-        const b = nodes[j];
-        let dx = b.x - ax, dy = b.y - ay;
-        let d2 = dx * dx + dy * dy;
-        if (d2 < 1e-4){
-          const ang = (i * 2.399 + j * 1.618) % (Math.PI * 2);
-          dx = Math.cos(ang) * 0.5; dy = Math.sin(ang) * 0.5; d2 = 0.25;
+      const gx = Math.floor(a.x / CELL), gy = Math.floor(a.y / CELL);
+      for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++){
+        const arr = grid.get(gkey(gx + ox, gy + oy));
+        if (!arr) continue;
+        for (const j of arr){
+          if (j <= i) continue;
+          const b = nodes[j];
+          let dx = b.x - a.x, dy = b.y - a.y;
+          let d2 = dx * dx + dy * dy;
+          if (d2 < 1e-4){
+            const ang = (i * 2.399 + j * 1.618) % (Math.PI * 2);
+            dx = Math.cos(ang) * 0.6; dy = Math.sin(ang) * 0.6; d2 = 0.36;
+          }
+          const d = Math.sqrt(d2), ux = dx / d, uy = dy / d;
+          let f = 900 * Math.sqrt(qa * charge[j]) / ((d + 14) * (d + 14));
+          // 碰撞间距留一点余量（×1.12）：只贴到「刚好不重叠」看起来仍然是一团，
+          // 留 12% 空气既不会把图撑大多少，观感明显更匀
+          const need = (ra + clear[j]) * 1.12;
+          if (d < need) f += (need - d) * 1.15;
+          f *= alpha;
+          const ffx = ux * f, ffy = uy * f;
+          fxArr[i] -= ffx; fyArr[i] -= ffy;
+          fxArr[j] += ffx; fyArr[j] += ffy;
         }
-        const d = Math.sqrt(d2), ux = dx / d, uy = dy / d;
-        let f = 2200 * Math.sqrt(qa * charge[j]) / ((d + 8) * (d + 8));
-        f += farC / (d + 40);
-        const need = ra + clear[j];
-        if (d < need) f += (need - d) * 0.9;
-        if (d > softOuter) f *= 0.2;
-        f *= alpha;
-        const ffx = ux * f, ffy = uy * f;
-        fxArr[i] -= ffx; fyArr[i] -= ffy;
-        fxArr[j] += ffx; fyArr[j] += ffy;
       }
     }
-    // 弹簧：目标长度短且封顶；超长边额外强拉回，杜绝个别线拉得老长
+    // 弹簧：目标长度就是种子给的局部间距；只对明显拉长/压扁的边加额外修正
     for (const ed of edges){
       const ai = ed.ai, bi = ed.bi;
       if (pinned[ai] && pinned[bi]) continue;
@@ -792,11 +881,9 @@ function relaxLayout(iterations, opts){
       const dx = b.x - a.x, dy = b.y - a.y;
       const d = Math.sqrt(dx * dx + dy * dy) || 0.01;
       const ux = dx / d, uy = dy / d;
-      let f = (d - ed.len) * 0.04 * alpha;
-      const maxLen = ed.len * 1.3;
-      if (d > maxLen) f += (d - maxLen) * 0.22 * alpha;
-      const minLen = ed.len * 0.62;
-      if (d < minLen) f -= (minLen - d) * 0.09 * alpha;
+      let f = (d - ed.len) * 0.035 * alpha;
+      if (d > ed.len * 1.45) f += (d - ed.len * 1.45) * 0.16 * alpha;
+      if (d < ed.len * 0.6) f -= (ed.len * 0.6 - d) * 0.07 * alpha;
       const ffx = ux * f, ffy = uy * f;
       if (!pinned[ai]){ fxArr[ai] += ffx; fyArr[ai] += ffy; }
       if (!pinned[bi]){ fxArr[bi] -= ffx; fyArr[bi] -= ffy; }
@@ -805,36 +892,120 @@ function relaxLayout(iterations, opts){
       const n = nodes[i];
       if (pinned[i]){ n.vx = n.vy = 0; continue; }
       const dx = n.x - cx, dy = n.y - cy;
-      const u = Math.hypot(dx / (softA || 1), dy / (softB || 1));
-      if (u > 0.94){
-        const dd = Math.hypot(dx, dy) || 1;
-        const pull = (u - 0.94) * 0.45 * Math.min(4, u) * alpha;
+      const u = Math.sqrt((dx/(softA||1))*(dx/(softA||1)) + (dy/(softB||1))*(dy/(softB||1)));
+      if (u > 0.9){
+        const dd = Math.sqrt(dx*dx + dy*dy) || 1;
+        const pull = (u - 0.9) * 0.5 * Math.min(4, u) * alpha;
         fxArr[i] -= dx / dd * pull;
         fyArr[i] -= dy / dd * pull;
       }
-      // 极弱整体聚集，只防孤立分量漂得太远；中心区域几乎无向心力，避免中间挤成一团
-      fxArr[i] -= dx * 0.00003 * alpha;
-      fyArr[i] -= dy * 0.00003 * alpha;
+      fxArr[i] -= dx * 0.00002 * alpha;
+      fyArr[i] -= dy * 0.00002 * alpha;
       n.vx = (n.vx + fxArr[i]) * 0.72;
       n.vy = (n.vy + fyArr[i]) * 0.72;
-      const cap = 6 + 18 * alpha;
-      const sp = Math.hypot(n.vx, n.vy);
+      const cap = 5 + 14 * alpha;
+      const sp = Math.sqrt(n.vx*n.vx + n.vy*n.vy);
       if (sp > cap){ n.vx = n.vx / sp * cap; n.vy = n.vy / sp * cap; }
       n.x += n.vx; n.y += n.vy;
     }
   }
 }
 
-/* 一次完整的自动布局（查询 / 展开后自动调用）：保留手动钉住的节点，其余按新力学铺匀 */
+/* 密度均衡：种子和力学之后，局部仍会「一边挤、一边空」。
+   这里按第 3 近邻距离量局部密度，比目标密就沿邻居方向推开；只推不拉
+   （拉会把不同分支重新挤到一起），推完做少量重叠消除，整体收紧交给 tightenLayout。 */
+function evenDensity(rounds, keepFixed){
+  const ns = [...state.nodes.values()].filter(shown);
+  const N = ns.length;
+  if (N < 10) return;
+  const K = 6, CELL = 180;
+  const grid = new Map();
+  const gkey = (gx, gy) => gx * 8192 + gy;
+  const knn = (i) => {
+    const n = ns[i];
+    const gx = Math.floor(n.x / CELL), gy = Math.floor(n.y / CELL);
+    const out = [];
+    for (let ring = 1; ring <= 5; ring++){
+      for (let ox = -ring; ox <= ring; ox++) for (let oy = -ring; oy <= ring; oy++){
+        if (Math.max(Math.abs(ox), Math.abs(oy)) !== ring) continue;
+        const arr = grid.get(gkey(gx + ox, gy + oy));
+        if (!arr) continue;
+        for (const j of arr) if (j !== i){
+          const ex = ns[j].x - n.x, ey = ns[j].y - n.y;
+          out.push([Math.sqrt(ex*ex + ey*ey), j]);
+        }
+      }
+      out.sort((a, b) => a[0] - b[0]);
+      if (out.length >= K && out[K - 1][0] < (ring - 1) * CELL) break;
+    }
+    out.sort((a, b) => a[0] - b[0]);
+    return out.slice(0, K);
+  };
+  for (let rd = 0; rd < (rounds || 4); rd++){
+    grid.clear();
+    for (let i = 0; i < N; i++){
+      const k = gkey(Math.floor(ns[i].x / CELL), Math.floor(ns[i].y / CELL));
+      let arr = grid.get(k);
+      if (!arr){ arr = []; grid.set(k, arr); }
+      arr.push(i);
+    }
+    if (rd === 0){
+      // 目标间距只在第一轮量一次：用全图中位数，避免「密的地方把自己当标准」
+      const all = [];
+      for (let i = 0; i < N; i++){
+        const kk = knn(i);
+        if (kk.length) all.push(kk[Math.min(kk.length - 1, 2)][0]);
+      }
+      all.sort((a, b) => a - b);
+      evenDensity._T = all.length ? all[Math.floor(all.length / 2)] : 0;
+    }
+    const T = evenDensity._T || 0;
+    if (!T) return;
+    let moved = 0;
+    for (let i = 0; i < N; i++){
+      const n = ns[i];
+      if (keepFixed && n.fixed) continue;
+      const kk = knn(i);
+      if (kk.length < 2) continue;
+      let m = 0;
+      for (const it2 of kk) m += it2[0];
+      m /= kk.length;
+      if (m >= T * 0.82) continue;                 // 不比目标密就不动
+      const push = Math.min(16, (T * 0.82 - m) * 0.4);
+      let ax = 0, ay = 0;
+      for (const it2 of kk){
+        const j = it2[1];
+        const dx = n.x - ns[j].x, dy = n.y - ns[j].y;
+        const dd = Math.sqrt(dx*dx + dy*dy) || 1;
+        ax += dx / dd; ay += dy / dd;
+      }
+      const al = Math.sqrt(ax*ax + ay*ay);
+      if (al < 1e-6) continue;
+      n.x += ax / al * push;
+      n.y += ay / al * push;
+      n.vx = n.vy = 0;
+      moved++;
+    }
+    if (!moved) break;
+    resolveOverlaps(6, keepFixed);
+  }
+}
+
+/* 一次完整的自动布局（查询 / 展开后自动调用）：保留手动钉住的节点。
+   摆位的主要工作在「增量插入（带排布）」和「自动布局（种子 + 密度均衡）」里已经做完，
+   这里只做轻量修整 —— 老版本每次都跑 180~250 轮全局力学，既慢，又会把刚排好的结构
+   重新搅成「一根长线 + 一团挤」，正是用户看到的「线太长 / 太密集」。 */
 function layout(){
   autoFit = false;
   const locked = [...state.nodes.values()].filter(n => n.fixed && shown(n)).map(n => ({n, x:n.x, y:n.y}));
   const ns = [...state.nodes.values()].filter(shown);
   if (!ns.length){ draw(); return; }
-  relaxLayout(ns.length > 400 ? 180 : 250, {keepFixed: true});
-  resolveOverlaps(45, true);
-  reduceCrossings(180, true);
-  resolveOverlaps(25, true);
+  const N = ns.length;
+  relaxLayout(N > 320 ? 60 : 110, {keepFixed: true});
+  evenDensity(N > 320 ? 3 : 5, true);
+  settleOverlaps(3);
+  reduceCrossings(N > 260 ? 60 : 140, true);
+  settleOverlaps(2);
   for (const it of locked){ it.n.x = it.x; it.n.y = it.y; it.n.vx = it.n.vy = 0; }
   state.gen++;
   fitView(AUTO_MIN_K, 0);   // 自动排布后至少保持 100% 缩放，保证节点文字看得清
@@ -3215,7 +3386,7 @@ function resolveOverlaps(rounds, keepFixed){
       for (let j=i+1;j<ns.length;j++){
         const b = ns[j];
         let dx = b.x-a.x, dy = b.y-a.y;
-        let d = Math.hypot(dx, dy);
+        let d = Math.sqrt(dx*dx + dy*dy);
         const need = ra + nodeClearance(b);
         if (d >= need) continue;
         if (d < 0.01){                        // 完全重合：给个确定性方向，避免永远推不开
@@ -3240,6 +3411,34 @@ function resolveOverlaps(rounds, keepFixed){
     }
     if (!moved) break;
   }
+}
+
+/* 数一遍还有多少对节点贴在一起（比 layoutMetrics 便宜，用于收敛判断） */
+function countOverlaps(){
+  const ns = [...state.nodes.values()].filter(shown);
+  let n = 0;
+  for (let i = 0; i < ns.length; i++){
+    const a = ns[i], ra = nodeClearance(a);
+    for (let j = i + 1; j < ns.length; j++){
+      const b = ns[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      if (Math.sqrt(dx*dx + dy*dy) + 0.5 < ra + nodeClearance(b)) n++;
+    }
+  }
+  return n;
+}
+
+/* 挤得厉害时一轮「推开」收敛不完：反复消几轮，直到不再变好为止。
+   只做去重叠，不改整体结构，所以不会把排好的布局重新打散。 */
+function settleOverlaps(passes){
+  const max = passes || 3;
+  for (let k = 0; k < max; k++){
+    const before = countOverlaps();
+    if (!before) return 0;
+    resolveOverlaps(50, true);
+    if (countOverlaps() >= before) return before;
+  }
+  return countOverlaps();
 }
 
 /* 连线不能从别的节点身上压过去：把压线的节点沿垂直连线方向推开，
@@ -3309,7 +3508,13 @@ function layoutMetrics(){
   // 边长离散度 / 过长边 / 网格密度均匀度：用来在多次重启中挑分布最均匀的一次
   const meanLen = lens.length ? lens.reduce((s, x) => s + x, 0) / lens.length : 0;
   const lenCv = meanLen > 0 ? Math.sqrt(lens.reduce((s, x) => s + (x - meanLen) * (x - meanLen), 0) / lens.length) / meanLen : 0;
-  const longEdges = lens.filter(x => x > 300).length;
+  const sortedLens = lens.slice().sort((a, b) => a - b);
+  const pct = (q) => sortedLens.length ? sortedLens[Math.min(sortedLens.length - 1, Math.floor(q * (sortedLens.length - 1)))] : 0;
+  const p50 = pct(0.5), p90 = pct(0.9), pMax = sortedLens.length ? sortedLens[sortedLens.length - 1] : 0;
+  // 「长边」按相对中位数判：绝对阈值会让密集小图白挨罚、松散大图漏判
+  const longCut = Math.max(240, p50 * 2.2);
+  const longEdges = lens.filter(x => x > longCut).length;
+  const stretch = p50 > 1 ? p90 / p50 : 1;
   let densityCv = 0;
   if (ns.length >= 6){
     let minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
@@ -3325,8 +3530,10 @@ function layoutMetrics(){
     densityCv = Math.sqrt(cells.reduce((s, c) => s + (c - mean) * (c - mean), 0) / cells.length) / Math.max(1e-6, mean);
   }
   return {
-    overlap, edgeHit, cross, longEdges, lenCv, densityCv,
-    score: overlap * 1e6 + edgeHit * 1e4 + longEdges * 500 + densityCv * 1200 + lenCv * 600 + cross * 0.5,
+    overlap, edgeHit, cross, longEdges, lenCv, densityCv, p50, p90, pMax, stretch,
+    // 重叠与连线压节点是硬伤；其次是「不均匀」（densityCv）和「一条巨长 + 其余很挤」（stretch/lenCv）
+    score: overlap * 1e6 + edgeHit * 1e4 + longEdges * 700 + densityCv * 1500
+         + Math.max(0, stretch - 2.2) * 900 + lenCv * 600 + cross * 0.5,
   };
 }
 
@@ -3344,7 +3551,8 @@ function tightenLayout(){
       const a = ns[i], ra = nodeClearance(a);
       for (let j=i+1;j<ns.length;j++){
         const b = ns[j];
-        if (Math.hypot(b.x-a.x, b.y-a.y) < ra + nodeClearance(b)) return false;
+        const ddx = b.x-a.x, ddy = b.y-a.y;
+        if (Math.sqrt(ddx*ddx + ddy*ddy) < ra + nodeClearance(b)) return false;
       }
     }
     for (const e of state.edges){
@@ -3373,21 +3581,27 @@ function autoLayout(){
   const ns = [...state.nodes.values()].filter(shown);
   if (!ns.length){ draw(); return; }
   for (const n of ns) n.fixed = false;   // 手动「自动布局」重新排布全部节点，解除手动钉住
+  const N = ns.length;
   const save = () => ns.map(n => ({n, x: n.x, y: n.y}));
   const restore = (snap) => { for (const it of snap){ it.n.x = it.x; it.n.y = it.y; it.n.vx = it.n.vy = 0; } };
-  const restarts = ns.length <= 100 ? 3 : (ns.length <= 280 ? 2 : 1);
+  const restarts = N <= 140 ? 3 : (N <= 320 ? 2 : 1);
   let bestScore = Infinity, bestPos = save(), bestM = null;
   for (let r = 0; r < restarts; r++){
-    // 树状初始化：父子/子节点先放在附近，再用新力学把分支均匀撑开
+    // 1) 树状种子：扇区按子树权重分、子节点按同心带铺 —— 线长从一开始就有上界，四周密度天然均匀
     seedTreeLayout(ns, r);
-    relaxLayout(ns.length > 450 ? 200 : 280);
-    resolveOverlaps(60);
-    relaxLayout(ns.length > 450 ? 45 : 60, {startAlpha: 0.25});  // 降温整理平衡
-    resolveOverlaps(90);
-    separateEdgesFromNodes(ns.length > 350 ? 2 : 4);             // 连线不压节点
-    resolveOverlaps(30);
-    reduceCrossings(ns.length > 260 ? 60 : 180);
-    resolveOverlaps(30);
+    // 2) 只做局部整理（不跑长程力学，否则会把种子结构重新拉散）
+    relaxLayout(N > 320 ? 70 : 120);
+    // 3) 密度均衡：把仍然过密的地方推开，再消重叠
+    evenDensity(N > 320 ? 4 : 7);
+    resolveOverlaps(N > 320 ? 30 : 45);
+    // 4) 连线不压节点，再挑一次交叉
+    separateEdgesFromNodes(N > 320 ? 1 : 2);
+    settleOverlaps(3);
+    reduceCrossings(N > 320 ? 60 : 140);
+    evenDensity(2);
+    settleOverlaps(3);
+    // 5) 只要间距/避让还成立就整体收紧，把空白区吃掉（图更占满窗口，文字更大）
+    tightenLayout();
     const m = layoutMetrics();
     if (m.score < bestScore){ bestScore = m.score; bestPos = save(); bestM = m; }
     if (!m.score) break;
@@ -3401,8 +3615,9 @@ function autoLayout(){
   const overlap = bestM ? bestM.overlap : 0;
   if (overlap > 0){
     flash(`已重新布局（仍有 ${overlap} 处节点重叠，${bestM ? bestM.cross : 0} 条交叉；可再点一次或放大后微调）`);
-  } else if (bestM && bestM.cross > 0){
-    flash(`已重新布局：节点间距均匀、连线长度已收紧（还剩 ${bestM.cross} 条交叉，节点太多时只能做到这一步）`);
+  } else if (bestM){
+    const st = bestM.p50 > 1 ? (bestM.p90 / bestM.p50).toFixed(1) : '1.0';
+    flash(`已重新布局：间距均匀（边长中位 ${Math.round(bestM.p50)}px，p90/p50 ${st}×，交叉 ${bestM.cross}）`);
   } else {
     flash('已重新布局：节点间距均匀、连线长度已收紧');
   }
