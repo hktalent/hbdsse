@@ -4053,6 +4053,16 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 if !streamed {
                     sanitize_ents(&mut ents);
                 }
+                // ---- 严格校验：不合法的不落库（流式路径已在每批写盘前过滤）。
+                if !streamed && opts.strict && !ents.is_empty() {
+                    let (id_drop, ph_drop) = filter_strict_ents(&mut ents, opts.phone_segments);
+                    if id_drop > 0 {
+                        prog_ref.id_drop.fetch_add(id_drop, Ordering::Relaxed);
+                    }
+                    if ph_drop > 0 {
+                        prog_ref.phone_drop.fetch_add(ph_drop, Ordering::Relaxed);
+                    }
+                }
                 // 写完这个分段的结果，下次从这里接着跑。缓存超过上限就不再写，
                 // 保证「前缀连续」——续跑永远从第一段未被缓存的地方接上
                 if !replayed && !streamed && err.is_none() && job_cache_on {
@@ -4063,16 +4073,6 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                                 Ordering::Relaxed,
                             );
                         }
-                    }
-                }
-                // ---- 严格校验：不合法的不落库（流式路径已在每批写盘前过滤）。
-                if !streamed && opts.strict && !ents.is_empty() {
-                    let (id_drop, ph_drop) = filter_strict_ents(&mut ents, opts.phone_segments);
-                    if id_drop > 0 {
-                        prog_ref.id_drop.fetch_add(id_drop, Ordering::Relaxed);
-                    }
-                    if ph_drop > 0 {
-                        prog_ref.phone_drop.fetch_add(ph_drop, Ordering::Relaxed);
                     }
                 }
 
@@ -4251,6 +4251,16 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                                 ents = e;
                             }
                             Err(e) => eprintln!("  读回落盘段失败 {}: {e}", jf.display()),
+                        }
+                    }
+                    // 兜底：旧版本留下的缓存可能没做过严格校验，读回来再挡一次（已过滤的重复过滤无副作用）
+                    if opts.strict && !ents.is_empty() {
+                        let (id_drop, ph_drop) = filter_strict_ents(&mut ents, opts.phone_segments);
+                        if id_drop > 0 {
+                            prog.id_drop.fetch_add(id_drop, Ordering::Relaxed);
+                        }
+                        if ph_drop > 0 {
+                            prog.phone_drop.fetch_add(ph_drop, Ordering::Relaxed);
                         }
                     }
                     absorb_chunk(ents)?;

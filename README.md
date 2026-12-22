@@ -1479,8 +1479,15 @@ one — a single corrupted value becomes a hub that merges hundreds of unrelated
 - a numeric cell above 2^53 (≈9.007e15) cannot hold 18 digits exactly any more, so the cell is
   treated as empty instead of being written as a wrong ID. If your spreadsheet stores ID cards in
   numeric format, export it as text / `.sql` / `.txt` to keep them.
-- any other 18-digit value with a bad checksum is kept — real corpora are dirty and dropping it
-  would lose people — but flagged `FLAG_ID_BAD`.
+- `--strict on` is the default: 18-digit values with a bad checksum, 14–22 digit dirty numbers and
+  structurally invalid phones are **dropped during parsing**, never written. The progress line reports
+  how many (`严格校验丢弃：身份证 N 个 …`). Pass `--strict off` to keep everything, flagged `FLAG_ID_BAD`.
+- This area had a bug that let dirty IDs through **at random** (fixed): the per-chunk job cache was
+  written *before* the strict filter ran, and under memory pressure a chunk is "spilled and read back,
+  then merged directly" — the read-back copy skipped validation. The same file on the same machine
+  produced 1643 or 820 distinct IDs depending on the run (820 is the real valid count). The filter now
+  runs before the cache is written, and the spill read-back path re-applies it: eight consecutive runs
+  now all report 820.
 
 ### Which files a directory walk picks up
 
@@ -1552,6 +1559,44 @@ And one thing that looked right on paper but wasn't: **sorting fingerprints befo
 node), which does save a random write per existing entity per batch, but in isolation it is worth
 roughly a rounding error — the earlier "2.3 MB/s" swings were contaminated by a concurrent import on
 the same disk.
+
+### Shape detection per value: from three allocations to none
+
+Nine tenths of a large Oracle dump is system tables (`WWV_FLOW_*`) whose values are `'1'` or
+`'2018-12-05 10:03:32'`. Decompression is not the cost — these dumps expand ~27× under gzip, and pure
+inflate runs at 341 MB/s per core, which already saturates a gigabit link. The cost is that **every
+value goes through shape detection**: one `norm_text` copy, one `compact` copy, one pass of address
+keywords.
+
+None of the changes alter the rules; they only remove work that was never needed:
+
+| change | before | after |
+|---|---|---|
+| normalisation | `norm_text` copied every value | `needs_norm()` first: clean values borrow the input (`Cow::Borrowed`) |
+| `compact` | built for every value | only when "has a digit and length 6–40" (IDs/timestamps/postcodes) |
+| address keywords | 20 × `str::contains` over the whole string | ASCII returns 0 immediately; otherwise one `chars()` pass + bitmask, two-char words via `contains` |
+| multi-phone split | `collect::<Vec<_>>` for every value | only when `, ， 、 ; ； / \|` is present |
+| suffix test | one `last.to_string()` allocation per value | `[char; 10]` + `contains(&char)` |
+| single-token cells | rebuild `cur` char by char, then `detect` | `detect` once when the cell is already one token |
+
+Measured (8 cores / 32 GB, `--threads 4 --precheck off`, same box, same files):
+
+| corpus | before | after |
+|---|---|---|
+| 102 MB Oracle-style dump (2.2 M `INSERT … VALUES ('n')`) | 2.6–2.9 MB/s | **5.2–6.2 MB/s** |
+| 61 MB / 400 k-row CSV (1 ID + 2 phones + 2 addresses + name per row) | 1.6 MB/s | **3.2–3.7 MB/s** |
+
+Field-by-field the two builds agree on the same data: `entities [4232, 399867, 0, 1098, 3, 0] ·
+edges 11 199 307` on both sides.
+
+One edge that must be protected: the "no digit, no phone" fast path in `norm_phone` **cannot look for
+ASCII digits only** — full-width `１３８８００１６５５９` becomes a valid number after `norm_text`, so an
+ASCII-only check silently kills it. The code also accepts `EF BC 90..99` (the UTF-8 bytes of full-width
+０-９) and a unit test guards it.
+
+With this in place, 13 files in parallel went from ~6.5 MB/s to the link limit: the next bottleneck is
+the network, not the code (Wi‑Fi `dd` gives ~11 MB/s single-stream, 12.8 MB/s aggregated over 4). Going
+faster means gigabit/USB3 or a direct NAS link.
 
 ### The cliff: when the database gets bigger than RAM
 

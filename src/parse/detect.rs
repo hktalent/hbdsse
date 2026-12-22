@@ -91,7 +91,8 @@ pub fn detect(raw: &str) -> Verdict {
     // compact 只服务于数字形态（身份证/时间戳/邮编）：先把"有数字 + 长度对得上"判断掉，
     // 没数字的值（姓名、单位名、纯汉字地址）连这一趟都不做。
     let has_digit = t.as_bytes().iter().any(|b| b.is_ascii_digit());
-    let need_c = has_digit && (6..=26).contains(&t.len());
+    // 上界放到 40：`5101 0119 7402 2443 459` 这种带一堆空格的 18 位号也要能被 compact 认出来
+    let need_c = has_digit && (6..=40).contains(&t.len());
     let c_owned;
     let c: &str = if need_c {
         c_owned = compact(t);

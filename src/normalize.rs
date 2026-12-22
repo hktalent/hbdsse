@@ -227,9 +227,13 @@ pub fn date_like8(s: &str) -> bool {
 }
 
 pub fn norm_phone(s: &str) -> Option<(String, bool)> {
-    // 快速拒绝：一个 ASCII 数字都没有，就不可能是号码。
+    // 快速拒绝：一个数字都没有，就不可能是号码。
     // 热路径上大量值是姓名/地址/纯汉字，先花一趟扫描省掉后面的两次分配。
-    if !s.as_bytes().iter().any(|b| b.is_ascii_digit()) {
+    // 注意全角数字（０-９ = EF BC 90..99）过 norm_text 之后会变成号码，不能在这里误杀。
+    let b = s.as_bytes();
+    if !b.iter().any(|x| x.is_ascii_digit())
+        && !b.windows(3).any(|w| w[0] == 0xEF && w[1] == 0xBC && (0x90..=0x99).contains(&w[2]))
+    {
         return None;
     }
     let t = norm_text_cow(s);
