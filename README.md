@@ -1026,6 +1026,34 @@ exceeds 80% of physical RAM, every parsed segment is spilled to disk regardless 
 macOS, once RSS approaches physical memory, malloc fails in `vm_map_enter` and reports the wildly
 misleading `pointer being freed was not allocated` — that is exhaustion, not a double free.
 
+RSS alone is a late alarm, though. What actually runs out first is **headroom** — free physical
+pages plus free swap. The build now samples both every second (`sysctl -n vm.page_free_count
+hw.pagesize vm.swapusage` on macOS, `MemAvailable` + `/proc/swaps` on Linux):
+
+- at start, the budget is clamped to `headroom − 1.2 GB` (never below 512 MB), so a machine that is
+  already busy does not get a budget it cannot honour;
+- while running, a headroom under 1.2 GB spills every parsed segment to disk even if the budget says
+  otherwise, and under 700 MB the merge loop pauses 150 ms and returns free pages to malloc;
+- the progress thread prints one warning (at most every 30 s) with the real numbers instead of
+  dying: `⚠️ 内存余量只剩 2.2 GB（空闲 1.3 GB + swap 888.0 MB）`.
+
+That turns "abort after 48 minutes, everything lost" into "runs slower for a while".
+
+#### When it aborts anyway: the build supervisor
+
+`build` runs the real work in a child process (`PII_GRAPH_BUILD_CHILD=1`) and watches it. If the
+child dies from `SIGABRT` / `SIGBUS` / `SIGSEGV` — the allocator abort above is the usual cause —
+it re-runs the exact same command line up to 6 times with a 3→30 s backoff, and every restart
+resumes from the on-disk state: ingested files are skipped by path hash, job caches and the parse
+checkpoint are reused. Only the unfinished file is re-parsed. `Ctrl-C` and `kill` are not restarted;
+ordinary errors (bad arguments, disk full, source changed between runs) keep their exit code and are
+not retried either.
+
+```
+PII_GRAPH_NO_SUPERVISE=1        turn the supervisor off (one process, no child)
+PII_GRAPH_BUILD_RETRIES=20      allow more attempts
+```
+
 The progress line now shows the real numbers:
 
 ```

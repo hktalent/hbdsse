@@ -3452,6 +3452,30 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         };
         (gb * 1e9) as u64
     };
+    // 预算不能只看「物理内存的几分之一」：机器上还有别的进程（本体 + 浏览器 + 数据库客户端），
+    // macOS 的 swap 也不保证能继续长。真正该看的是「空闲物理页 + 可用 swap」，
+    // 因为 swap 打满之后，一次 8MB 的预读缓冲分配就足以让 vm_map_enter 失败，
+    // 然后 libmalloc 抛一句 "pointer being freed was not allocated" 直接 abort。
+    let headroom0 = crate::sys::headroom_bytes();
+    let mem_limit = if headroom0 > 0 {
+        // 留白取「余量的一半、最多 1.2 GB」：既给进程自己的临时分配（字典扩容、读缓冲、
+        // sqlite/浏览器这类同在跑的进程）留位置，也不至于在余量本来就少时把预算压到没法干活。
+        let reserve = (headroom0 / 2).clamp(512_000_000, 1_200_000_000);
+        let cap = headroom0.saturating_sub(reserve).max(512_000_000);
+        if cap < mem_limit {
+            eprintln!(
+                "  ⚠️  系统余量只有 {}（空闲内存 + 可用 swap），内存预算 {} → {}；\n     \
+                 余量这么低通常是有别的进程占着内存，退出它们或加 swap 能让构建快很多；\n     \
+                 这次不会 abort —— 预算不够时解析好的分段直接落盘，边跑边等内存。",
+                crate::stage::human_bytes(headroom0),
+                crate::stage::human_bytes(mem_limit),
+                crate::stage::human_bytes(cap)
+            );
+        }
+        mem_limit.min(cap)
+    } else {
+        mem_limit
+    };
     // RSS 兜底闸的门槛：物理内存的 80%。macOS 上超过这个数很快就轮到 swap/压缩，
     // 再往上 malloc 就会在 vm_map_enter 上失败并报那句误导人的 "pointer being freed was not allocated"
     let rss_soft_limit: u64 = (crate::sys::ram_gb() * 1e9 * 0.8) as u64;
@@ -3476,6 +3500,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         refs_bytes: AtomicU64,
         /// 进程真实 RSS（打印线程每轮采一次），worker 用它判断要不要强制落盘
         rss_now: AtomicU64,
+        /// 系统余量（空闲物理页 + 可用 swap，打印线程每轮采一次）；0 = 判断不了。
+        /// 比 RSS 更早报警：swap 快满时哪怕账面上还有预算也不能再吃了。
+        headroom: AtomicU64,
         /// 严格校验丢掉的实体数（身份证 / 手机号）
         id_drop: AtomicU64,
         phone_drop: AtomicU64,
@@ -3505,6 +3532,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         chunk_bytes: AtomicU64::new(0),
         refs_bytes: AtomicU64::new(0),
         rss_now: AtomicU64::new(0),
+        headroom: AtomicU64::new(headroom0),
         id_drop: AtomicU64::new(0),
         phone_drop: AtomicU64::new(0),
         phase: AtomicUsize::new(0),
@@ -3534,13 +3562,33 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         let p = prog_for_thread;
         let t0 = std::time::Instant::now();
         let mut tick = 0u64;
+        let mut low_at = 0u64;      // 上次「内存余量不足」提示的 tick，避免刷屏
         loop {
             std::thread::sleep(std::time::Duration::from_millis(1000));
             if p.stop.load(Ordering::SeqCst) {
                 return;
             }
             tick += 1;
+            let (free_ram, swap_free) = crate::sys::headroom_detail();
+            let headroom = free_ram.saturating_add(swap_free);
+            if headroom > 0 {
+                p.headroom.store(headroom, Ordering::Relaxed);
+            }
             if tick % 5 == 0 {
+                crate::sys::relieve_malloc_pressure();
+            }
+            // 低位报警：swap 快满时 libmalloc 会以 "pointer being freed was not allocated" abort，
+            // 那句报错是内存吃穿，不是双重释放。这里提前把空闲页还给系统并提示一次（30 秒最多一次）。
+            if headroom > 0 && headroom < 1_000_000_000 {
+                if low_at == 0 || tick - low_at >= 30 {
+                    low_at = tick;
+                    eprintln!(
+                        "  ⚠️  内存余量只剩 {}（空闲 {} + swap {}）：已强制落盘并降速，避免 malloc abort",
+                        crate::stage::human_bytes(headroom),
+                        crate::stage::human_bytes(free_ram),
+                        crate::stage::human_bytes(swap_free)
+                    );
+                }
                 crate::sys::relieve_malloc_pressure();
             }
             let b = p.bytes_done.load(Ordering::Relaxed);
@@ -4073,7 +4121,12 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                 } else {
                     // 第二道闸：预算只覆盖了队列/排序缓冲/refs 三块，字典和 cnt 数组还在长。
                     // RSS 真的逼近物理内存时，不管账面上还有多少余量，一律先落盘。
-                    let rss_hot = prog_ref.rss_now.load(Ordering::Relaxed) > rss_soft_limit;
+                    // 另外看系统余量（空闲页 + swap）：它比 RSS 更早报警 ——
+                    // swap 一满，下一次 malloc 就会失败成那句 "pointer being freed was not allocated"。
+                    let headroom_now = prog_ref.headroom.load(Ordering::Relaxed);
+                    let headroom_hot = headroom_now > 0 && headroom_now < 1_200_000_000;
+                    let rss_hot =
+                        prog_ref.rss_now.load(Ordering::Relaxed) > rss_soft_limit || headroom_hot;
                     if bytes > 0 && (rss_hot || !mem_gate_ref.try_hold(bytes)) {
                         // 断点文件已经存在（回放段/已经缓存过）就不用再写一遍
                         let ok = fs::metadata(&jf).is_ok() || write_job(&jf, &ents, rows).is_ok();
@@ -4344,7 +4397,19 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let mut post_n = 0u32;
     let mut prev_rec: u32 = 0;
 
+    let mut merge_tick = 0u64;
     loop {
+        // 归并阶段的内存是「字典 + cnt/ck 数组」在长，账面预算管不到。
+        // 系统余量见底时先睡一下、让 malloc 把空闲页还给系统，再继续；
+        // 否则下一步就是 vm_map_enter 失败 + malloc abort（报错信息会误导成双重释放）。
+        merge_tick += 1;
+        if merge_tick % 100_000 == 0 {
+            let h = prog.headroom.load(Ordering::Relaxed);
+            if h > 0 && h < 700_000_000 {
+                crate::sys::relieve_malloc_pressure();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
         let Some(Reverse(it)) = heap.pop() else { break };
         if it.kind != cur_kind || it.key != cur_key {
             if post_n > 0 {

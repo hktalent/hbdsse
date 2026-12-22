@@ -941,6 +941,32 @@ v1 的 `ingest` 是每文件断点 + `--reset` 删库；v2 的 `build` 不一样
 解析好的分段一律先落盘。macOS 上 RSS 逼近物理内存后，malloc 会在 `vm_map_enter` 上失败，
 然后报一句非常误导人的 `pointer being freed was not allocated`——那不是双重释放，是内存吃穿。
 
+只看 RSS 其实报得太晚。先耗尽的是**余量**——空闲物理页 + 可用 swap。构建过程现在每秒采一次
+（macOS 用 `sysctl -n vm.page_free_count hw.pagesize vm.swapusage`，Linux 读 `MemAvailable`
+和 `/proc/swaps`）：
+
+- 开始时按 `余量 − 1.2 GB` 收紧预算（最低 512 MB），机器本来就很忙时不会拿到一个兑现不了的预算；
+- 运行中余量低于 1.2 GB：不管账面预算还剩多少，解析好的分段一律先落盘；低于 700 MB 时
+  归并主循环每 10 万条插一次 150 ms 的停顿，并把空闲页还给 malloc；
+- 打印线程最多每 30 秒提示一次，而不是直接死掉：
+  `⚠️ 内存余量只剩 2.2 GB（空闲 1.3 GB + swap 888.0 MB）`。
+
+效果就是把「跑了 48 分钟直接 abort、全部作废」变成「这一阵子慢一点」。
+
+#### 还是 abort 了：构建看门狗
+
+`build` 现在把真正的活放在子进程里（`PII_GRAPH_BUILD_CHILD=1`）并盯着它。子进程被
+`SIGABRT` / `SIGBUS` / `SIGSEGV` 打死（最常见的就是上面那个分配器 abort），就把**同一条命令行**
+再拉起来，最多 6 次、间隔 3→30 秒；每次重启都从盘上的状态续：
+已入库文件按路径哈希跳过、job 缓存和解析检查点直接复用，只重做没做完的那个文件。
+`Ctrl-C` 和 `kill` 不会被自动重启；普通报错（参数错、磁盘满、两次构建之间源文件变了）
+也不重试，退出码原样透传。
+
+```
+PII_GRAPH_NO_SUPERVISE=1        关掉看门狗（单进程，不再起子进程）
+PII_GRAPH_BUILD_RETRIES=20      允许多试几次
+```
+
 进度行现在直接把真实占用摆出来：
 
 ```

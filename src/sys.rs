@@ -70,6 +70,84 @@ pub fn ram_bytes() -> u64 {
     }
 }
 
+/// 「还能安全再吃多少内存」= 空闲物理页 + 可用 swap（字节）。0 = 判断不了。
+///
+/// 这个数比 RSS 更贴近真实的危险线：macOS 上 swap 一旦被占满，下一次 `vm_map_enter`
+/// 就会失败，而 libmalloc 会把它报成
+/// `malloc: *** error for object 0x…: pointer being freed was not allocated` 然后 abort。
+/// 那句话是**内存吃穿**，不是双重释放 —— 所以构建过程要盯着这个余量，而不是只盯自己的 RSS。
+pub fn headroom_bytes() -> u64 {
+    let (free_ram, swap_free) = headroom_detail();
+    free_ram.saturating_add(swap_free)
+}
+
+/// (空闲物理内存, 可用 swap)，字节；拿不到的项为 0。
+#[cfg(target_os = "macos")]
+pub fn headroom_detail() -> (u64, u64) {
+    // 一次 sysctl 拿三样，别为两次读开两个子进程（进度线程每秒调一次）
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "vm.page_free_count", "hw.pagesize", "vm.swapusage"])
+        .output();
+    let Ok(o) = out else { return (0, 0) };
+    let s = String::from_utf8_lossy(&o.stdout);
+    let mut it = s.lines();
+    let pages: u64 = it.next().unwrap_or("").trim().parse().unwrap_or(0);
+    let psize: u64 = it.next().unwrap_or("").trim().parse().unwrap_or(4096);
+    let swap = parse_swap_free(it.next().unwrap_or(""));
+    (pages.saturating_mul(psize), swap)
+}
+
+#[cfg(target_os = "linux")]
+pub fn headroom_detail() -> (u64, u64) {
+    let mut avail = 0u64;
+    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    * 1024;
+            }
+        }
+    }
+    let mut swap_free = 0u64;
+    if let Ok(s) = std::fs::read_to_string("/proc/swaps") {
+        for line in s.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() >= 4 {
+                swap_free += f[3].parse::<u64>().unwrap_or(0) * 1024;
+            }
+        }
+    }
+    (avail, swap_free)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn headroom_detail() -> (u64, u64) {
+    (0, 0)
+}
+
+/// 解析 `sysctl -n vm.swapusage` 里的 `free = 888.00M`。
+/// 输出长这样：`total = 13312.00M  used = 12424.00M  free = 888.00M  (encrypted)`
+fn parse_swap_free(s: &str) -> u64 {
+    let Some(i) = s.find("free") else { return 0 };
+    let rest = s[i + 4..].trim_start_matches([' ', '=']);
+    let num: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let v: f64 = num.parse().unwrap_or(0.0);
+    let unit = rest[num.len()..].trim_start().chars().next().unwrap_or('M');
+    let mul = match unit {
+        'G' | 'g' => 1e9,
+        'K' | 'k' => 1e3,
+        _ => 1e6,
+    };
+    (v * mul) as u64
+}
+
 /// 物理内存 GB（浮点，便于打印）；拿不到时按 8 GB 保守估计。
 pub fn ram_gb() -> f64 {
     let b = ram_bytes();
@@ -101,6 +179,15 @@ mod tests {
         let mut big = [0u8; 8];
         assert!(pread_exact(&f, &mut big, 12).is_err(), "越过文件尾必须报短读");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn swap_free_is_parsed() {
+        // 真实输出：total = 13312.00M  used = 12424.00M  free = 888.00M  (encrypted)
+        let s = "total = 13312.00M  used = 12424.00M  free = 888.00M  (encrypted)";
+        assert_eq!(parse_swap_free(s), 888_000_000);
+        assert_eq!(parse_swap_free("total = 2.00G  used = 1.00G  free = 1.00G"), 1_000_000_000);
+        assert_eq!(parse_swap_free("没有这个字段"), 0);
     }
 }
 

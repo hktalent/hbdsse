@@ -472,6 +472,91 @@ enum UserCmd {
     },
 }
 
+/// 构建可能连跑几小时。macOS 的 libmalloc 在系统内存 / swap 见底时会把 `vm_map_enter`
+/// 失败报成 `malloc: *** error for object …: pointer being freed was not allocated`
+/// 然后 SIGABRT —— 那句话是**内存吃穿**，不是双重释放，也不是数据问题，但整轮进度当场作废。
+///
+/// 而构建本身是可断点续跑的：已入库的文件按路径判重、job 缓存、解析检查点都在盘上。
+/// 所以在外面套一层「父进程看门」：子进程被信号打死就把同一条命令再拉起来，
+/// 只补没做完的部分。正常报错退出（参数错、磁盘满、源文件变了）不重试，原样透传。
+/// 关掉：`PII_GRAPH_NO_SUPERVISE=1`；多试几次：`PII_GRAPH_BUILD_RETRIES=12`。
+/// 子进程的退出方式属于「跑着跑着自己死了」还是「正常结束/被用户停掉」。
+/// 6=SIGABRT 7=SIGEMT 10=SIGBUS 11=SIGSEGV 都是值得自动续跑的猝死；
+/// Ctrl-C（2）和 kill（15）是用户主动停的，不能自作主张再拉起来。
+fn is_crash(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    let sig: Option<i32> = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let sig: Option<i32> = None;
+    match sig {
+        Some(s) if matches!(s, 6 | 7 | 10 | 11) => Some(s),
+        _ => None,
+    }
+}
+
+fn supervise_build_if_needed() -> anyhow::Result<()> {
+    const ENV_CHILD: &str = "PII_GRAPH_BUILD_CHILD";
+    if std::env::var_os(ENV_CHILD).is_some() {
+        return Ok(());          // 这就是被拉起来的那个子进程，干真正的活
+    }
+    let off = std::env::var("PII_GRAPH_NO_SUPERVISE")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false);
+    if off {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let max: u32 = std::env::var("PII_GRAPH_BUILD_RETRIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6)
+        .clamp(1, 50);
+
+    for attempt in 1..=max {
+        let status = std::process::Command::new(&exe)
+            .args(&args)
+            .env(ENV_CHILD, "1")
+            .status()?;
+        if status.success() {
+            std::process::exit(0);
+        }
+        let Some(sig) = is_crash(&status) else {
+            // 普通报错（参数错、磁盘满、源文件变了）原样透传；被用户 Ctrl-C / kill 的按 130
+            #[cfg(unix)]
+            let code = {
+                use std::os::unix::process::ExitStatusExt;
+                status.code().unwrap_or(if status.signal().is_some() { 130 } else { 1 })
+            };
+            #[cfg(not(unix))]
+            let code = status.code().unwrap_or(1);
+            std::process::exit(code);
+        };
+        if attempt == max {
+            eprintln!(
+                "\n✗ 构建子进程连续 {} 次异常终止（信号 {}）。已完成的部分都在盘上，\n  \
+                 直接重跑同一条命令就会从断点继续；也可以 `PII_GRAPH_BUILD_RETRIES=20` 让它多试几次。",
+                max, sig
+            );
+            std::process::exit(134);
+        }
+        let backoff = std::time::Duration::from_secs((3u64 * attempt as u64).min(30));
+        eprintln!(
+            "\n⚠️  构建子进程异常终止（信号 {}）：多半是系统内存 / swap 见底导致的 malloc abort，\n   \
+             不是数据问题。已完成的文件与断点都在盘上，{} 秒后自动续跑（第 {}/{} 次）…",
+            sig,
+            backoff.as_secs(),
+            attempt + 1,
+            max
+        );
+        std::thread::sleep(backoff);
+    }
+    Ok(())
+}
+
 /// 目录里有 CURRENT 就是 build 产出的段库。忘加 --seg 时以前的代码会静默打开
 /// 一个空的 redb 库，Web 上表现为"查什么都是空的"——所以这里按目录自动识别。
 /// 一次 build 的结果摘要（单段 / 分批都走这里）
@@ -845,6 +930,8 @@ fn main() -> Result<()> {
             redo,
             part_bytes,
         } => {
+            // 看门狗放在最前面：真正的构建跑在子进程里，被信号打死能自动从断点续
+            supervise_build_if_needed()?;
             // 并发闸门：普通 build 共享锁（多个不同 input 可同时跑），--reset 独占锁
             // （等所有普通 build 结束后再清库，期间阻止其它 build 进入）。
             std::fs::create_dir_all(&db)?;
@@ -1751,4 +1838,60 @@ fn walk_files(dir: &std::path::Path, out: &mut Vec<(PathBuf, u64)>) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod supervisor_tests {
+    use super::is_crash;
+
+    /// 直接构造「被信号打死」的退出状态（wait status 低 7 位即信号号）。
+    /// 不 spawn 真进程再 kill：macOS 的 /bin/sleep 会忽略 ABRT/INT/TERM，
+    /// 那样测到的是 sleep 的脾气，不是 is_crash 的逻辑。
+    #[cfg(unix)]
+    fn killed_with(sig: i32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(sig)
+    }
+
+    /// 被 SIGABRT（就是 macOS 上那个 malloc abort）/ SIGBUS / SIGSEGV 打死必须判成「猝死」并续跑。
+    #[cfg(unix)]
+    #[test]
+    fn abort_bus_segv_count_as_crash() {
+        assert_eq!(is_crash(&killed_with(6)), Some(6));
+        assert_eq!(is_crash(&killed_with(10)), Some(10));
+        assert_eq!(is_crash(&killed_with(11)), Some(11));
+    }
+
+    /// 用户 Ctrl-C / kill 不能被当成崩溃自动重启。
+    #[cfg(unix)]
+    #[test]
+    fn int_and_term_are_not_crash() {
+        assert_eq!(is_crash(&killed_with(2)), None);
+        assert_eq!(is_crash(&killed_with(15)), None);
+    }
+
+    /// 普通报错（参数错、磁盘满）不能重试，退出码要原样透传。
+    #[test]
+    fn plain_error_is_not_crash() {
+        let st = std::process::Command::new("/bin/sh").arg("-c").arg("exit 3").status().unwrap();
+        assert_eq!(is_crash(&st), None);
+        assert_eq!(st.code(), Some(3));
+    }
+
+    /// 正常退出不是崩溃。
+    #[test]
+    fn success_is_not_crash() {
+        let st = std::process::Command::new("/bin/sh").arg("-c").arg("exit 0").status().unwrap();
+        assert!(st.success());
+        assert_eq!(is_crash(&st), None);
+    }
+
+    /// 带子进程标记时看门狗必须直接放行，否则自己拉自己会无限递归。
+    #[test]
+    fn child_marker_bypasses_supervisor() {
+        std::env::set_var("PII_GRAPH_BUILD_CHILD", "1");
+        let r = super::supervise_build_if_needed();
+        std::env::remove_var("PII_GRAPH_BUILD_CHILD");
+        assert!(r.is_ok());
+    }
 }
