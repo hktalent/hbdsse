@@ -165,8 +165,9 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
     // 门牌号全丢。这里直接按地址收，数字一个不动。
     // 兜底两条：形态判定（含数字+关键词）或关键词计数 ≥2（省/市/区/街/号/栋/单元…）。
     // 只要像地址，就走 norm_addr —— 绝不让 norm_name 把门牌号吃掉。
-    let addr_in_name_col =
-        delimited::looks_like_addr(raw) || crate::normalize::addr_kw_count(raw) >= 2;
+    // 关键词计数只算一次（下面 231 行还要用），别一个值扫三遍
+    let kw = crate::normalize::addr_kw_count(raw);
+    let addr_in_name_col = delimited::looks_like_addr(raw) || kw >= 2;
 
     // 列错位是常态：先看值自己长什么样，强形态直接覆盖列的判断。
     // 例：身份证列里放的是手机号、姓名列里放的是地址、地址列里塞了两个人的门牌。
@@ -228,7 +229,7 @@ pub fn field_to_entities(field: Field, raw: &str, out: &mut Vec<Entity>) {
 
     // 强地址：关键词 ≥3 且够长，任何列都必须按地址收。
     // 否则列投票把地址判成电话列时，norm_phone 会把「…11栋1单元401室」抽成 111401 假座机。
-    if raw.chars().count() >= 10 && crate::normalize::addr_kw_count(raw) >= 3 {
+    if kw >= 3 && raw.chars().count() >= 10 {
         if let Some(a) = norm_addr(raw) {
             let flags = if field == Field::Agent { FLAG_AGENT } else { 0 };
             out.push(Entity::new(Kind::Address, a, raw.to_string(), flags));

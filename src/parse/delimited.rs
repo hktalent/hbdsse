@@ -287,10 +287,20 @@ fn looks_like_phone(v: &str) -> bool {
 }
 
 fn addr_kw(v: &str) -> usize {
-    ["省", "市", "区", "县", "路", "街", "巷", "号", "小区", "苑", "栋", "幢", "单元", "室", "村", "镇", "乡", "大道", "花园", "公寓", "大厦", "号楼"]
-        .iter()
-        .filter(|k| v.contains(*k))
-        .count()
+    // 纯 ASCII 不含任何中文关键词，先一刀切掉（热路径上是绝大多数值）
+    if v.is_ascii() {
+        return 0;
+    }
+    const SINGLE: [char; 15] =
+        ['省', '市', '区', '县', '路', '街', '巷', '号', '苑', '栋', '幢', '室', '村', '镇', '乡'];
+    const MULTI: [&str; 7] = ["小区", "单元", "大道", "花园", "公寓", "大厦", "号楼"];
+    let mut mask = 0u32;
+    for ch in v.chars() {
+        if let Some(i) = SINGLE.iter().position(|c| *c == ch) {
+            mask |= 1 << i;
+        }
+    }
+    mask.count_ones() as usize + MULTI.iter().filter(|k| v.contains(*k)).count()
 }
 
 fn cjk_count(v: &str) -> usize {
@@ -302,6 +312,10 @@ fn cjk_count(v: &str) -> usize {
 /// （成都市青羊区示例路12号3栋2单元501号 会变成 成都市青羊区示例路号栋单元号）。
 /// 现在：≥2 个关键词，或「1 个关键词 + 足够长」，或「带数字 + 地址关键词」都算地址。
 pub(crate) fn looks_like_addr(v: &str) -> bool {
+    // 纯 ASCII 不可能有地址关键词，直接否（省掉三次全串扫描）
+    if v.is_ascii() {
+        return false;
+    }
     let kw = addr_kw(v);
     let cjk = cjk_count(v);
     if kw >= 2 {

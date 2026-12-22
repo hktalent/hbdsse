@@ -76,11 +76,29 @@ fn all_digits(s: &str) -> bool {
 
 /// 核心：认形态。
 pub fn detect(raw: &str) -> Verdict {
-    let t = norm_text(raw);
+    // 热路径：绝大多数值本来就规矩（纯 ASCII、无全角、无多余空白），
+    // 这时不复制字符串，直接用原串，省掉每个值一次 String 分配。
+    let owned;
+    let t: &str = if needs_norm(raw) {
+        owned = norm_text(raw);
+        &owned
+    } else {
+        raw
+    };
     if t.is_empty() {
         return Verdict::NONE;
     }
-    let c = compact(&t);
+    // compact 只服务于数字形态（身份证/时间戳/邮编）：先把"有数字 + 长度对得上"判断掉，
+    // 没数字的值（姓名、单位名、纯汉字地址）连这一趟都不做。
+    let has_digit = t.as_bytes().iter().any(|b| b.is_ascii_digit());
+    let need_c = has_digit && (6..=26).contains(&t.len());
+    let c_owned;
+    let c: &str = if need_c {
+        c_owned = compact(t);
+        &c_owned
+    } else {
+        ""
+    };
 
     // ---- 身份证：18 位（17 数字 + 校验位），校验位合法是铁证
     if c.len() == 18 && c[..17].bytes().all(|b| b.is_ascii_digit()) {
@@ -107,7 +125,7 @@ pub fn detect(raw: &str) -> Verdict {
     }
 
     // ---- 15 位老身份证：6 位地区 + 6 位生日 + 3 位顺序码，生日必须真实
-    if c.len() == 15 && all_digits(&c) {
+    if c.len() == 15 && all_digits(c) {
         let mut full = String::with_capacity(18);
         full.push_str(&c[0..6]);
         full.push_str("19");
@@ -122,27 +140,27 @@ pub fn detect(raw: &str) -> Verdict {
     }
 
     // ---- 14/12 位时间戳：绝不可能是身份证
-    if all_digits(&c) && looks_like_timestamp(&c) {
+    if all_digits(c) && looks_like_timestamp(c) {
         return Verdict::junk();
     }
 
     // ---- 手机号：11 位、1[3-9] 开头。
     // 先交给 norm_phone：它是按"数字流"判的，空格、横线、括号、+86 前缀都只是排版，
     // 「139 8001 6559」「+86 139-8001-6559」「（139）8001 6559」都要认成同一个号。
-    if let Some((_, true)) = crate::normalize::norm_phone(&t) {
+    if let Some((_, true)) = norm_phone(t) {
         return Verdict::of(Kind::Phone, 95);
     }
 
     // ---- 一格塞了多个电话（13900001655/028-86660000、139…,028-…）：
     // 只要拆开后每段都是电话，这格就是电话列，别让它掉进身份证的"14–22 位宽松"分支。
-    {
+    if t.contains([',', '，', '、', ';', '；', '/', '|']) {
         let parts: Vec<&str> = t
             .split(|c: char| matches!(c, ',' | '，' | '、' | ';' | '；' | '/' | '|'))
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .collect();
         if parts.len() > 1
-            && parts.iter().all(|p| crate::normalize::norm_phone(p).is_some())
+            && parts.iter().all(|p| norm_phone(p).is_some())
         {
             return Verdict::of(Kind::Phone, 92);
         }
@@ -150,9 +168,9 @@ pub fn detect(raw: &str) -> Verdict {
 
     // ---- 座机：区号 010 / 02x / 0[3-9]xx + 7/8 位号码，可带 - 或空格
     // 「0 开头的 10~12 位」不再一律算电话：0100002961 这种单位编码会造出假座机节点
-    let sep_only = t
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '(' | ')' | '+'));
+    let sep_only = has_digit
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '(' | ')' | '+'));
     if sep_only {
         let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
         if (10..=12).contains(&digits.len()) && crate::normalize::landline_ok(&digits) {
@@ -160,8 +178,7 @@ pub fn detect(raw: &str) -> Verdict {
         }
     }
 
-    let kw = addr_kw_count(&t);
-    let has_digit = t.bytes().any(|b| b.is_ascii_digit());
+    let kw = addr_kw_count(t);
     let cjk_n = t.chars().filter(|c| is_cjk(*c)).count();
     let names_like = cjk_n >= 2 && kw == 0 && !has_digit;
 
@@ -186,9 +203,9 @@ pub fn detect(raw: &str) -> Verdict {
     // ---- 单个行政区划（成都市 / 青羊区 / 双流县 / 龙泉驿区）：带后缀又没有数字，
     // 以前会掉进姓名分支，把「成都市」记成一个人
     if cjk_n >= 2 && cjk_n <= 8 && !has_digit {
-        const SUF: [&str; 10] = ["省", "市", "区", "县", "州", "镇", "乡", "街", "路", "道"];
+        const SUF: [char; 10] = ['省', '市', '区', '县', '州', '镇', '乡', '街', '路', '道'];
         if let Some(last) = t.chars().last() {
-            if SUF.contains(&last.to_string().as_str()) {
+            if SUF.contains(&last) {
                 // 82 分是为了越过 field_to_entities 的"强形态覆盖列"门槛（>=80）：
                 // 姓名列里放的「成都市」必须被纠成地址，而不是记成一个人
                 return Verdict::of(Kind::Address, 82);
@@ -227,6 +244,25 @@ pub fn scan_text(raw: &str) -> Vec<(Kind, String)> {
             out.push((e.kind, e.key));
         }
     }
+    // 快路径：整格就是一个 token（无空格、无标点，导出的系统表值基本都是这种）。
+    // 这时不必再逐字符重建一遍字符串、也不必跑标签拆分：detect 一次就是全部结论。
+    if t
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || is_cjk(c) || c == '·' || c == '-')
+    {
+        let v = detect(&t);
+        if let Some(k) = v.kind {
+            if v.conf >= 70 {
+                let mut tmp = Vec::new();
+                crate::parse::field_to_entities(field_of(k), &t, &mut tmp);
+                for e in tmp {
+                    out.push((e.kind, e.key));
+                }
+            }
+        }
+        return out;
+    }
+
     // 2) 裸形态：按非字母数字（保留汉字）切开逐个试
     let mut cur = String::new();
     let mut flush = |cur: &mut String, out: &mut Vec<(Kind, String)>| {

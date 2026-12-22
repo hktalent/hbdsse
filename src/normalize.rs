@@ -24,6 +24,63 @@ pub fn norm_text(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// 这个串过 `norm_text` 之后会不会变？不会变就別分配 —— 热路径上每个值都要问一次。
+///
+/// `norm_text` 只干三件事：全角转半角、制表/换行转空格、归并空白 + trim。
+/// 纯 ASCII 且无连续空格、无控制字符、无首尾空白时它返回的就是原串。
+#[inline]
+pub fn needs_norm(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    if b[0] == b' ' || b[b.len() - 1] == b' ' {
+        return true;
+    }
+    let mut prev_space = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b' ' {
+            if prev_space {
+                return true;
+            }
+            prev_space = true;
+            i += 1;
+            continue;
+        }
+        prev_space = false;
+        if c == b'\t' || c == b'\r' || c == b'\n' {
+            return true;
+        }
+        if c < 0x80 {
+            i += 1;
+            continue;
+        }
+        // 多字节：只有全角区（U+FF01..=U+FF5E）和全角空格（U+3000）会被改写
+        let rest = &s[i..];
+        let ch = match rest.chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        if matches!(ch, '\u{FF01}'..='\u{FF5E}' | '\u{3000}') {
+            return true;
+        }
+        i += ch.len_utf8();
+    }
+    false
+}
+
+/// 需要规范化就规范化，不需要就直接借原串（省掉一次 String 分配）。
+#[inline]
+pub fn norm_text_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if needs_norm(s) {
+        std::borrow::Cow::Owned(norm_text(s))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 pub fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2FA1F)
 }
@@ -170,8 +227,14 @@ pub fn date_like8(s: &str) -> bool {
 }
 
 pub fn norm_phone(s: &str) -> Option<(String, bool)> {
-    let t = norm_text(s);
-    if numeric_artifact(&t) {
+    // 快速拒绝：一个 ASCII 数字都没有，就不可能是号码。
+    // 热路径上大量值是姓名/地址/纯汉字，先花一趟扫描省掉后面的两次分配。
+    if !s.as_bytes().iter().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let t = norm_text_cow(s);
+    let t = t.as_ref();
+    if numeric_artifact(t) {
         return None; // 1.38E10 之类，原号已经不可恢复
     }
     let mut digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -463,11 +526,37 @@ pub fn norm_addr(s: &str) -> Option<String> {
 /// 地址关键词计数：用来判断"这串东西是地址，不是人名"。
 /// 「号/栋/单元/室」这类词只要出现两个以上，就绝不可能是一个人名。
 pub fn addr_kw_count(s: &str) -> usize {
-    const KW: [&str; 20] = [
-        "省", "市", "区", "县", "镇", "乡", "街道", "街", "路", "巷", "弄", "村", "组", "队",
-        "号", "栋", "幢", "单元", "楼", "室",
+    // 纯 ASCII 不可能含中文地址关键词（导出的系统表里绝大多数值是 '1'、'2018-12-05'）。
+    // 一趟 is_ascii 就能把这批值挡在 20 次子串搜索之外。
+    if s.is_ascii() {
+        return 0;
+    }
+    // 单趟扫字符，命中就打一位；最后 popcount + 两个双字词。
+    // 和原来「20 次 str::contains」等价：`街`/`街道`、`单元` 依旧各算一个关键词。
+    const SINGLE: [char; 18] = [
+        '省', '市', '区', '县', '镇', '乡', '街', '路', '巷', '弄', '村', '组', '队', '号',
+        '栋', '幢', '楼', '室',
     ];
-    KW.iter().filter(|k| s.contains(*k)).count()
+    let mut mask = 0u32;
+    for ch in s.chars() {
+        if !crate::normalize::is_cjk(ch) {
+            continue;
+        }
+        if let Some(i) = SINGLE.iter().position(|c| *c == ch) {
+            mask |= 1 << i;
+            if mask.count_ones() as usize == SINGLE.len() {
+                break; // 已经全中，不用再扫
+            }
+        }
+    }
+    let mut n = mask.count_ones() as usize;
+    if s.contains("街道") {
+        n += 1;
+    }
+    if s.contains("单元") {
+        n += 1;
+    }
+    n
 }
 
 /// 拆分一格里放的多条地址。
