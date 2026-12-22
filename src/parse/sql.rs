@@ -2,6 +2,7 @@
 //!
 //! 只处理 INSERT/REPLACE，其它语句（SET/LOCK/COMMENT）直接跳过。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::{field_to_entities, map_header, Field};
@@ -80,6 +81,24 @@ impl SqlSplitter {
         self.buf.len()
     }
 
+    /// 取出当前语句并释放超大容量缓冲：
+    /// 某条超大 INSERT 把 buf 撑大后，clear() 不会还内存；8 个文件并行时
+    /// 这些残留大块会把 RSS 顶到数 GB，遇到系统内存紧张就会 malloc abort。
+    fn take_buf(&mut self) -> String {
+        let keep = 1 << 20;
+        if self.buf.capacity() > (4 << 20) {
+            let buf = std::mem::replace(&mut self.buf, Vec::with_capacity(keep));
+            match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(e) => decode_bytes(e.as_bytes()),
+            }
+        } else {
+            let s = decode_bytes(&self.buf);
+            self.buf.clear();
+            s
+        }
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         let mut out = Vec::new();
         let mut start = 0usize;
@@ -98,8 +117,7 @@ impl SqlSplitter {
                 b'\'' => self.in_str = true,
                 b';' => {
                     self.buf.extend_from_slice(&chunk[start..=i]);
-                    out.push(decode_bytes(&self.buf));
-                    self.buf.clear();
+                    out.push(self.take_buf());
                     start = i + 1;
                 }
                 _ => {}
@@ -113,10 +131,9 @@ impl SqlSplitter {
 
     pub fn finish(&mut self) -> Option<String> {
         if self.buf.iter().any(|b| !b.is_ascii_whitespace()) {
-            let s = decode_bytes(&self.buf);
-            self.buf.clear();
-            Some(s)
+            Some(self.take_buf())
         } else {
+            self.buf.clear();
             None
         }
     }
@@ -319,7 +336,7 @@ impl SqlParser {
                         for (i, f) in existing.iter().enumerate() {
                             if matches!(*f, Field::Unknown | Field::Ignore) {
                                 if let Some(v) = row.get(i) {
-                                    let got = crate::parse::delimited::sniff_single_value(v);
+                                    let got = crate::parse::delimited::sniff_single_value(v.as_ref());
                                     if !matches!(got, Field::Unknown | Field::Ignore) {
                                         upgrades.push((i, got));
                                     }
@@ -355,7 +372,7 @@ impl SqlParser {
                 for (i, f) in mapping.iter_mut().enumerate() {
                     if matches!(*f, Field::Unknown | Field::Ignore) {
                         if let Some(v) = tuples[0].get(i) {
-                            let got = crate::parse::delimited::sniff_single_value(v);
+                            let got = crate::parse::delimited::sniff_single_value(v.as_ref());
                             if !matches!(got, Field::Unknown | Field::Ignore) {
                                 *f = got;
                                 changed = true;
@@ -367,7 +384,11 @@ impl SqlParser {
                     self.table_cols.insert(table.to_string(), mapping.clone());
                 }
             } else {
-                let sample: Vec<Vec<String>> = tuples.iter().take(200).cloned().collect();
+                let sample: Vec<Vec<String>> = tuples
+                    .iter()
+                    .take(200)
+                    .map(|t| t.iter().map(|v| v.as_ref().to_string()).collect())
+                    .collect();
                 // 真实 dump 的表头常是 AAC001/AAC002 这类内部列名，建表语句能给出的列映射
                 // 可能全是 Unknown；此时不能直接放弃，要像分隔文本一样按值多数投票补齐未知列。
                 // 列数对不上（INSERT 少写了列）时才整体改用投票结果，避免把值投到错误列上。
@@ -402,7 +423,7 @@ impl SqlParser {
     }
 }
 
-fn rows_from_tuples(tuples: Vec<Vec<String>>, mapping: &[Field]) -> Vec<RawRow> {
+fn rows_from_tuples(tuples: Vec<Vec<Cow<'_, str>>>, mapping: &[Field]) -> Vec<RawRow> {
     let mut out = Vec::with_capacity(tuples.len());
     for t in tuples {
         let mut ents = Vec::with_capacity(t.len());
@@ -411,7 +432,7 @@ fn rows_from_tuples(tuples: Vec<Vec<String>>, mapping: &[Field]) -> Vec<RawRow> 
             if f == Field::Unknown {
                 continue;
             }
-            field_to_entities(f, v, &mut ents);
+            field_to_entities(f, v.as_ref(), &mut ents);
         }
         if ents.len() >= 2 {
             out.push(RawRow { ents, src: 0, line: 0 });
@@ -539,20 +560,60 @@ fn utf8_char_len(b: u8) -> usize {
 
 /// 从 VALUES 之后提取所有 (..) 元组。
 /// 按字节扫描（UTF-8 多字节只整体拷贝），避免 100GB 级 SQL 在 chars() 逐字符解码上的开销。
-fn extract_tuples(s: &str) -> Vec<Vec<String>> {
+///
+/// 普通未转义的值直接借用原语句切片（Cow::Borrowed），不再给每个字段分配 String；
+/// 只有带转义、函数表达式等改写过的值才落到 Cow::Owned。
+/// 大 dump 上每条记录能少掉十几个小分配，显著压低内存占用与 malloc 碎片。
+fn extract_tuples<'a>(s: &'a str) -> Vec<Vec<Cow<'a, str>>> {
     let b = s.as_bytes();
-    let mut rows = Vec::new();
-    let mut cur: Option<Vec<String>> = None;
+    let mut rows: Vec<Vec<Cow<'a, str>>> = Vec::new();
+    let mut cur: Option<Vec<Cow<'a, str>>> = None;
     let mut val: Vec<u8> = Vec::with_capacity(64);
+    let mut val_start = 0usize;
+    let mut val_end = 0usize;
+    let mut simple = true;
     let mut in_str = false;
     let mut esc = false;
     let mut depth = 0usize; // 元组内嵌括号深度（to_date(...)、函数调用、表达式）
     let mut i = 0usize;
-    let finish = |val: &mut Vec<u8>| -> String {
-        let out = std::str::from_utf8(val).unwrap_or("").trim().to_string();
-        val.clear();
-        out
-    };
+
+    macro_rules! raw_push {
+        ($idx:expr, $byte:expr) => {{
+            let idx: usize = $idx;
+            if val.is_empty() {
+                val_start = idx;
+                val_end = idx;
+            }
+            if simple {
+                if val_end != idx {
+                    simple = false;
+                } else {
+                    val_end = idx + 1;
+                }
+            }
+            val.push($byte);
+        }};
+    }
+
+    macro_rules! finish_cell {
+        () => {{
+            let out: Cow<'a, str> = if val.is_empty() {
+                Cow::Borrowed("")
+            } else if simple {
+                // 扫描过程未跳字节/未改写，结果就是原语句里的一段切片；trim 与旧逻辑一致
+                let st = s.get(val_start..val_end).unwrap_or("").trim();
+                Cow::Borrowed(st)
+            } else {
+                Cow::Owned(std::str::from_utf8(&val).unwrap_or("").trim().to_string())
+            };
+            val.clear();
+            simple = true;
+            val_start = 0;
+            val_end = 0;
+            out
+        }};
+    }
+
     while i < b.len() {
         let c = b[i];
         if in_str {
@@ -572,38 +633,57 @@ fn extract_tuples(s: &str) -> Vec<Vec<String>> {
                 }
             } else if c == b'\\' {
                 esc = true;
+                simple = false; // 反斜杠会被转义/丢弃，不再是原切片
             } else if c == b'\'' {
                 if i + 1 < b.len() && b[i + 1] == b'\'' {
                     val.push(b'\'');
+                    simple = false; // 双写引号转成单引号
                     i += 1;
                 } else {
                     in_str = false;
                 }
             } else {
-                val.push(c);
+                raw_push!(i, c);
             }
             i += 1;
             continue;
         }
         match c {
-            b'\'' => in_str = true,
+            b'\'' => {
+                if cur.is_some() {
+                    if depth > 0 {
+                        // 函数表达式里的引号会被去掉，输出不再是原切片
+                        simple = false;
+                    } else {
+                        // 外层引号前的空白本来就会被 trim 掉；清掉它，引号内的值才能借用原切片
+                        val.clear();
+                        simple = true;
+                        val_start = 0;
+                        val_end = 0;
+                    }
+                }
+                in_str = true;
+            }
             b'(' => {
                 if cur.is_some() {
                     // Oracle/MySQL 的值里可能有 to_date(...)、point(...) 等函数调用
                     depth += 1;
-                    val.push(b'(');
+                    raw_push!(i, b'(');
                 } else {
                     cur = Some(Vec::new());
                     val.clear();
+                    simple = true;
+                    val_start = 0;
+                    val_end = 0;
                     depth = 0;
                 }
             }
             b')' => {
                 if cur.is_some() && depth > 0 {
                     depth -= 1;
-                    val.push(b')');
+                    raw_push!(i, b')');
                 } else if let Some(mut r) = cur.take() {
-                    r.push(finish(&mut val));
+                    r.push(finish_cell!());
                     depth = 0;
                     rows.push(r);
                 }
@@ -611,15 +691,15 @@ fn extract_tuples(s: &str) -> Vec<Vec<String>> {
             b',' => {
                 if let Some(r) = cur.as_mut() {
                     if depth == 0 {
-                        r.push(finish(&mut val));
+                        r.push(finish_cell!());
                     } else {
-                        val.push(b',');
+                        raw_push!(i, b',');
                     }
                 }
             }
             _ => {
                 if cur.is_some() {
-                    val.push(c);
+                    raw_push!(i, c);
                 }
             }
         }
@@ -674,5 +754,21 @@ mod tests {
         let mut sp = SqlSplitter::new();
         let out = sp.push("INSERT INTO t VALUES (1,'a;b''c');INSERT INTO t VALUES (2,'x');".as_bytes());
         assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn splitter_releases_oversized_statement_buffer() {
+        let mut sp = SqlSplitter::new();
+        let mut s = String::from("INSERT INTO t VALUES ('");
+        s.push_str(&"x".repeat(5 << 20));
+        s.push_str("');");
+        let out = sp.push(s.as_bytes());
+        assert_eq!(out.len(), 1);
+        // 超过 4MB 的语句处理完后，缓冲区不能继续背着 5MB 的大分配
+        assert!(
+            sp.buf.capacity() <= (1 << 21),
+            "超大语句缓冲未释放：capacity={}",
+            sp.buf.capacity()
+        );
     }
 }

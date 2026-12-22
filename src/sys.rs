@@ -117,6 +117,27 @@ pub fn rss_bytes() -> u64 {
     kb * 1024
 }
 
+/// macOS：通知 malloc 把已经释放的空闲页还给系统。
+/// 大 SQL 流式解析会产生海量短命的小字符串/Vec，malloc 会囤着空闲页导致 RSS 虚高；
+/// 系统本身内存紧张时，RSS 虚高加上 swap 接近打满会触发 vm_map_enter 失败，
+/// 随后 malloc 报 "pointer being freed was not allocated" 直接 abort。
+#[cfg(target_os = "macos")]
+pub fn relieve_malloc_pressure() {
+    extern "C" {
+        fn malloc_default_zone() -> *mut libc::c_void;
+        fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        let z = malloc_default_zone();
+        if !z.is_null() {
+            let _ = malloc_zone_pressure_relief(z, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn relieve_malloc_pressure() {}
+
 /// 目录所在卷的可用字节数。用 `df -k`：macOS / Linux 都自带，省一个平台分支。
 pub fn free_bytes(p: &std::path::Path) -> Option<u64> {
     // 目标目录可能还没建（build 才创建），往上找第一个存在的祖先

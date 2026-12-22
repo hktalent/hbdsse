@@ -1623,13 +1623,15 @@ fn push_sql_row(r: RawRow, stmt_no: u64, out: &mut Vec<Ent>, rows: &mut usize) {
     }
     let rec = *rows as u32;
     *rows += 1;
-    for e in &r.ents {
+    // 直接移交解析线程已经分配好的 key，避免每条记录再整份 clone 一份字符串；
+    // 大 dump 上这能少掉上亿次小分配，明显降低峰值内存和 malloc 碎片。
+    for e in r.ents {
         out.push(Ent {
             kind: e.kind as u8,
             rec,
             flags: e.flags,
             meta: stmt_no & 0xffff_ffff,
-            key: e.key.clone().into_boxed_str(),
+            key: e.key.into_boxed_str(),
         });
     }
 }
@@ -1729,7 +1731,8 @@ impl SqlParCoord {
 
 /// SQL 解析结果流式回调：攒到阈值就把当前批写走并清空 out，避免单文件把实体全攒在内存。
 type EntSink<'a> = &'a mut dyn FnMut(&mut Vec<Ent>) -> Result<()>;
-const STREAM_CHUNK_ENTS: usize = 262_144;
+// 单批实体数适当收小，多文件并发时减少常驻缓冲
+const STREAM_CHUNK_ENTS: usize = 131_072;
 
 fn maybe_flush_ents(out: &mut Vec<Ent>, sink: &mut Option<EntSink<'_>>) -> Result<()> {
     if out.len() >= STREAM_CHUNK_ENTS {
@@ -1795,7 +1798,7 @@ fn process_sql_statement(
         SqlStmtKind::Insert => {
             *batch_bytes += stmt.len();
             batch.push((stmt_no, stmt));
-            if batch.len() >= 8192 || *batch_bytes >= (8 << 20) {
+            if batch.len() >= 4096 || *batch_bytes >= (4 << 20) {
                 flush_sql_batch(coord, schema_arc, batch, batch_bytes, out, rows, sink)?;
             }
         }
@@ -1924,7 +1927,8 @@ fn rows_of_sql_reader<R: Read>(
     let mut coord = SqlParCoord {
         tx: Some(tx),
         rx: rrx,
-        max_inflight: workers * 2 + 2,
+        // 只保留刚好喂饱 worker 的在途批次，减少多文件并发时的未消费 RawRow 堆积
+        max_inflight: workers + 2,
         next_seq: 0,
         next_emit: 0,
         inflight: 0,
@@ -3529,10 +3533,15 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let mon_handle = std::thread::spawn(move || {
         let p = prog_for_thread;
         let t0 = std::time::Instant::now();
+        let mut tick = 0u64;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(1000));
             if p.stop.load(Ordering::SeqCst) {
                 return;
+            }
+            tick += 1;
+            if tick % 5 == 0 {
+                crate::sys::relieve_malloc_pressure();
             }
             let b = p.bytes_done.load(Ordering::Relaxed);
             let j = p.jobs_done.load(Ordering::Relaxed);
