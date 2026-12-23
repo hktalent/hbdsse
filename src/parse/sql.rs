@@ -75,6 +75,18 @@ pub struct SqlSplitter {
     /// `.sql.zip` 让一个 build 进程的 footprint 顶到 76 GB，被 macOS jetsam 直接 SIGKILL。
     /// 超限就在元组边界（`),(` 处）切一刀，语义完全等价，内存变成有界。
     max_stmt: usize,
+    /// 当前字符串字面量已经超限，后续内容直接跳过，只在闭合处补一个引号。
+    /// 单个 CLOB/BLOB 值可能有几十 GB，不能整段留在内存里（里面也不可能是姓名/证件/电话）。
+    str_trunc: bool,
+    /// 当前字符串字面量在 buf 里的起点，用来只按「这一个字面量」的长度触发截断，
+    /// 避免语句前文较长时把后面的短字符串也误截掉。
+    str_buf_start: usize,
+    /// 整条语句超过硬上限（无法按元组切开，例如海量无引号表达式），丢弃到下一个 `;`。
+    drop_stmt: bool,
+    /// 当前 SQL 方言是否把 `\` 当转义符。Oracle/ANSI dump 里 `'\'` 是合法单字符反斜杠，
+    /// 按 MySQL 规则会把闭合引号吃掉，导致之后整段 SQL 的引号奇偶全部错位。
+    backslash_esc: bool,
+    dialect_probed: bool,
 }
 
 fn env_bytes(name: &str, dflt: usize) -> usize {
@@ -85,6 +97,65 @@ fn env_bytes(name: &str, dflt: usize) -> usize {
         .unwrap_or(dflt)
 }
 
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i] == first && &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_stmt_keyword(rest: &[u8]) -> bool {
+    const KWS: [&[u8]; 12] = [
+        b"INSERT", b"CREATE", b"ALTER", b"DROP", b"UPDATE", b"DELETE", b"REPLACE", b"COMMIT",
+        b"SET ", b"BEGIN", b"DECLARE", b"--",
+    ];
+    KWS.iter().any(|kw| {
+        rest.len() >= kw.len() && rest[..kw.len()].eq_ignore_ascii_case(kw)
+    })
+}
+
+/// 块开头是否形如 `\nINSERT ...` / `\nCREATE ...`（容忍 \r 和空行）。
+fn stmt_start_after_newline(chunk: &[u8]) -> Option<usize> {
+    let mut j = 0usize;
+    let mut saw_nl = false;
+    while j < chunk.len() && matches!(chunk[j], b' ' | b'\t' | b'\r' | b'\n') {
+        if chunk[j] == b'\n' {
+            saw_nl = true;
+        }
+        j += 1;
+    }
+    if saw_nl && j < chunk.len() && is_stmt_keyword(&chunk[j..]) {
+        Some(j)
+    } else {
+        None
+    }
+}
+
+/// 引号状态错乱时，判断当前位置的 `;` 后面是否已经换了行并进入下一条语句。
+fn is_boundary_after_semi(chunk: &[u8], i: usize) -> bool {
+    let mut j = i + 1;
+    let limit = (i + 1 + 64).min(chunk.len());
+    let mut saw_nl = false;
+    while j < limit && matches!(chunk[j], b' ' | b'\t' | b'\r' | b'\n') {
+        if chunk[j] == b'\n' {
+            saw_nl = true;
+        }
+        j += 1;
+    }
+    saw_nl && j < chunk.len() && is_stmt_keyword(&chunk[j..])
+}
+
 impl SqlSplitter {
     pub fn new() -> Self {
         SqlSplitter {
@@ -93,7 +164,52 @@ impl SqlSplitter {
             esc: false,
             val_start: 0,
             max_stmt: env_bytes("PII_GRAPH_MAX_STMT", 16 << 20),
+            str_trunc: false,
+            str_buf_start: 0,
+            drop_stmt: false,
+            backslash_esc: true,
+            dialect_probed: false,
         }
+    }
+
+    fn probe_dialect(&mut self, chunk: &[u8]) {
+        if self.dialect_probed || chunk.len() < 256 {
+            return;
+        }
+        // MySQL dump 常见特征
+        if contains_bytes(chunk, b"`")
+            || contains_bytes(chunk, b"/*!")
+            || contains_bytes(chunk, b"ENGINE=")
+            || contains_bytes(chunk, b"LOCK TABLES")
+        {
+            self.backslash_esc = true;
+            self.dialect_probed = true;
+            return;
+        }
+        // Oracle / ANSI dump 常见特征
+        if contains_bytes(chunk, b"VARCHAR2")
+            || contains_bytes(chunk, b"NUMBER (")
+            || contains_bytes(chunk, b"to_date(")
+            || contains_bytes(chunk, b"NVARCHAR2")
+        {
+            self.backslash_esc = false;
+            self.dialect_probed = true;
+        }
+    }
+
+    fn hard_limit(&self) -> usize {
+        self.max_stmt.saturating_mul(4)
+    }
+
+    fn discard_stmt(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > (4 << 20) {
+            self.buf = Vec::with_capacity(64 << 10);
+        }
+        self.val_start = 0;
+        self.str_trunc = false;
+        self.str_buf_start = 0;
+        self.drop_stmt = true;
     }
 
     /// 在 buf 开头一小段里定位 `VALUES (`，返回 `(` 的绝对偏移。
@@ -163,24 +279,86 @@ impl SqlSplitter {
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.probe_dialect(chunk);
         let mut out = Vec::new();
+        // 上一块结尾停在错乱引号里的 `;`，新块正好以 `\nINSERT` 开头，也直接恢复语句边界。
+        if self.in_str
+            && !self.str_trunc
+            && self.buf.last() == Some(&b';')
+            && stmt_start_after_newline(chunk).is_some()
+        {
+            self.in_str = false;
+            self.esc = false;
+            self.val_start = 0;
+            self.str_buf_start = 0;
+            out.push(self.take_buf());
+        }
         let mut start = 0usize;
-        for (i, b) in chunk.iter().enumerate() {
-            if self.in_str {
-                if self.esc {
-                    self.esc = false;
-                } else if *b == b'\\' {
-                    self.esc = true;
-                } else if *b == b'\'' {
+        let mut i = 0usize;
+        let hard = self.hard_limit();
+        while i < chunk.len() {
+            let b = chunk[i];
+
+            if self.drop_stmt {
+                // 已经丢弃超限语句，不再相信可能错乱的引号状态，直接在下一个 `;` 恢复。
+                if b == b';' {
+                    self.drop_stmt = false;
                     self.in_str = false;
+                    self.esc = false;
+                    self.str_trunc = false;
+                    self.str_buf_start = 0;
+                    self.val_start = 0;
+                    start = i + 1;
                 }
+                i += 1;
                 continue;
             }
+
+            if self.in_str {
+                // 超大字符串字面量：只保留前 1MB（或更小的 max_stmt），其余直接跳过，
+                // 到闭合引号时补一个 `'`，拼出来仍是合法 SQL（大值本身不会是 PII）。
+                let str_limit = self.max_stmt.min(1 << 20);
+                if !self.str_trunc
+                    && self.buf.len() + (i - start) - self.str_buf_start >= str_limit
+                {
+                    self.buf.extend_from_slice(&chunk[start..i]);
+                    self.str_trunc = true;
+                    start = i;
+                }
+                if self.esc {
+                    self.esc = false;
+                } else if b == b'\\' && self.backslash_esc {
+                    self.esc = true;
+                } else if b == b'\'' {
+                    if self.str_trunc {
+                        self.buf.push(b'\'');
+                        self.str_trunc = false;
+                    } else {
+                        self.buf.extend_from_slice(&chunk[start..=i]);
+                    }
+                    self.in_str = false;
+                    self.str_buf_start = 0;
+                    start = i + 1;
+                } else if b == b';'
+                    && !self.str_trunc
+                    && is_boundary_after_semi(chunk, i)
+                {
+                    // 源数据里有非法引号（如 `Coombs'`），引号奇偶会一直错下去。
+                    // dump 是一条 INSERT 一行，`;\nINSERT/CREATE...` 必然是真语句边界，强制恢复。
+                    self.buf.extend_from_slice(&chunk[start..=i]);
+                    out.push(self.take_buf());
+                    self.in_str = false;
+                    self.esc = false;
+                    self.val_start = 0;
+                    self.str_buf_start = 0;
+                    start = i + 1;
+                }
+                i += 1;
+                continue;
+            }
+
             // 超大 INSERT 在元组边界切段：一条语句装整表时，整条语句缓冲能把进程顶到几十 GB
-            if *b == b'('
-                && self.val_start > 0
-                && self.buf.len() + (i - start) > self.max_stmt
-            {
+            if b == b'(' && self.val_start > 0 && self.buf.len() + (i - start) > self.max_stmt {
                 // 先把 `(` 之前的字节落进 buf，才能判断逻辑尾部是不是正好在 `),` 上
                 self.buf.extend_from_slice(&chunk[start..i]);
                 start = i + 1;
@@ -200,10 +378,19 @@ impl SqlSplitter {
                 } else {
                     self.buf.push(b'(');
                 }
+                if self.buf.len() > hard {
+                    self.discard_stmt();
+                    start = i + 1;
+                }
+                i += 1;
                 continue;
             }
-            match *b {
-                b'\'' => self.in_str = true,
+
+            match b {
+                b'\'' => {
+                    self.in_str = true;
+                    self.str_buf_start = self.buf.len() + (i - start);
+                }
                 b';' => {
                     self.buf.extend_from_slice(&chunk[start..=i]);
                     out.push(self.take_buf());
@@ -212,11 +399,17 @@ impl SqlSplitter {
                 }
                 _ => {}
             }
+            // 最后一道闸：没有 VALUES 元组可切、也没有超长字符串，却还在无限长大的语句，整条丢弃。
+            if !self.in_str && self.buf.len() + i.saturating_sub(start) > hard {
+                self.discard_stmt();
+                start = i;
+            }
+            i += 1;
         }
-        if start < chunk.len() {
+        if !self.drop_stmt && !self.str_trunc && start < chunk.len() {
             self.buf.extend_from_slice(&chunk[start..]);
         }
-        if self.val_start == 0 {
+        if self.val_start == 0 && !self.drop_stmt {
             self.val_start = self.locate_values_open();
         }
         out
@@ -828,6 +1021,11 @@ mod tests {
             esc: false,
             val_start: 0,
             max_stmt: 256 << 10,
+            str_trunc: false,
+            str_buf_start: 0,
+            drop_stmt: false,
+            backslash_esc: true,
+            dialect_probed: true,
         };
         let mut stmts: Vec<String> = Vec::new();
         for c in sql.as_bytes().chunks(4096) {
@@ -903,5 +1101,131 @@ mod tests {
             "超大语句缓冲未释放：capacity={}",
             sp.buf.capacity()
         );
+    }
+
+    #[test]
+    fn oversized_string_literal_is_truncated_not_buffered() {
+        let mut sp = SqlSplitter {
+            buf: Vec::new(),
+            in_str: false,
+            esc: false,
+            val_start: 0,
+            max_stmt: 4096,
+            str_trunc: false,
+            str_buf_start: 0,
+            drop_stmt: false,
+            backslash_esc: true,
+            dialect_probed: true,
+        };
+        let mut stmts = sp.push(
+            b"CREATE TABLE `t` (`\xe5\xa7\x93\xe5\x90\x8d` varchar(32), `\xe5\xa4\x87\xe6\xb3\xa8` varchar(32), `\xe8\x81\x94\xe7\xb3\xbb\xe7\x94\xb5\xe8\xaf\x9d` varchar(32));\nINSERT INTO `t` VALUES ('\xe5\xbc\xa0\xe4\xb8\x89', '",
+        );
+        let giant = vec![b'x'; 2 << 20];
+        for part in giant.chunks(64 << 10) {
+            stmts.extend(sp.push(part));
+            assert!(
+                sp.pending_len() <= 16384,
+                "超长字符串仍被整段缓冲：{} 字节",
+                sp.pending_len()
+            );
+        }
+        stmts.extend(sp.push(
+            b"', '13800138000');\nINSERT INTO `t` VALUES ('\xe6\x9d\x8e\xe5\x9b\x9b', 'ok', '13900139000');",
+        ));
+        if let Some(s) = sp.finish() {
+            stmts.push(s);
+        }
+        assert_eq!(stmts.len(), 3, "CREATE + 两条 INSERT 都应闭合，超长值不能吞掉后续语句");
+        let mut p = SqlParser::new();
+        let mut rows = 0usize;
+        let mut phones = Vec::new();
+        for s in &stmts {
+            for r in p.parse(s) {
+                rows += 1;
+                for e in r.ents {
+                    if e.kind == Kind::Phone {
+                        phones.push(e.key);
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 2, "超长值之后的其他列和后续记录必须保留");
+        assert_eq!(phones.len(), 2);
+        assert!(phones.iter().any(|k| k == "13800138000"));
+    }
+
+    #[test]
+    fn oversized_unparseable_statement_is_discarded() {
+        let mut sp = SqlSplitter {
+            buf: Vec::new(),
+            in_str: false,
+            esc: false,
+            val_start: 0,
+            max_stmt: 1024,
+            str_trunc: false,
+            str_buf_start: 0,
+            drop_stmt: false,
+            backslash_esc: true,
+            dialect_probed: true,
+        };
+        let mut out = sp.push(b"INSERT INTO t SELECT ");
+        let junk = vec![b'a'; 100_000];
+        out.extend(sp.push(&junk));
+        assert!(
+            sp.pending_len() <= 4096,
+            "无法切分的超长语句仍在缓冲：{} 字节",
+            sp.pending_len()
+        );
+        out.extend(sp.push(b";\nINSERT INTO t VALUES ('\xe5\xbc\xa0\xe4\xb8\x89','13800138000');"));
+        assert_eq!(out.len(), 1, "超长脏语句应被丢弃，后面的正常语句照常解析");
+        let mut p = SqlParser::new();
+        assert_eq!(p.parse(&out[0]).len(), 1);
+    }
+
+    #[test]
+    fn recovers_from_unescaped_quote_at_line_boundary() {
+        let mut sp = SqlSplitter {
+            buf: Vec::new(),
+            in_str: false,
+            esc: false,
+            val_start: 0,
+            max_stmt: 256 << 10,
+            str_trunc: false,
+            str_buf_start: 0,
+            drop_stmt: false,
+            backslash_esc: true,
+            dialect_probed: true,
+        };
+        let sql = "INSERT INTO t VALUES ('1','Coombs')(IgM)', '12', NULL);\nINSERT INTO t VALUES ('2','正常', '12', NULL);\n";
+        let mut out = sp.push(sql.as_bytes());
+        if let Some(s) = sp.finish() {
+            out.push(s);
+        }
+        assert_eq!(out.len(), 2, "非法引号只能影响本行，下一条 INSERT 必须恢复");
+        assert!(out[1].contains("正常"));
+        assert!(out[1].trim_end().ends_with(';'));
+    }
+
+    #[test]
+    fn oracle_backslash_string_does_not_flip_quote_state() {
+        let mut sp = SqlSplitter {
+            buf: Vec::new(),
+            in_str: false,
+            esc: false,
+            val_start: 0,
+            max_stmt: 256 << 10,
+            str_trunc: false,
+            str_buf_start: 0,
+            drop_stmt: false,
+            backslash_esc: false,
+            dialect_probed: true,
+        };
+        let sql = "INSERT INTO t VALUES ('1','\\',NULL);\nINSERT INTO t VALUES ('2','正常');\n";
+        let mut out = sp.push(sql.as_bytes());
+        if let Some(s) = sp.finish() {
+            out.push(s);
+        }
+        assert_eq!(out.len(), 2, "Oracle 单反斜杠字符串不能吃掉闭合引号");
+        assert!(out[1].contains("正常"));
     }
 }
