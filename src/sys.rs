@@ -70,7 +70,8 @@ pub fn ram_bytes() -> u64 {
     }
 }
 
-/// 「还能安全再吃多少内存」= 空闲物理页 + 可用 swap（字节）。0 = 判断不了。
+/// 「还能安全再吃多少内存」= 可回收物理页（free + speculative + purgeable + inactive/2）
+/// + 可用 swap（字节）。0 = 判断不了。
 ///
 /// 这个数比 RSS 更贴近真实的危险线：macOS 上 swap 一旦被占满，下一次 `vm_map_enter`
 /// 就会失败，而 libmalloc 会把它报成
@@ -84,17 +85,47 @@ pub fn headroom_bytes() -> u64 {
 /// (空闲物理内存, 可用 swap)，字节；拿不到的项为 0。
 #[cfg(target_os = "macos")]
 pub fn headroom_detail() -> (u64, u64) {
-    // 一次 sysctl 拿三样，别为两次读开两个子进程（进度线程每秒调一次）
-    let out = std::process::Command::new("sysctl")
-        .args(["-n", "vm.page_free_count", "hw.pagesize", "vm.swapusage"])
-        .output();
-    let Ok(o) = out else { return (0, 0) };
+    // 页面大小
+    let psize: u64 = std::process::Command::new("sysctl")
+        .args(["-n", "hw.pagesize"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+        .unwrap_or(4096);
+    let swap_free = std::process::Command::new("sysctl")
+        .args(["-n", "vm.swapusage"])
+        .output()
+        .ok()
+        .map(|o| parse_swap_free(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(0);
+    let Ok(o) = std::process::Command::new("vm_stat").output() else {
+        return (0, swap_free);
+    };
     let s = String::from_utf8_lossy(&o.stdout);
-    let mut it = s.lines();
-    let pages: u64 = it.next().unwrap_or("").trim().parse().unwrap_or(0);
-    let psize: u64 = it.next().unwrap_or("").trim().parse().unwrap_or(4096);
-    let swap = parse_swap_free(it.next().unwrap_or(""));
-    (pages.saturating_mul(psize), swap)
+    let (mut free, mut spec, mut purge, mut inact) = (0u64, 0u64, 0u64, 0u64);
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let n: u64 = v.trim().trim_end_matches('.').parse().unwrap_or(0);
+        let k = k.trim();
+        if k.starts_with("Pages free") {
+            free = n;
+        } else if k.starts_with("Pages speculative") {
+            spec = n;
+        } else if k.starts_with("Pages purgeable") {
+            purge = n;
+        } else if k.starts_with("Pages inactive") {
+            inact = n;
+        }
+    }
+    // 只统计 `vm.page_free_count` 会严重低估 macOS 的可用内存：真正空闲的页常年只有几百 MB，
+    // 而 speculative / purgeable / inactive 在压力下都能立刻回收（inactive 动辄几个 GB）。
+    // inactive 里既有文件页（随时可丢）也有已经换出的匿名页（swap 满了就换不回来），
+    // 所以只按一半计入 —— 保守，但不会像只看 free 那样误报「余量只剩几百 MB」并让构建空转。
+    let reclaim_pages = free
+        .saturating_add(spec)
+        .saturating_add(purge)
+        .saturating_add(inact / 2);
+    (reclaim_pages.saturating_mul(psize), swap_free)
 }
 
 #[cfg(target_os = "linux")]

@@ -1560,6 +1560,28 @@ node), which does save a random write per existing entity per batch, but in isol
 roughly a rounding error — the earlier "2.3 MB/s" swings were contaminated by a concurrent import on
 the same disk.
 
+### How "free memory" is measured on macOS
+
+The `内存余量只剩 309 MB … 已强制落盘并降速` warning used to be a **false alarm**.
+`vm.page_free_count` counts only genuinely idle pages, which on a normally running Mac sit at a few
+hundred MB; the bulk of reclaimable memory is `Pages inactive` (often several GB), `Pages speculative`
+and `Pages purgeable`, all of which the kernel drops under pressure. Judging by free pages alone turned
+"6–8 GB available" into "300 MB left", which squeezed the budget to 512 MB and forced every parsed
+segment straight to disk — the build looked stuck when it was just throttling itself.
+
+The headroom is now computed as:
+
+```
+reclaimable = free + speculative + purgeable + inactive / 2   // inactive may hold swapped-out anon pages
+headroom    = reclaimable + free swap
+budget      = min(RAM/2, reclaimable/2 + free_swap/4)         // halved again when swap is nearly full
+```
+
+Measured at the same moment: old `43 MB + 258 MB swap = 309 MB` (budget 512 MB) → new
+`6.3 GB reclaimable + 1.6 GB swap` (budget 3.6 GB). Nothing was loosened where it matters: a nearly
+full swap still raises the warning and throttles the write path — it just no longer mistakes "few idle
+pages" for "out of memory".
+
 ### Shape detection per value: from three allocations to none
 
 Nine tenths of a large Oracle dump is system tables (`WWV_FLOW_*`) whose values are `'1'` or

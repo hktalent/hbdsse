@@ -3457,17 +3457,28 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     // 因为 swap 打满之后，一次 8MB 的预读缓冲分配就足以让 vm_map_enter 失败，
     // 然后 libmalloc 抛一句 "pointer being freed was not allocated" 直接 abort。
     let headroom0 = crate::sys::headroom_bytes();
+    let (reclaim0, swap_free0) = crate::sys::headroom_detail();
     let mem_limit = if headroom0 > 0 {
-        // 留白取「余量的一半、最多 1.2 GB」：既给进程自己的临时分配（字典扩容、读缓冲、
-        // sqlite/浏览器这类同在跑的进程）留位置，也不至于在余量本来就少时把预算压到没法干活。
-        let reserve = (headroom0 / 2).clamp(512_000_000, 1_200_000_000);
-        let cap = headroom0.saturating_sub(reserve).max(512_000_000);
-        if cap < mem_limit {
+        // 物理可回收量最多拿一半（另一半留给系统、字典扩容、读缓冲和别的进程）；
+        // swap 只在真有余额时才当「延长跑道」，最多再加 1/4，避免把 swap 也吃穿。
+        // 以前是「余量 - reserve」，而 macOS 的余量只看空闲页，常年只有几百 MB，
+        // 于是预算被压到 512 MB、每段解析完就得落盘 —— 构建空转，看着还以为是内存不够。
+        let ram_cap = (crate::sys::ram_gb() * 1e9 * 0.5) as u64;
+        let phys_cap = (reclaim0 / 2).clamp(512_000_000, ram_cap.max(512_000_000));
+        let swap_extra = (swap_free0 / 4).min(2_000_000_000);
+        let mut cap = phys_cap.saturating_add(swap_extra).max(512_000_000);
+        // swap 快见底：这时候任何一次大分配都可能直接 abort，再收一档
+        if swap_free0 > 0 && swap_free0 < 300_000_000 {
+            cap /= 2;
+        }
+        // 只有真的压掉一截才提示：cap 往往只比 mem_limit 小几个百分点，那不是问题
+        if cap < mem_limit / 10 * 8 {
             eprintln!(
-                "  ⚠️  系统余量只有 {}（空闲内存 + 可用 swap），内存预算 {} → {}；\n     \
-                 余量这么低通常是有别的进程占着内存，退出它们或加 swap 能让构建快很多；\n     \
-                 这次不会 abort —— 预算不够时解析好的分段直接落盘，边跑边等内存。",
-                crate::stage::human_bytes(headroom0),
+                "  ⚠️  可用内存偏紧：可回收 {} · swap 剩余 {}，内存预算 {} → {}；\n     \
+                 通常是别的进程在占内存（浏览器/虚拟机/另一个构建），关掉它们或加 swap 会快很多；\n     \
+                 不会 abort —— 预算不够时解析好的分段直接落盘，边跑边等内存。",
+                crate::stage::human_bytes(reclaim0),
+                crate::stage::human_bytes(swap_free0),
                 crate::stage::human_bytes(mem_limit),
                 crate::stage::human_bytes(cap)
             );
@@ -3579,14 +3590,14 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             }
             // 低位报警：swap 快满时 libmalloc 会以 "pointer being freed was not allocated" abort，
             // 那句报错是内存吃穿，不是双重释放。这里提前把空闲页还给系统并提示一次（30 秒最多一次）。
-            if headroom > 0 && headroom < 1_000_000_000 {
+            if headroom > 0 && (headroom < 1_000_000_000 || (swap_free > 0 && swap_free < 300_000_000)) {
                 if low_at == 0 || tick - low_at >= 30 {
                     low_at = tick;
                     eprintln!(
-                        "  ⚠️  内存余量只剩 {}（空闲 {} + swap {}）：已强制落盘并降速，避免 malloc abort",
-                        crate::stage::human_bytes(headroom),
+                        "  ⚠️  可用内存紧：可回收 {} + swap 剩余 {}（合计 {}）：已把空闲页还给系统、写段放慢，避免 malloc abort",
                         crate::stage::human_bytes(free_ram),
-                        crate::stage::human_bytes(swap_free)
+                        crate::stage::human_bytes(swap_free),
+                        crate::stage::human_bytes(headroom)
                     );
                 }
                 crate::sys::relieve_malloc_pressure();
