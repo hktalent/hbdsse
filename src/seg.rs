@@ -4221,10 +4221,18 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     let headroom_hot = headroom_now > 0 && headroom_now < 1_200_000_000;
                     let rss_hot =
                         prog_ref.rss_now.load(Ordering::Relaxed) > rss_soft_limit || headroom_hot;
-                    if bytes > 0 && (rss_hot || !mem_gate_ref.try_hold(bytes)) {
-                        // 断点文件已经存在（回放段/已经缓存过）就不用再写一遍
+                    // 硬闸：单个分段解析出来的实体超过 256 MB，就先写 job 文件再说。
+                    // 之前只看「内存账还有没有余量」，而余量是按单段算的：8 个分段并发时
+                    // 每段各自觉得「账上还够」，合起来就是预算的 8 倍，最后被 jetsam 杀掉。
+                    // job 文件是断点缓存，写下去不丢信息、续跑还能直接回放，所以这里不需要犹豫。
+                    const HARD_SEG_BYTES: u64 = 256 << 20;
+                    if bytes > 0 && (bytes > HARD_SEG_BYTES || rss_hot || !mem_gate_ref.try_hold(bytes)) {
+                        // 断点文件已经存在（回放段/已经缓存过）就不用再写一遍。
+                        // 注意这里不再要求 err.is_none()：解析到一半出错（网络卷读断、
+                        // 半截 gzip）的分段同样有几十 GB 已解析实体，必须落到 job 文件里，
+                        // 否则它们只能一直躺在内存里等合并端，8 路并发就直接把整机吃穿。
                         let ok = fs::metadata(&jf).is_ok() || write_job(&jf, &ents, rows).is_ok();
-                        if err.is_none() && ok {
+                        if ok {
                             cache_used_ref.fetch_add(
                                 fs::metadata(&jf).map(|m| m.len()).unwrap_or(0),
                                 Ordering::Relaxed,
