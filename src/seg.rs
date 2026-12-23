@@ -2926,9 +2926,55 @@ pub fn audit(db: &Path, inputs: &[PathBuf]) -> Result<Audit> {
     Ok(a)
 }
 
+/// 清掉上次被信号硬杀时留下的半成品：`jobs/*.tmp`、`spool/*.tmp`。
+/// 这些文件不会被续跑复用（只认 `.bin`），却能有几十个 GB —— 实测一次中断留下 43 GB。
+/// 只看 10 分钟以前的，避免误删正在并行跑的另一份 build 刚写的临时文件。
+fn cleanup_stale_tmp(dir: &std::path::Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut freed = 0u64;
+    let now = std::time::SystemTime::now();
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+        if !name.starts_with("gen-") {
+            continue;
+        }
+        for sub in ["jobs", "spool"] {
+            let Ok(files) = fs::read_dir(p.join(sub)) else { continue };
+            for f in files.flatten() {
+                let fp = f.path();
+                if fp.extension().map(|x| x != "tmp").unwrap_or(true) {
+                    continue;
+                }
+                let stale = f
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| now.duration_since(t).ok())
+                    .map(|d| d.as_secs() > 600)
+                    .unwrap_or(false);
+                if stale {
+                    let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&fp).is_ok() {
+                        freed += sz;
+                    }
+                }
+            }
+        }
+    }
+    if freed > 0 {
+        eprintln!(
+            "  🧹 清掉上次中断留下的半成品 {}（{}/*.tmp，续跑用不到）",
+            crate::stage::human_bytes(freed),
+            "jobs"
+        );
+    }
+}
+
 pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     let t_all = std::time::Instant::now();
     fs::create_dir_all(&opts.dir)?;
+    cleanup_stale_tmp(&opts.dir);
     // 每次 build 写进一代新的子目录，全部写完后才原子替换 CURRENT。
     // 好处：serve 可以在同一个 --db 上一直跑，不会读到写了一半的文件。
     fs::create_dir_all(&opts.dir)?;
@@ -3569,6 +3615,11 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         .map(|(_, p)| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
         .sum();
     let prog_for_thread = prog.clone();
+    let heartbeat_path = opts.dir.join("progress.json");
+    let heartbeat_gen = out
+        .file_name()
+        .map(|x| x.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mon_handle = std::thread::spawn(move || {
         let p = prog_for_thread;
         let t0 = std::time::Instant::now();
@@ -3601,6 +3652,27 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
                     );
                 }
                 crate::sys::relieve_malloc_pressure();
+            }
+            // 心跳：被打死也不怕 —— 事后看 progress.json 就知道最后死在什么时候、走到哪
+            if tick == 1 || tick % 30 == 0 {
+                let hb = format!(
+                    "{{\"gen\":\"{}\",\"pid\":{},\"pct\":{:.1},\"jobs_done\":{},\"jobs_total\":{},\"records\":{},\"bytes\":{}}}",
+                    heartbeat_gen,
+                    std::process::id(),
+                    if total_bytes > 0 {
+                        p.bytes_done.load(Ordering::Relaxed) as f64 / total_bytes as f64 * 100.0
+                    } else {
+                        0.0
+                    },
+                    p.jobs_done.load(Ordering::Relaxed),
+                    total_jobs,
+                    p.recs.load(Ordering::Relaxed),
+                    p.bytes_done.load(Ordering::Relaxed)
+                );
+                let tmp = heartbeat_path.with_extension("json.tmp");
+                if fs::write(&tmp, hb.as_bytes()).is_ok() {
+                    let _ = fs::rename(&tmp, &heartbeat_path);
+                }
             }
             let b = p.bytes_done.load(Ordering::Relaxed);
             let j = p.jobs_done.load(Ordering::Relaxed);

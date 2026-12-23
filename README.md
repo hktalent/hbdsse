@@ -1661,6 +1661,37 @@ Consequences:
   then split across shards, so `hits`/degree become sums of partial views. Not enabled by default;
   30 TB at 1.4 MB/s is ~8 months, so it is the only way to finish such a corpus in weeks.
 
+### Why a long build "just stops" — logs, heartbeat, and interrupts
+
+The nastiest failure mode for a multi-hour build is a progress line frozen at 80% followed by
+silence and an exit. It is rarely the data. Two things combine:
+
+1. `Ctrl-C`, closing the terminal, and `kill` all deliver the signal to the **whole process group** —
+   the parent (watchdog) dies immediately by default and never gets to say anything;
+2. when the child is `SIGKILL`ed its destructors never run, so dozens of GB of `*.tmp` half-products
+   are left behind in `jobs/`.
+
+What happens now:
+
+- The parent catches `SIGINT` / `SIGTERM` / `SIGHUP`, forwards them to the child, waits for a clean
+  shutdown, then prints the reason and exits with `128+signal`:
+
+  ```
+  ⏸  got SIGINT (Ctrl-C): shut down cleanly, checkpoints and finished segments are intact.
+     resume: run the same command again (it continues from ./data/db4).
+     log: ./data/db4/build.log
+  ```
+
+  A user interrupt does **not** trigger auto-resume (that is for crashes only), so your Ctrl-C is not
+  immediately undone by a restart.
+- The child's stdout/stderr are teed into `<db>/build.log`, with timestamps, the full argv of every
+  launch, and the reason for every exit. Close the terminal, come back tomorrow — it is all there.
+- Every 30 s a heartbeat is written to `<db>/progress.json` (atomic rename). Even after `kill -9`,
+  `cat progress.json` tells you when it last ran and how far it got:
+  `{"gen":"gen-…","pid":12345,"pct":80.8,"jobs_done":9,"jobs_total":13,"records":162350656,"bytes":30500000000}`
+- On startup the build removes `jobs/*.tmp` and `spool/*.tmp` older than ten minutes (resume only
+  consumes `.bin`; those files are never reused, yet they can add up to tens of GB).
+
 ## Storage v2 — the segmented store (implemented)
 
 The redb cliff has a way out that is also 20× smaller on disk: sort the keys once, front-code them

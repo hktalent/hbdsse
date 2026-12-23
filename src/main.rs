@@ -497,6 +497,144 @@ fn is_crash(status: &std::process::ExitStatus) -> Option<i32> {
     }
 }
 
+/// 从命令行里取 `--db <path>`，用来决定日志与断点目录。取不到就返回 None。
+fn db_arg_from_args() -> Option<std::path::PathBuf> {
+    let mut it = std::env::args_os().skip(1).peekable();
+    while let Some(a) = it.next() {
+        let s = a.to_string_lossy().into_owned();
+        if s == "--db" {
+            return it.next().map(std::path::PathBuf::from);
+        }
+        if let Some(rest) = s.strip_prefix("--db=") {
+            return Some(std::path::PathBuf::from(rest));
+        }
+    }
+    None
+}
+
+/// 信号名，日志里比数字好读。
+fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        1 => "SIGHUP（终端/SSH 断开）",
+        2 => "SIGINT（Ctrl-C）",
+        3 => "SIGQUIT",
+        6 => "SIGABRT（malloc abort / panic=abort）",
+        7 => "SIGBUS",
+        9 => "SIGKILL（强制杀，通常是外部 kill 或系统回收）",
+        10 => "SIGUSR1",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM（kill / pii-graph stop）",
+        _ => "未知信号",
+    }
+}
+
+/// 父进程收到的终止信号。handler 里只能做最安全的事：记一个数。
+static GOT_SIG: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn on_term_sig(sig: libc::c_int) {
+    // 只记第一个，后续不再覆盖（Ctrl-C 之后又来的 SIGHUP 不该改结论）
+    let _ = GOT_SIG.compare_exchange(
+        0,
+        sig,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+/// 装好 SIGINT / SIGTERM / SIGHUP 的处理器。
+/// 为什么必须这么做：`Ctrl-C`、关终端、`kill` 都是把信号发给**整个进程组**，
+/// 父进程默认动作就是立刻死 —— 于是"进度条停住、一个字都不打印"。
+/// 自己截住之后，父进程能转发给子进程、等它退出，再把原因写进日志和终端。
+fn install_term_handlers() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, on_term_sig as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_term_sig as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_term_sig as libc::sighandler_t);
+    }
+}
+
+/// 把子进程的 stdout/stderr 同时写到终端和 `<db>/build.log`。
+/// 长跑几个小时的构建，终端一关就什么都不剩 —— 事后完全查不到"为什么停的"。
+fn tee_pumps(
+    child: &mut std::process::Child,
+    log: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
+) -> Vec<std::thread::JoinHandle<()>> {
+    use std::io::{Read, Write};
+    let mut handles = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let log = log.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let mut con = std::io::stdout();
+            loop {
+                match out.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = con.write_all(&buf[..n]);
+                        let _ = con.flush();
+                        if let Some(l) = &log {
+                            if let Ok(mut f) = l.lock() {
+                                let _ = f.write_all(&buf[..n]);
+                                let _ = f.flush();
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let log = log.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let mut con = std::io::stderr();
+            loop {
+                match err.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = con.write_all(&buf[..n]);
+                        let _ = con.flush();
+                        if let Some(l) = &log {
+                            if let Ok(mut f) = l.lock() {
+                                let _ = f.write_all(&buf[..n]);
+                                let _ = f.flush();
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    handles
+}
+
+/// 轮询等待：200ms 看一次，顺便把父进程收到的终止信号转发给子进程。
+/// 不用 `child.wait()` 是因为它在信号到达时只会重试，父进程没机会反应。
+fn wait_with_forward(
+    child: &mut std::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::sync::atomic::Ordering;
+    let mut forwarded = 0i32;
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return Ok(st);
+        }
+        let g = GOT_SIG.load(Ordering::SeqCst);
+        if g != 0 && forwarded != g {
+            forwarded = g;
+            #[cfg(unix)]
+            unsafe {
+                // 转给子进程。SIGINT/SIGTERM 让它走正常退出路径（删半成品 tmp、刷盘）；
+                // 实在不走，下一步父进程自己也会退，不会挂着。
+                libc::kill(child.id() as libc::pid_t, g);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 fn supervise_build_if_needed() -> anyhow::Result<()> {
     const ENV_CHILD: &str = "PII_GRAPH_BUILD_CHILD";
     if std::env::var_os(ENV_CHILD).is_some() {
@@ -516,30 +654,124 @@ fn supervise_build_if_needed() -> anyhow::Result<()> {
         .unwrap_or(6)
         .clamp(1, 50);
 
+    // 日志落盘：长跑构建必须留痕，否则终端一关就查不到任何东西
+    let log_path = db_arg_from_args()
+        .map(|db| db.join("build.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("build.log"));
+    if let Some(dir) = log_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()
+        .map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
+    let note = |msg: &str| {
+        let ts = std::process::Command::new("date")
+            .arg("+%Y-%m-%d %H:%M:%S")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let line = format!("[{ts}] {msg}\n");
+        if let Some(l) = &log {
+            if let Ok(mut f) = l.lock() {
+                use std::io::Write;
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.flush();
+            }
+        }
+    };
+    note(&format!(
+        "==== build 启动：{} {}",
+        exe.display(),
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+
+    install_term_handlers();
     for attempt in 1..=max {
-        let status = std::process::Command::new(&exe)
-            .args(&args)
-            .env(ENV_CHILD, "1")
-            .status()?;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args).env(ENV_CHILD, "1");
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let pumps = tee_pumps(&mut child, log.clone());
+        let status = wait_with_forward(&mut child)?;
+        for h in pumps {
+            let _ = h.join();
+        }
         if status.success() {
+            note("==== build 正常结束");
             std::process::exit(0);
         }
+        #[cfg(unix)]
+        let sig = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal()
+        };
+        #[cfg(not(unix))]
+        let sig: Option<i32> = None;
+        let code = status.code();
+
+        // 不论什么原因退出，都先留一行明确的结论：以前只有 6/7/10/11 号信号会说话，
+        // 被 SIGKILL / SIGTERM / SIGHUP 打死时父进程一声不响地退出 —— 用户只看到进度条停住。
+        let why = match (sig, code) {
+            (Some(s), _) => format!("被 {} 终止", signal_name(s)),
+            (None, Some(c)) => format!("以退出码 {c} 结束"),
+            _ => "异常结束".to_string(),
+        };
+        note(&format!("==== 子进程{why}（第 {attempt}/{max} 次）"));
+
+        // 是我们自己截下了中断信号：这是"用户/系统让我停"，不是崩溃，不能自动续跑
+        let interrupted = GOT_SIG.load(std::sync::atomic::Ordering::SeqCst);
+        if interrupted != 0 {
+            eprintln!(
+                "\n⏸  收到 {}：已让它正常收尾，断点与已解析的段都保住了。\n   \
+                 接着跑：同一条命令再来一遍即可（会从 {} 继续）。\n   \
+                 日志：{}",
+                signal_name(interrupted),
+                log_path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| ".".into()),
+                log_path.display()
+            );
+            note(&format!("==== 被 {} 主动中断（不自动续跑）", signal_name(interrupted)));
+            std::process::exit(128 + interrupted);
+        }
+
         let Some(sig) = is_crash(&status) else {
-            // 普通报错（参数错、磁盘满、源文件变了）原样透传；被用户 Ctrl-C / kill 的按 130
+            // 不是 6/7/10/11 那几种崩溃（比如被 SIGKILL / SIGTERM / SIGHUP 打死，或者普通报错）。
+            // 以前这类退出是一声不响地 exit —— 用户只看到进度条停住，完全不知道发生了什么。
+            eprintln!(
+                "\n⏹  构建子进程{why}。\n   \
+                 已解析的文件、断点缓存都在盘上，重跑同一条命令会从断点继续；\n   \
+                 完整输出见日志 {}。",
+                log_path.display()
+            );
             #[cfg(unix)]
-            let code = {
+            let exit_code = {
                 use std::os::unix::process::ExitStatusExt;
-                status.code().unwrap_or(if status.signal().is_some() { 130 } else { 1 })
+                status
+                    .code()
+                    .unwrap_or(if let Some(s) = status.signal() { 128 + s } else { 1 })
             };
             #[cfg(not(unix))]
-            let code = status.code().unwrap_or(1);
-            std::process::exit(code);
+            let exit_code = status.code().unwrap_or(1);
+            std::process::exit(exit_code);
         };
         if attempt == max {
             eprintln!(
                 "\n✗ 构建子进程连续 {} 次异常终止（信号 {}）。已完成的部分都在盘上，\n  \
-                 直接重跑同一条命令就会从断点继续；也可以 `PII_GRAPH_BUILD_RETRIES=20` 让它多试几次。",
-                max, sig
+                 直接重跑同一条命令就会从断点继续；也可以 `PII_GRAPH_BUILD_RETRIES=20` 让它多试几次。\n  \
+                 日志：{}",
+                max,
+                sig,
+                log_path.display()
             );
             std::process::exit(134);
         }
@@ -556,6 +788,7 @@ fn supervise_build_if_needed() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
 
 /// 目录里有 CURRENT 就是 build 产出的段库。忘加 --seg 时以前的代码会静默打开
 /// 一个空的 redb 库，Web 上表现为"查什么都是空的"——所以这里按目录自动识别。
