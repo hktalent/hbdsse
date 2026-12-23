@@ -3533,9 +3533,18 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
     } else {
         mem_limit
     };
-    // RSS 兜底闸的门槛：物理内存的 80%。macOS 上超过这个数很快就轮到 swap/压缩，
-    // 再往上 malloc 就会在 vm_map_enter 上失败并报那句误导人的 "pointer being freed was not allocated"
-    let rss_soft_limit: u64 = (crate::sys::ram_gb() * 1e9 * 0.8) as u64;
+    // 预算还必须扣掉「本进程已经占掉的 footprint」。
+    // 以前的账只算系统可回收量：进程自己吃到 76 GB 时，可回收量照样显示几个 GB，
+    // 预算就一直是 3.7 GB，谁也没发现它已经比整机物理内存大一倍多。
+    let own_cap = ((crate::sys::ram_gb() * 1e9 * 0.65) as u64)
+        .saturating_sub(crate::sys::self_mem())
+        .max(256_000_000);
+    let mem_limit = mem_limit.min(own_cap);
+    // 兜底闸的门槛（按 footprint）：物理内存的 60%。macOS 上超过这个数，swap/压缩很快就吃满，
+    // 再往上 malloc 会在 vm_map_enter 上失败、报那句误导人的 "pointer being freed was not allocated"；
+    // 或者更干脆——被 jetsam 当「最大进程」直接 SIGKILL。
+    // 这台机器实测同时跑着虚拟机（46 GB）和一个常驻 serve（33 GB），所以只敢用 60%。
+    let rss_soft_limit: u64 = (crate::sys::ram_gb() * 1e9 * 0.6) as u64;
     let queue_limit: u64 = (mem_limit * 55 / 100).max(1 << 20);
     let chunk_budget: u64 = (mem_limit * 25 / 100).max(1 << 20);
     let refs_budget: u64 = (mem_limit * 15 / 100).max(64 << 10);
@@ -3733,13 +3742,15 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             let qs = p.queue_segs.load(Ordering::Relaxed);
             let qb = p.queue_bytes.load(Ordering::Relaxed);
             let sp = p.spilled_segs.load(Ordering::Relaxed);
-            let rss = crate::sys::rss_bytes();
+            // 注意这里是 footprint 而不是 RSS：RSS 会把被压缩/换出的页都漏掉，
+            // 出现过「显示 1.0 GB、jetsam 眼里 76 GB」的惨案。
+            let rss = crate::sys::self_mem();
             if rss > 0 {
                 p.rss_now.store(rss, Ordering::Relaxed);
             }
             if rss > 0 {
                 let mut s = format!(
-                    " · 内存 {}/{}（队列 {} · 块 {} · 引用 {} · 预算 {}）",
+                    " · 占用 {}/{}（footprint · 队列 {} · 块 {} · 引用 {} · 预算 {}）",
                     crate::stage::human_bytes(rss),
                     crate::stage::human_bytes(crate::sys::ram_bytes()),
                     crate::stage::human_bytes(qb),

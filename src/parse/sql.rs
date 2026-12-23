@@ -69,11 +69,74 @@ pub struct SqlSplitter {
     buf: Vec<u8>,
     in_str: bool,
     esc: bool,
+    /// `VALUES` 之后第一个 `(` 在 buf 里的偏移（0 = 还没定位到，或这不是 INSERT）
+    val_start: usize,
+    /// 单条语句缓冲上限。真实 dump 里常有「一条 INSERT 装整张表」—— 实测某批
+    /// `.sql.zip` 让一个 build 进程的 footprint 顶到 76 GB，被 macOS jetsam 直接 SIGKILL。
+    /// 超限就在元组边界（`),(` 处）切一刀，语义完全等价，内存变成有界。
+    max_stmt: usize,
+}
+
+fn env_bytes(name: &str, dflt: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1 << 20)
+        .unwrap_or(dflt)
 }
 
 impl SqlSplitter {
     pub fn new() -> Self {
-        SqlSplitter { buf: Vec::with_capacity(1 << 20), in_str: false, esc: false }
+        SqlSplitter {
+            buf: Vec::with_capacity(1 << 20),
+            in_str: false,
+            esc: false,
+            val_start: 0,
+            max_stmt: env_bytes("PII_GRAPH_MAX_STMT", 16 << 20),
+        }
+    }
+
+    /// 在 buf 开头一小段里定位 `VALUES (`，返回 `(` 的绝对偏移。
+    /// 只看语句头（前 64 KB），每条语句只做一次。
+    fn locate_values_open(&self) -> usize {
+        let n = self.buf.len().min(64 << 10);
+        let hay = &self.buf[..n];
+        let pat = b"values";
+        if hay.len() < pat.len() {
+            return 0;
+        }
+        let mut i = 0;
+        while i + pat.len() <= hay.len() {
+            if hay[i..i + pat.len()].eq_ignore_ascii_case(pat) {
+                let mut j = i + pat.len();
+                while j < hay.len() && (hay[j] as char).is_whitespace() {
+                    j += 1;
+                }
+                if j < hay.len() && hay[j] == b'(' {
+                    return j;
+                }
+                return 0;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    /// buf 结尾是不是「一个元组刚结束、后面还跟着逗号」（即 `),`），
+    /// 只有这种位置才是可以安全切断的地方。
+    fn at_tuple_sep(&self) -> bool {
+        let mut i = self.buf.len();
+        while i > 0 && (self.buf[i - 1] as char).is_whitespace() {
+            i -= 1;
+        }
+        if i == 0 || self.buf[i - 1] != b',' {
+            return false;
+        }
+        i -= 1;
+        while i > 0 && (self.buf[i - 1] as char).is_whitespace() {
+            i -= 1;
+        }
+        i > 0 && self.buf[i - 1] == b')'
     }
 
     /// 还没切出完整语句的残余字节数（用来算断点进度）
@@ -113,11 +176,38 @@ impl SqlSplitter {
                 }
                 continue;
             }
+            // 超大 INSERT 在元组边界切段：一条语句装整表时，整条语句缓冲能把进程顶到几十 GB
+            if *b == b'('
+                && self.val_start > 0
+                && self.buf.len() + (i - start) > self.max_stmt
+            {
+                // 先把 `(` 之前的字节落进 buf，才能判断逻辑尾部是不是正好在 `),` 上
+                self.buf.extend_from_slice(&chunk[start..i]);
+                start = i + 1;
+                if self.at_tuple_sep() {
+                    while matches!(self.buf.last(), Some(c) if (*c as char).is_whitespace()) {
+                        self.buf.pop();
+                    }
+                    if self.buf.last() == Some(&b',') {
+                        self.buf.pop();
+                    }
+                    self.buf.push(b';');
+                    let prefix: Vec<u8> = self.buf[..self.val_start].to_vec();
+                    out.push(self.take_buf());
+                    self.buf.extend_from_slice(&prefix);
+                    self.buf.push(b'(');
+                    self.val_start = prefix.len();
+                } else {
+                    self.buf.push(b'(');
+                }
+                continue;
+            }
             match *b {
                 b'\'' => self.in_str = true,
                 b';' => {
                     self.buf.extend_from_slice(&chunk[start..=i]);
                     out.push(self.take_buf());
+                    self.val_start = 0;
                     start = i + 1;
                 }
                 _ => {}
@@ -126,11 +216,15 @@ impl SqlSplitter {
         if start < chunk.len() {
             self.buf.extend_from_slice(&chunk[start..]);
         }
+        if self.val_start == 0 {
+            self.val_start = self.locate_values_open();
+        }
         out
     }
 
     pub fn finish(&mut self) -> Option<String> {
         if self.buf.iter().any(|b| !b.is_ascii_whitespace()) {
+            self.val_start = 0;
             Some(self.take_buf())
         } else {
             self.buf.clear();
@@ -712,6 +806,45 @@ fn extract_tuples<'a>(s: &'a str) -> Vec<Vec<Cow<'a, str>>> {
 mod tests {
     use super::*;
     use crate::model::Kind;
+
+    /// 「一条 INSERT 装整张表」必须被切成多条，且行数一条不丢。
+    /// 不切的话整条语句缓冲就是几十 GB —— 实测被 macOS jetsam SIGKILL 的直接原因。
+    #[test]
+    fn huge_insert_is_split_at_tuple_boundary() {
+        let n = 20000usize;
+        let mut sql = String::from("INSERT INTO `person` (`id`,`姓名`,`电话`) VALUES ");
+        for i in 0..n {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("({i},'张三{i}','1380013{:04}')", i % 10000));
+        }
+        sql.push(';');
+
+        // 故意把上限压到 256 KB，逼它切很多刀
+        let mut sp = SqlSplitter {
+            buf: Vec::new(),
+            in_str: false,
+            esc: false,
+            val_start: 0,
+            max_stmt: 256 << 10,
+        };
+        let mut stmts: Vec<String> = Vec::new();
+        for c in sql.as_bytes().chunks(4096) {
+            stmts.extend(sp.push(c));
+        }
+        if let Some(x) = sp.finish() {
+            stmts.push(x);
+        }
+        assert!(stmts.len() > 1, "应当被切成多条，实际 {}", stmts.len());
+        assert!(
+            stmts.iter().all(|s| s.trim_start().to_ascii_uppercase().starts_with("INSERT")),
+            "切开后的每一条都必须是完整 INSERT"
+        );
+        let mut p = SqlParser::new();
+        let rows: usize = stmts.iter().map(|s| p.parse(s).len()).sum();
+        assert_eq!(rows, n, "切分后行数必须与原语句一致");
+    }
 
     #[test]
     fn create_table_then_insert() {

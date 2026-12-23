@@ -235,6 +235,53 @@ pub fn rss_bytes() -> u64 {
     kb * 1024
 }
 
+/// 当前进程的物理 footprint（字节）—— **这才是 macOS jetsam 判死的依据**。
+///
+/// `ps -o rss=` 只统计真正驻留的页：被压缩进 compressor 的匿名页、已经换出的页都不算。
+/// 于是出现过这样的事：进度行显示「内存 1.0 GB」，jetsam 报告里这个进程是 76 GB，
+/// 系统按「最大进程」把它 SIGKILL 掉，而程序自己一直以为还有 3.7 GB 预算。
+/// `proc_pid_rusage(RUSAGE_INFO_V4)` 给出的 `ri_phys_footprint` 就是活动监视器/内核口径。
+#[cfg(target_os = "macos")]
+pub fn phys_footprint() -> u64 {
+    extern "C" {
+        fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::c_void)
+            -> libc::c_int;
+    }
+    const RUSAGE_INFO_V4: libc::c_int = 4;
+    // 结构体字段：uuid[16] 之后依次 user_time, system_time, pkg_idle_wkups,
+    // interrupt_wkups, pageins, wired_size, resident_size, phys_footprint …
+    // 用一块足够大的字节缓冲接住（v4 约 300 字节），只读第 8 个 u64，
+    // 避免为了一个数把整份 rusage_info_v4 抄进代码、抄错字段顺序又踩越界。
+    let mut buf = [0u64; 96];
+    let rc = unsafe {
+        proc_pid_rusage(
+            std::process::id() as libc::c_int,
+            RUSAGE_INFO_V4,
+            buf.as_mut_ptr() as *mut libc::c_void,
+        )
+    };
+    if rc != 0 {
+        return 0;
+    }
+    // buf[0..2] 是 16 字节 uuid，所以 ri_phys_footprint 落在第 (16+7*8)/8 = 9 个 u64
+    buf[9]
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn phys_footprint() -> u64 {
+    rss_bytes()
+}
+
+/// 进程真实内存占用：优先 footprint，取不到再退回 RSS。
+pub fn self_mem() -> u64 {
+    let f = phys_footprint();
+    if f > 0 {
+        f
+    } else {
+        rss_bytes()
+    }
+}
+
 /// macOS：通知 malloc 把已经释放的空闲页还给系统。
 /// 大 SQL 流式解析会产生海量短命的小字符串/Vec，malloc 会囤着空闲页导致 RSS 虚高；
 /// 系统本身内存紧张时，RSS 虚高加上 swap 接近打满会触发 vm_map_enter 失败，
