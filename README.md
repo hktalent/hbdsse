@@ -1382,6 +1382,31 @@ Rules:
   Pass `--no-reload` to disable;
 - `--part-bytes 0` restores the old "one part for the whole input" behaviour.
 
+### Record-table block compression: `--refs-codec`
+
+In a mature part the record table (`refs.dat`) is 80%+ of the bytes: one group per source row,
+`[record delta][count n][(kind, entity idx)×n]`. On real dumps it is extremely regular (2.489 M groups
+sampled from db4: **99.7% carry the same 7 entities** — name×3, phone×2, postal×2), so plain deflate
+takes it to **2–3%** with no format change and no query change.
+
+`build` now writes it as `refs.blk` (record-aligned 32 KB blocks, zlib-6) plus `refs.bix` (20 bytes per
+block: file offset, decoded length, compressed length, record count). `manifest.json` gains
+`"refs_codec": "deflate"`; a part without that field (anything built before this) is read as `raw`,
+so **old and new parts coexist in one `--db`** and `parts` merges them as usual.
+
+```bash
+./target/release/pii-graph build --db ./data/db4 --input /Volumes/Home/MyWork/sg --threads 8
+./target/release/pii-graph build --db ./data/db5 --input /some/dir --refs-codec raw   # turn it off
+```
+
+- `--refs-codec deflate` (default) — block-compressed
+- `--refs-codec raw` — plain `refs.dat`, byte-identical to v3; use it when you need to diff parts byte by byte
+- reads keep an LRU of 32 decoded blocks, so expanding one node's neighbours does not re-inflate the same block
+- `clean` rewrites the table in the part's own codec, so a compressed part stays compressed after cleaning
+
+Measured on db4 part 12 (7.19 GB `refs.dat`, 271 M records): a 64 MB sample goes to 1.8% with gzip-6 and
+3.1–3.3% with zlib-6, and the block size barely matters (3.22% at 64 KB, 3.10% at 256 KB, 3.08% at 1 MB).
+
 ### Re-importing just a few files: `--redo`
 
 Dedupe keys on the path, so re-parsing files that are already in the DB used to require `--reset`

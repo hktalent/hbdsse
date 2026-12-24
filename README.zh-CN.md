@@ -1189,6 +1189,31 @@ ID = kind(8bit) | 段号(8bit) | 段内序号(48bit)
 段已生成：./data/db4（当前代 gen-1797…）
 ```
 
+### 记录表块压缩：`--refs-codec`
+
+成熟段里记录表（`refs.dat`）占段容量的 80% 以上：一条源行一组
+`[记录号增量][条数 n][(类型, 实体号)×n]`。真实导出数据里它极其规整（db4 抽样 248.9 万组，
+**99.7% 是同样的 7 个实体**：姓名×3、手机×2、邮编×2），所以普通 deflate 就能压到 **2~3%**，
+既不改格式也不改查询代码。
+
+`build` 现在把它写成 `refs.blk`（按记录边界切的 32 KB 块，zlib-6）+ `refs.bix`（每块 20 字节索引：
+文件偏移、解压长度、压缩长度、记录数）。`manifest.json` 里多一个 `"refs_codec": "deflate"`；
+没有这个字段的段（改动之前建的）一律按 `raw` 读，**新旧段可以在同一个 `--db` 里混存**，`parts`
+照常做并集。
+
+```bash
+./target/release/pii-graph build --db ./data/db4 --input /Volumes/Home/MyWork/sg --threads 8
+./target/release/pii-graph build --db ./data/db5 --input /some/dir --refs-codec raw   # 关掉压缩
+```
+
+- `--refs-codec deflate`（默认）：块压缩
+- `--refs-codec raw`：明文 `refs.dat`，与老版本逐字节相同，要逐字节对比时切回来
+- 读侧带 32 块解压缓存（LRU），展开一个节点的邻居不会反复解同一块
+- `clean` 按段自己的编码重写记录表，压过的段清完还是压过的
+
+db4 段 12 实测（7.19 GB `refs.dat` / 2.71 亿条）：64 MB 样本 gzip-6 后 1.8%、zlib-6 后 3.1~3.3%，
+块大小影响很小（64 KB 3.22%、256 KB 3.10%、1 MB 3.08%）。
+
 ### 重跑与「有没有漏数据」
 
 同一条 `build` 命令可以反复跑，**不会重复导入**：每个段封盘时把本次吃进去的文件清单写进

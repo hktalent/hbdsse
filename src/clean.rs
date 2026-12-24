@@ -545,7 +545,8 @@ fn est_need(dir: &Path, kinds: &[bool; KIND_COUNT]) -> Result<u64> {
             n += fs::metadata(dir.join(&f)).map(|m| m.len()).unwrap_or(0);
         }
     }
-    for f in ["refs.dat", "refs.idx"] {
+    // 记录表可能是 raw（refs.dat）也可能是块压缩（refs.blk + refs.bix），按实际存在的统计
+    for f in ["refs.dat", "refs.idx", seg::REFS_BLK, seg::REFS_BIX] {
         n += fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0);
     }
     Ok(n)
@@ -604,7 +605,11 @@ fn rewrite(
 
     // ---- 记录表：按记录号顺序扫，过滤掉指向被清实体的引用
     let mut live = Bits::new(st.records_old);
-    let (recs_new, refs_new, edges_new, max_rec) = rewrite_refs(dir, tmp, remaps, &mut live)?;
+    // 记录表按原段的编码重写：raw 段继续 raw，deflate 段继续 deflate，
+    // 否则 manifest 说一套、文件里是另一套，读侧会直接解析崩
+    let refs_codec = seg::ref_codec_of(man);
+    let (recs_new, refs_new, edges_new, max_rec) =
+        rewrite_refs(dir, tmp, remaps, &mut live, refs_codec)?;
     st.records_new = recs_new;
     st.refs_new = refs_new;
     st.edges_new = edges_new;
@@ -674,9 +679,10 @@ fn rewrite_refs(
     tmp: &Path,
     remaps: &[Option<Remap>],
     live: &mut Bits,
+    codec: seg::RefCodec,
 ) -> Result<(u64, u64, u64, u64)> {
-    let mut fed = Feed::open(&dir.join("refs.dat"), 1 << 23)?;
-    let mut rf = BufWriter::with_capacity(1 << 22, File::create(tmp.join("refs.dat"))?);
+    let mut fed = seg::RefSeqReader::open(dir, codec)?;
+    let mut rf = seg::RefBlockWriter::create(tmp, codec)?;
     let mut ri = BufWriter::with_capacity(1 << 20, File::create(tmp.join("refs.idx"))?);
     let mut off: u64 = 0;
     let mut prev_rec: u64 = 0;
@@ -732,7 +738,7 @@ fn rewrite_refs(
             buf.push(*k);
             seg::put_vu(&mut buf, *i as u64);
         }
-        rf.write_all(&buf)?;
+        rf.record(&buf)?;
         off += buf.len() as u64;
         nrec += 1;
         nref += nw as u64;
@@ -748,7 +754,7 @@ fn rewrite_refs(
             );
         }
     }
-    rf.flush()?;
+    rf.finish()?;
     ri.flush()?;
     Ok((nrec, nref, edges, last_rec))
 }

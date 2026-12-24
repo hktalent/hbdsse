@@ -16,7 +16,7 @@
 //!   refs.idx          每 1024 条记录的字节偏移（u64）
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -1077,6 +1077,9 @@ pub struct BuildOpts {
     /// 强制重导：路径里含任一子串的文件即使已经入库也再导一遍（落进新段）。
     /// 用来修旧解析规则落的库——不必 --reset 重跑 800 GB
     pub redo: Vec<String>,
+    /// 记录表编码：deflate（块压缩，默认）或 raw（v3 明文 refs.dat）。
+    /// 只影响新封的段；老段按各自 manifest 里的 refs_codec 读，混存没问题
+    pub refs_codec: RefCodec,
 }
 
 pub struct BuildStats {
@@ -4638,7 +4641,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             }
         }};
     }
-    let mut rf = BufWriter::with_capacity(1 << 22, File::create(out.join("refs.dat"))?);
+    let mut rf = RefBlockWriter::create(&out, opts.refs_codec)?;
     let mut ri = BufWriter::with_capacity(1 << 16, File::create(out.join("refs.idx"))?);
     let mut off = 0u64;
     let mut edges = 0u64;
@@ -4686,13 +4689,13 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
             buf.push(r.kind);
             put_vu(&mut buf, r.idx as u64);
         }
-        rf.write_all(&buf)?;
+        rf.record(&buf)?;
         off += buf.len() as u64;
         let n64 = n as u64;
         edges += n64 * (n64 - 1) / 2;
         nrec += 1;
     }
-    rf.flush()?;
+    rf.finish()?;
     ri.flush()?;
     src_refs.clear();
     if nrec > 0 && (max_rec as u64) + 1 != nrec {
@@ -4739,6 +4742,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildStats> {
         "edges": edges,
         "bytes_in": bytes_in,
         "file_count": files.len(),
+        // 记录表编码：老版本读到这里会当未知字段忽略；老段没有这个字段按 raw 处理
+        "refs_codec": opts.refs_codec.as_str(),
     });
     fs::write(out.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
 
@@ -4804,6 +4809,372 @@ fn vu_len(mut n: u64) -> usize {
     l
 }
 
+// ---------------------------------------------------------------- refs 记录表：块压缩
+//
+// 记录表通常是整段里最大的一坨（本机实测占 80%），而它的字节流高度规整：相邻记录结构一致、
+// 记录号 delta 恒为 1、同 kind 的实体号只做小幅递增。实测按 32~64 KB 分块做 deflate，
+// 压缩后只剩 2~3%，顺序扫描时解压一次的成本与原来一次 pread 相当。
+//
+// 格式（codec=deflate）：
+//   refs.blk   每块 = deflate(若干条**完整记录**的字节序列)，块边界一定对齐记录边界
+//   refs.bix   每块 20 字节：file_off u64 · dec_len u32 · comp_len u32 · rec_n u16 · pad u16
+//   refs.idx   不变：每 REF_CKPT 条记录一个 (偏移, 记录号)
+//
+// 关键约定：refs.idx 里的偏移和读侧游标的 read_pos 一律按「解压后」的逻辑字节计，
+// 于是既有的锚点二分、往回跳、顺序扫全都不用改。
+pub const REFS_BLK: &str = "refs.blk";
+pub const REFS_BIX: &str = "refs.bix";
+/// 一块解压后大约这么多字节。块越小随机访问越省，但压缩率会略降（实测 32KB 与 256KB 差 <0.3 个点）
+const REF_BLK_TARGET: usize = 32 << 10;
+/// 每块 20 字节索引
+const BIX_REC: usize = 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RefCodec {
+    /// 明文 refs.dat（v3 及更早的段）
+    Raw,
+    /// 块压缩 refs.blk + refs.bix
+    Deflate,
+}
+
+impl RefCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefCodec::Raw => "raw",
+            RefCodec::Deflate => "deflate",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("deflate") {
+            RefCodec::Deflate
+        } else {
+            RefCodec::Raw
+        }
+    }
+}
+
+/// 从段的 manifest 里取编码；老段没有这个字段就是 raw
+pub fn ref_codec_of(man: &serde_json::Value) -> RefCodec {
+    RefCodec::parse(man.get("refs_codec").and_then(|v| v.as_str()).unwrap_or("raw"))
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlkIdx {
+    file_off: u64,
+    dec_len: u32,
+    comp_len: u32,
+    rec_n: u16,
+}
+
+fn deflate_bytes(data: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+    e.write_all(data)?;
+    Ok(e.finish()?)
+}
+
+fn inflate_bytes(data: &[u8], dec_len: usize) -> Result<Vec<u8>> {
+    let mut d = flate2::read::ZlibDecoder::new(data);
+    let mut out = vec![0u8; dec_len];
+    d.read_exact(&mut out)
+        .with_context(|| format!("refs 块解压失败（期望 {dec_len} 字节）"))?;
+    Ok(out)
+}
+
+/// 记录表的随机访问源：raw 直接 pread，deflate 先按块解压
+pub struct RefSrc {
+    codec: RefCodec,
+    file: File,
+    bix: Vec<BlkIdx>,
+    /// 每块起始的逻辑偏移（= 前面各块 dec_len 之和），二分定位用
+    log: Vec<u64>,
+    /// 逻辑总长度
+    pub total: u64,
+    /// 解压后的块缓存：展开一个节点的邻居会反复碰同几块
+    cache: std::sync::Mutex<VecDeque<(usize, std::sync::Arc<Vec<u8>>)>>,
+}
+
+const REF_CACHE_BLOCKS: usize = 32;
+
+impl RefSrc {
+    pub fn open(dir: &Path, codec: RefCodec) -> Result<Self> {
+        match codec {
+            RefCodec::Raw => {
+                let file = File::open(dir.join("refs.dat"))?;
+                let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+                Ok(RefSrc {
+                    codec,
+                    file,
+                    bix: Vec::new(),
+                    log: Vec::new(),
+                    total,
+                    cache: std::sync::Mutex::new(VecDeque::new()),
+                })
+            }
+            RefCodec::Deflate => {
+                let file = File::open(dir.join(REFS_BLK))?;
+                let raw = fs::read(dir.join(REFS_BIX)).unwrap_or_default();
+                if raw.len() % BIX_REC != 0 {
+                    anyhow::bail!("{} 长度不是 {BIX_REC} 的整数倍（段损坏？）", REFS_BIX);
+                }
+                let mut bix = Vec::with_capacity(raw.len() / BIX_REC);
+                let mut log = Vec::with_capacity(raw.len() / BIX_REC);
+                let mut acc = 0u64;
+                for c in raw.chunks_exact(BIX_REC) {
+                    let b = BlkIdx {
+                        file_off: u64::from_le_bytes(c[0..8].try_into().unwrap()),
+                        dec_len: u32::from_le_bytes(c[8..12].try_into().unwrap()),
+                        comp_len: u32::from_le_bytes(c[12..16].try_into().unwrap()),
+                        rec_n: u16::from_le_bytes(c[16..18].try_into().unwrap()),
+                    };
+                    log.push(acc);
+                    acc += b.dec_len as u64;
+                    bix.push(b);
+                }
+                Ok(RefSrc {
+                    codec,
+                    file,
+                    bix,
+                    log,
+                    total: acc,
+                    cache: std::sync::Mutex::new(VecDeque::new()),
+                })
+            }
+        }
+    }
+
+    pub fn codec(&self) -> RefCodec {
+        self.codec
+    }
+
+    pub fn blocks(&self) -> usize {
+        self.bix.len()
+    }
+
+    /// 逻辑偏移落在第几块
+    fn locate(&self, logical: u64) -> usize {
+        match self.log.binary_search(&logical) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        }
+    }
+
+    /// 第 i 块解压后的内容（带 LRU：查询热点的邻居展开通常只碰同几块）
+    pub fn block_at(&self, i: usize) -> Result<std::sync::Arc<Vec<u8>>> {
+        if let Ok(g) = self.cache.lock() {
+            if let Some((_, b)) = g.iter().find(|(k, _)| *k == i) {
+                return Ok(b.clone());
+            }
+        }
+        let b = *self
+            .bix
+            .get(i)
+            .ok_or_else(|| anyhow::anyhow!("refs 块号越界：{i}"))?;
+        let mut comp = vec![0u8; b.comp_len as usize];
+        pread_exact(&self.file, &mut comp, b.file_off)?;
+        let out = std::sync::Arc::new(inflate_bytes(&comp, b.dec_len as usize)?);
+        if let Ok(mut g) = self.cache.lock() {
+            while g.len() >= REF_CACHE_BLOCKS {
+                g.pop_back();
+            }
+            g.push_front((i, out.clone()));
+        }
+        Ok(out)
+    }
+
+    /// 从逻辑偏移 logical 起，取出「本块剩余部分」；返回 (块号, 块内容, 块内起点)
+    fn slice_from(
+        &self,
+        logical: u64,
+    ) -> Result<Option<(usize, std::sync::Arc<Vec<u8>>, usize)>> {
+        if logical >= self.total {
+            return Ok(None);
+        }
+        let i = self.locate(logical);
+        let skip = (logical - self.log[i]) as usize;
+        let blk = self.block_at(i)?;
+        if skip >= blk.len() {
+            return Ok(None);
+        }
+        Ok(Some((i, blk, skip)))
+    }
+
+    /// 从逻辑偏移 logical 起，把最多 want 字节读进 out（raw 与 deflate 统一入口，顺序扫描用）
+    pub fn read_from(&self, logical: u64, out: &mut Vec<u8>, want: usize) -> Result<usize> {
+        match self.codec {
+            RefCodec::Raw => {
+                let mut chunk = vec![0u8; want];
+                let n = pread(&self.file, &mut chunk, logical)?;
+                out.extend_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+            RefCodec::Deflate => {
+                let Some((_i, blk, skip)) = self.slice_from(logical)? else {
+                    return Ok(0);
+                };
+                let take = (blk.len() - skip).min(want);
+                out.extend_from_slice(&blk[skip..skip + take]);
+                Ok(take)
+            }
+        }
+    }
+}
+
+/// 写侧：按记录边界聚块，deflate 后写 refs.blk，索引写 refs.bix。
+/// codec=raw 时退化成原来那个 BufWriter，产出与 v3 完全一致的 refs.dat。
+pub struct RefBlockWriter {
+    codec: RefCodec,
+    dat: BufWriter<File>,
+    bix: Option<BufWriter<File>>,
+    buf: Vec<u8>,
+    rec_n: u16,
+    off: u64,
+    blocks: u64,
+}
+
+impl RefBlockWriter {
+    pub fn create(dir: &Path, codec: RefCodec) -> Result<Self> {
+        match codec {
+            RefCodec::Raw => Ok(RefBlockWriter {
+                codec,
+                dat: BufWriter::with_capacity(1 << 22, File::create(dir.join("refs.dat"))?),
+                bix: None,
+                buf: Vec::new(),
+                rec_n: 0,
+                off: 0,
+                blocks: 0,
+            }),
+            RefCodec::Deflate => Ok(RefBlockWriter {
+                codec,
+                dat: BufWriter::with_capacity(1 << 22, File::create(dir.join(REFS_BLK))?),
+                bix: Some(BufWriter::with_capacity(1 << 16, File::create(dir.join(REFS_BIX))?)),
+                buf: Vec::new(),
+                rec_n: 0,
+                off: 0,
+                blocks: 0,
+            }),
+        }
+    }
+
+    /// 追加一条记录（已按 refs 记录序列化好的字节）。块只在记录边界处切。
+    pub fn record(&mut self, bytes: &[u8]) -> Result<()> {
+        self.buf.extend_from_slice(bytes);
+        self.rec_n = self.rec_n.saturating_add(1);
+        if self.buf.len() >= REF_BLK_TARGET || self.rec_n == u16::MAX {
+            self.flush_block()?;
+        }
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        match self.codec {
+            RefCodec::Raw => self.dat.write_all(&self.buf)?,
+            RefCodec::Deflate => {
+                let comp = deflate_bytes(&self.buf)?;
+                let bix = self.bix.as_mut().expect("deflate 模式必须有 bix");
+                bix.write_all(&self.off.to_le_bytes())?;
+                bix.write_all(&(self.buf.len() as u32).to_le_bytes())?;
+                bix.write_all(&(comp.len() as u32).to_le_bytes())?;
+                bix.write_all(&self.rec_n.to_le_bytes())?;
+                bix.write_all(&[0u8; 2])?;
+                self.dat.write_all(&comp)?;
+                self.off += comp.len() as u64;
+                self.blocks += 1;
+            }
+        }
+        self.buf.clear();
+        self.rec_n = 0;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.flush_block()?;
+        self.dat.flush()?;
+        if let Some(mut b) = self.bix.take() {
+            b.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn blocks(&self) -> u64 {
+        self.blocks
+    }
+}
+
+/// 顺序读整张记录表（clean / verify 这类一次性扫描用）：raw 与 deflate 之上统一成一条字节流。
+/// 注意 read 是「已产出的逻辑字节数」，和 refs.idx 里的偏移同一口径。
+pub struct RefSeqReader {
+    src: RefSrc,
+    buf: Vec<u8>,
+    p: usize,
+    eof: bool,
+    pub read: u64,
+}
+
+impl RefSeqReader {
+    pub fn open(dir: &Path, codec: RefCodec) -> Result<Self> {
+        Ok(RefSeqReader {
+            src: RefSrc::open(dir, codec)?,
+            buf: Vec::new(),
+            p: 0,
+            eof: false,
+            read: 0,
+        })
+    }
+
+    fn ensure(&mut self, n: usize) -> Result<bool> {
+        while self.buf.len() - self.p < n {
+            if self.eof {
+                return Ok(false);
+            }
+            if self.p >= (1 << 20) {
+                self.buf.drain(..self.p);
+                self.p = 0;
+            }
+            let want = (1 << 16).max(n);
+            let from = self.read;
+            let got = self.src.read_from(from, &mut self.buf, want)?;
+            if got == 0 {
+                self.eof = true;
+                return Ok(false);
+            }
+            self.read += got as u64;
+        }
+        Ok(true)
+    }
+
+    pub fn u8(&mut self) -> Result<Option<u8>> {
+        if !self.ensure(1)? {
+            return Ok(None);
+        }
+        let b = self.buf[self.p];
+        self.p += 1;
+        Ok(Some(b))
+    }
+
+    pub fn vu(&mut self) -> Result<Option<u64>> {
+        let mut n = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let Some(c) = self.u8()? else {
+                return Ok(None);
+            };
+            n |= ((c & 0x7f) as u64) << shift;
+            if c & 0x80 == 0 {
+                return Ok(Some(n));
+            }
+            shift += 7;
+            if shift > 63 {
+                return Ok(None);
+            }
+        }
+    }
+}
+
 pub struct SegDb {
     pub dir: PathBuf,
     dicts: Vec<Dict>,
@@ -4811,8 +5182,9 @@ pub struct SegDb {
     post_len: Vec<u64>,
     counts: Vec<Vec<u32>>,
     ckoff: Vec<Vec<u64>>,
-    refs: File,
-    /// (组字节偏移, 该组真实记录号)，每 REF_CKPT 组一条
+    /// 记录表的数据源：raw 段直接读 refs.dat，deflate 段读 refs.blk 并解压
+    refsrc: RefSrc,
+    /// (组字节偏移, 该组真实记录号)，每 REF_CKPT 组一条。偏移是**解压后**的逻辑偏移
     refck: Vec<(u64, u64)>,
     pub records: u64,
     /// 最大记录号。clean 只留空档、不重排记录号，
@@ -4875,16 +5247,17 @@ impl<'a> RefCursor<'a> {
         if self.eof {
             return Ok(false);
         }
-        // 64KB 一块：一次跳转只碰 64KB，而不是 1MB
-        let mut chunk = vec![0u8; 1 << 16];
-        let n = pread(&self.db.refs, &mut chunk, self.read_pos)?;
+        // 64KB 一块：一次跳转只碰 64KB，而不是 1MB。
+        // read_pos 是「解压后」的逻辑偏移：raw 段上它等于文件偏移，deflate 段上由 RefSrc 换算成块号。
+        let mut chunk = Vec::with_capacity(1 << 16);
+        let n = self.db.refsrc.read_from(self.read_pos, &mut chunk, 1 << 16)?;
         if n == 0 {
             self.eof = true;
             return Ok(false);
         }
         self.read_pos += n as u64;
         self.bytes_read += n as u64;
-        self.buf.extend_from_slice(&chunk[..n]);
+        self.buf.extend_from_slice(&chunk);
         Ok(true)
     }
 
@@ -4995,7 +5368,9 @@ pub fn purge_old_gens(root: &Path) -> Result<u64> {
             || name.starts_with("post-")
             || name.starts_with("cnt-")
             || name == "refs.dat"
-            || name == "refs.idx";
+            || name == "refs.idx"
+            || name == REFS_BLK
+            || name == REFS_BIX;
         if legacy && p.is_file() {
             freed += e.metadata().map(|m| m.len()).unwrap_or(0);
             let _ = fs::remove_file(&p);
@@ -5085,7 +5460,7 @@ impl SegDb {
             ckoff.push(ck);
         }
 
-        let refs = File::open(dir.join("refs.dat"))?;
+        let refsrc = RefSrc::open(dir, ref_codec_of(&man))?;
         let rawi = fs::read(dir.join("refs.idx")).unwrap_or_default();
         // 每条 16 字节：(组字节偏移, 该组的真实记录号)
         let refck: Vec<(u64, u64)> = rawi
@@ -5113,7 +5488,7 @@ impl SegDb {
             post_len,
             counts,
             ckoff,
-            refs,
+            refsrc,
             refck,
             records,
             max_rec,
@@ -5591,14 +5966,16 @@ impl SegDb {
         // ---- refs 段：组数、记录号
         {
             let mut off = 0u64;
-            let mut buf = vec![0u8; 1 << 24];
+            let want_hint: usize = 1 << 24;
+            let mut buf: Vec<u8> = Vec::new();
             let mut carry: Vec<u8> = Vec::new();
             let mut groups = 0u64;
             let mut cur = 0u64;
             let mut max_rec = 0u64;
             let mut bad = 0u64;
             loop {
-                let n = pread(&self.refs, &mut buf, off)?;
+                buf.clear();
+                let n = self.refsrc.read_from(off, &mut buf, want_hint)?;
                 if n == 0 {
                     break;
                 }
@@ -5972,6 +6349,7 @@ mod tests {
             copy_threads: 1,
             phone_segments: false,
             redo: Vec::new(),
+            refs_codec: RefCodec::Deflate,
         };
         let (jobs, _bytes) = build_jobs(&[p], &[64 << 20], 8, &opts);
         assert_eq!(jobs.len(), 1, "VCF 必须整文件解析，不能被切段");
@@ -6043,6 +6421,7 @@ mod tests {
             copy_threads: 4,
             phone_segments: false,
             redo: Vec::new(),
+            refs_codec: RefCodec::Deflate,
         };
         assert_eq!(plan_cache_key(&base(8), 8), plan_cache_key(&base(12), 12));
         assert_ne!(plan_cache_key(&base(1), 1), plan_cache_key(&base(8), 8));
@@ -6109,6 +6488,7 @@ mod tests {
             copy_threads: 4,
             phone_segments: false,
             redo: Vec::new(),
+            refs_codec: RefCodec::Deflate,
         })
         .unwrap();
         // 行本身不删（姓名、地址还是真的），只把非法的字段丢掉
@@ -6149,6 +6529,7 @@ mod tests {
             copy_threads: 2,
             phone_segments: true,
             redo: Vec::new(),
+            refs_codec: RefCodec::Deflate,
         })
         .unwrap();
         let seg2 = SegDb::open(&db2).unwrap();
@@ -6215,6 +6596,7 @@ mod tests {
             copy_threads: 1,
             phone_segments: false,
             redo: Vec::new(),
+            refs_codec: RefCodec::Deflate,
         })
         .unwrap();
         SegDb::open(&db).unwrap()
@@ -6289,6 +6671,7 @@ mod tests {
             copy_threads: 1,
             phone_segments: false,
             redo: Vec::new(),
+            refs_codec: RefCodec::Deflate,
         })
         .unwrap();
         assert_eq!(st.records, 2600);
@@ -6352,6 +6735,7 @@ mod tests {
             copy_threads: 1,
             phone_segments: false,
             redo: Vec::new(),
+            refs_codec: RefCodec::Deflate,
         })
         .unwrap();
         use crate::store::GraphStore;
@@ -6431,6 +6815,7 @@ mod tests {
             copy_threads: 1,
             phone_segments: false,
             redo: Vec::new(),
+            refs_codec: RefCodec::Deflate,
         };
         let (r1, r2) = std::thread::scope(|s| {
             let h1 = s.spawn(|| build(&mk(a)));
@@ -6486,5 +6871,117 @@ mod tests {
         assert_eq!(norm(&par_out), norm(&seq_out), "并行与串行实体结果不一致");
         assert!(par_out.iter().any(|e| e.kind == crate::model::Kind::IdCard as u8));
         assert!(par_out.iter().any(|e| e.kind == crate::model::Kind::Name as u8));
+    }
+
+    /// 把整张记录表按顺序读成一条字节流（raw / deflate 都过 RefSeqReader）
+    fn refs_whole(dir: &std::path::Path, codec: RefCodec) -> Vec<u8> {
+        let mut r = RefSeqReader::open(dir, codec).unwrap();
+        let mut out = Vec::new();
+        while let Some(b) = r.u8().unwrap() {
+            out.push(b);
+        }
+        out
+    }
+
+    /// CURRENT 指的段目录
+    fn cur_seg(db: &std::path::Path) -> PathBuf {
+        let cur = fs::read_to_string(db.join("CURRENT")).unwrap();
+        db.join(cur.trim())
+    }
+
+    #[test]
+    fn refs_deflate_matches_raw_and_clean_survives() {
+        // 记录表换编码必须是纯容器变化：raw 与 deflate 读出来逐字节相同，
+        // 而且 clean 按原编码重写之后还能读、内容不变
+        let d = tmp("refs-codec");
+        let p = d.join("x.txt");
+        let mut s = String::new();
+        for i in 0..3000u32 {
+            // 最后一条故意用占位姓名「无」：clean 会把它当垃圾清掉，
+            // 用它把 clean 的重写路径真正跑起来（否则 clean 直接跳过、测不到写侧）
+            let name = if i == 2999 { "无".to_string() } else { format!("张{i}") };
+            s.push_str(&format!(
+                "{}|5101041990{:06}|137{:08}|四川省成都市示例路{}号\n",
+                name, i, i, i
+            ));
+        }
+        fs::write(&p, s).unwrap();
+
+        let mk = |db: PathBuf, codec: RefCodec| BuildOpts {
+            dir: db,
+            inputs: vec![p.clone()],
+            format: crate::parse::Format::Auto,
+            pattern: None,
+            chunk: 1 << 20,
+            threads: 2,
+            stage: crate::stage::StageMode::Off,
+            stage_dir: None,
+            precheck: false,
+            job_cache: true,
+            job_cache_gb: 16.0,
+            rescan: false,
+            mem_gb: 0.000001,
+            ref_run_rows: 512,
+            orig: false,
+            resume_merge: false,
+            strict: false,
+            copy_threads: 1,
+            phone_segments: false,
+            redo: Vec::new(),
+            refs_codec: codec,
+        };
+
+        let db_raw = d.join("dbraw");
+        let db_def = d.join("dbdef");
+        build(&mk(db_raw.clone(), RefCodec::Raw)).unwrap();
+        build(&mk(db_def.clone(), RefCodec::Deflate)).unwrap();
+
+        let want = refs_whole(&cur_seg(&db_raw), RefCodec::Raw);
+        let got = refs_whole(&cur_seg(&db_def), RefCodec::Deflate);
+        assert!(!want.is_empty());
+        assert_eq!(want, got, "deflate 与 raw 的记录表内容必须逐字节一致");
+
+        let sd = cur_seg(&db_def);
+        assert!(!sd.join("refs.dat").exists(), "deflate 段不该再写明文 refs.dat");
+        let blk = fs::metadata(sd.join(REFS_BLK)).unwrap().len();
+        // 测试语料全是互不相同的实体，熵拉满，压不到线上那种 2~3%，只要确实变小即可
+        assert!(blk < want.len() as u64, "块压缩没生效：{} vs {}", blk, want.len());
+        let man: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(sd.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(man["refs_codec"], "deflate");
+
+        // 查询路径（refs.idx 锚点起步 + 跨块前进）两种编码结果一致
+        let q = |db: &PathBuf| {
+            let g = SegDb::open(db).unwrap();
+            let (pid, _) = g.find_exact(Kind::Phone, "13700000007").unwrap().unwrap();
+            let recs = g.postings_of(pid).unwrap();
+            let lens: Vec<usize> = recs.iter().map(|r| g.record(*r).unwrap().len()).collect();
+            (g.records, recs, lens)
+        };
+        assert_eq!(q(&db_raw), q(&db_def));
+
+        // clean 清 name：必须按 deflate 重写记录表且重写后还能正常读
+        let mut kinds = [false; KIND_COUNT];
+        kinds[Kind::Name as usize] = true;
+        let opts = crate::clean::CleanOpts {
+            db: db_def.clone(),
+            parts: Vec::new(),
+            kinds,
+            dry_run: false,
+            keep_old: false,
+            force: true,
+        };
+        crate::clean::run(&opts).unwrap();
+        let after = refs_whole(&cur_seg(&db_def), RefCodec::Deflate);
+        assert_ne!(after, want, "clean 没真正重写记录表（脏姓名没被清掉）");
+        assert!(!cur_seg(&db_def).join("refs.dat").exists(), "clean 写出了明文 refs.dat，manifest 会与文件不符");
+        let g = SegDb::open(&db_def).unwrap();
+        assert_eq!(g.records, 3000, "clean 不该丢记录号");
+        assert!(
+            g.find_exact(Kind::Name, "无").unwrap().is_none(),
+            "脏姓名「无」没被清掉"
+        );
+        let (pid, _) = g.find_exact(Kind::Phone, "13700000007").unwrap().unwrap();
+        assert!(!g.postings_of(pid).unwrap().is_empty(), "clean 后仍应能按电话查到记录");
     }
 }

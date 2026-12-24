@@ -245,6 +245,10 @@ enum Cmd {
         /// （结果落进新段，旧段保留；查询取并集）。用来修旧规则落的库，不必 --reset
         #[arg(long)]
         redo: Vec<String>,
+        /// 记录表（refs）落盘编码：deflate = 按 32KB 块 zlib 压缩（默认，规整数据实测压到 2~3%），
+        /// raw = v3 明文 refs.dat。只影响新封的段；老段仍按各自 manifest 里的 refs_codec 读
+        #[arg(long, default_value = "deflate")]
+        refs_codec: String,
         /// 分批封段的批次上限（GB，可带小数；0 = 不分批，整批封一段）。
         /// 给大语料用：每批解析完就独立封成一段、登记进 PARTS，马上可查，
         /// 磁盘峰值只跟一批有关，不用等全量跑完才见到数据
@@ -1161,6 +1165,7 @@ fn main() -> Result<()> {
             copy_threads,
             phone_segments,
             redo,
+            refs_codec,
             part_bytes,
         } => {
             // 看门狗放在最前面：真正的构建跑在子进程里，被信号打死能自动从断点续
@@ -1196,6 +1201,7 @@ fn main() -> Result<()> {
                 copy_threads,
                 phone_segments: matches!(phone_segments.as_str(), "on" | "true" | "1" | "yes"),
                 redo,
+                refs_codec: seg_db::RefCodec::parse(&refs_codec),
             };
 
             // 分批封段：一次 build 只封一段，全量 800 GB 要等全部解析完才见到数据，
