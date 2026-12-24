@@ -33,6 +33,8 @@ pub struct RepackOpts {
     pub dry_run: bool,
     /// 并行段数（每段一条 zlib 流，内存几十 KB）
     pub jobs: usize,
+    /// 只修 manifest 的 max_record（不换编码、不动数据文件）
+    pub fix_max_rec: bool,
 }
 
 pub struct Stat {
@@ -58,6 +60,129 @@ fn write_manifest(dir: &Path, mut man: serde_json::Value, codec: RefCodec) -> Re
     fs::write(&tmp, txt)?;
     fs::rename(&tmp, dir.join("manifest.json"))?;
     Ok(())
+}
+
+fn varint(b: &[u8], p: &mut usize) -> Option<u64> {
+    let mut n = 0u64;
+    let mut shift = 0u32;
+    while *p < b.len() {
+        let c = b[*p];
+        *p += 1;
+        n |= ((c & 0x7f) as u64) << shift;
+        if c & 0x80 == 0 {
+            return Some(n);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+    None
+}
+
+/// 记录表真实的最后一个记录号：refs.idx 最后一个检查点给出「某组偏移 + 该组记录号」，
+/// 从那里扫到文件尾（最多 1024 组）就够了，不用扫整段。
+/// 早期几个大段的 manifest 把 max_record 写成了「记录数-1」，而记录号有空洞、
+/// 真实最大值更大 —— 这个低估会让越界判断把尾部记录当非法，查询直接读不到。
+fn true_max_rec(dir: &Path, codec: RefCodec) -> Result<Option<u64>> {
+    let idx = fs::read(dir.join("refs.idx")).unwrap_or_default();
+    if idx.is_empty() {
+        return Ok(None);
+    }
+    if idx.len() % 16 != 0 {
+        anyhow::bail!("refs.idx 长度不是 16 的整数倍，段可能损坏");
+    }
+    let c = idx.chunks_exact(16).last().unwrap();
+    let off = u64::from_le_bytes(c[..8].try_into().unwrap());
+    let rec0 = u64::from_le_bytes(c[8..].try_into().unwrap());
+
+    let src = seg::RefSrc::open(dir, codec)?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut p = off;
+    loop {
+        let n = src.read_from(p, &mut buf, 1 << 16)?;
+        if n == 0 {
+            break;
+        }
+        p += n as u64;
+    }
+
+    let mut q = 0usize;
+    let mut cur = rec0;
+    let mut last = rec0;
+    let mut first = true;
+    while q < buf.len() {
+        let start = q;
+        let Some(d) = varint(&buf, &mut q) else { break };
+        let Some(&n) = buf.get(q) else { break };
+        q += 1;
+        let mut ok = true;
+        for _ in 0..n {
+            if buf.get(q).is_none() {
+                ok = false;
+                break;
+            }
+            q += 1;
+            if varint(&buf, &mut q).is_none() {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            q = start;
+            break;
+        }
+        if !first {
+            cur = cur.saturating_add(d);
+        }
+        first = false;
+        last = cur;
+    }
+    Ok(Some(last))
+}
+
+/// 修 manifest 的 max_record（只改这一个字段，不动任何数据文件）
+pub fn fix_max_rec(opts: &RepackOpts) -> Result<Vec<(String, u64, u64)>> {
+    let _gate = parts::lock_build_gate(&opts.db, true)?;
+    let mut list = parts::list_or_seed(&opts.db)?;
+    if !opts.parts.is_empty() {
+        let want: Vec<&str> = opts.parts.iter().map(|s| s.as_str()).collect();
+        list.retain(|(_, d)| want.iter().any(|w| d.contains(w)));
+    }
+    let mut out = Vec::new();
+    for (_, name) in list {
+        let dir = opts.db.join(&name);
+        let man_txt = match fs::read_to_string(dir.join("manifest.json")) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let mut man: serde_json::Value = serde_json::from_str(&man_txt)?;
+        let codec = seg::ref_codec_of(&man);
+        // 早期段的 manifest 里根本没有 max_record 这个字段，加载时按「记录数-1」兜底，
+        // 于是记录号有空洞的段会把尾部记录判成越界。这里补的是**缺字段**的段。
+        let old = man["max_record"].as_u64();
+        let Some(real) = true_max_rec(&dir, codec)? else { continue };
+        if let Some(o) = old {
+            if real <= o {
+                continue;
+            }
+        }
+        println!(
+            "  · {} max_record {} → {}",
+            name,
+            old.map(|v| v.to_string()).unwrap_or_else(|| "缺失（按记录数-1 兜底）".into()),
+            real
+        );
+        if !opts.dry_run {
+            man["max_record"] = serde_json::Value::from(real);
+            let txt = serde_json::to_string_pretty(&man)?;
+            let tmp = dir.join("manifest.json.maxrec-tmp");
+            fs::write(&tmp, txt)?;
+            fs::rename(&tmp, dir.join("manifest.json"))?;
+        }
+        out.push((name, old.unwrap_or(0), real));
+    }
+    Ok(out)
 }
 
 fn repack_one(dir: &Path, target: RefCodec, dry_run: bool) -> Result<Stat> {
@@ -130,6 +255,22 @@ pub fn run(opts: &RepackOpts) -> Result<Vec<Stat>> {
     if !opts.db.is_dir() {
         anyhow::bail!("{} 不是库目录", opts.db.display());
     }
+    if opts.fix_max_rec {
+        // 只修 max_record：不碰数据文件，几毫秒一段
+        let fixed = fix_max_rec(opts)?;
+        if fixed.is_empty() {
+            println!("所有段的 max_record 都与记录表一致，无需修改");
+        } else {
+            println!(
+                "\n{} max_record 已修：{} 段{}",
+                if opts.dry_run { "可修" } else { "修好" },
+                fixed.len(),
+                if opts.dry_run { "（干跑，没落盘）" } else { "。重启 serve 后生效" }
+            );
+        }
+        return Ok(Vec::new());
+    }
+
     // 独占 build 总闸：repack 期间不允许别处再往库里封段
     let _gate = parts::lock_build_gate(&opts.db, true)?;
 
@@ -289,6 +430,7 @@ mod tests {
                 codec,
                 dry_run: false,
                 jobs: 2,
+                fix_max_rec: false,
             })
             .unwrap();
             assert_eq!(st.len(), 1);
@@ -317,6 +459,7 @@ mod tests {
             codec: RefCodec::Raw,
             dry_run: false,
             jobs: 1,
+            fix_max_rec: false,
         })
         .unwrap();
         assert_eq!(st.len(), 1);

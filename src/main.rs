@@ -319,6 +319,10 @@ enum Cmd {
         /// 并行段数（默认 4；每段一条 zlib 流，8 核可以给 8）
         #[arg(long, default_value_t = 4)]
         jobs: usize,
+        /// 只修 manifest 的 max_record（早期几个大段把它写成了「记录数-1」，
+        /// 尾部记录会被越界判断挡住、查不到），不换编码
+        #[arg(long)]
+        fix_max_rec: bool,
     },
     /// 核对导入完整性：源目录里的文件和库里记录的文件逐条对齐，看有没有漏
     Files {
@@ -1489,15 +1493,20 @@ fn main() -> Result<()> {
             );
             println!("提示：未封段（没有 manifest.json、正在写的那一代）会自动跳过，等它封段后再跑一次即可。");
         }
-        Cmd::Repack { db, part, codec, dry_run, jobs } => {
+        Cmd::Repack { db, part, codec, dry_run, jobs, fix_max_rec } => {
             let opts = repack::RepackOpts {
                 db: db.clone(),
                 parts: part,
                 codec: seg_db::RefCodec::parse(&codec),
                 dry_run,
                 jobs,
+                fix_max_rec,
             };
             let stats = repack::run(&opts)?;
+            if fix_max_rec {
+                // 只修 manifest，没有"记录表合计"可报
+                return Ok(());
+            }
             let (mut b, mut a) = (0u64, 0u64);
             let mut skipped = 0;
             for st in &stats {
