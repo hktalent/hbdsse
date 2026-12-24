@@ -15,6 +15,7 @@ mod normalize;
 mod parse;
 mod parts;
 mod region;
+mod repack;
 mod scan;
 mod seg;
 mod stage;
@@ -300,6 +301,24 @@ enum Cmd {
         /// 空间不够也硬写（可能写满盘）
         #[arg(long)]
         force: bool,
+    },
+    /// 就地重压段的记录表（refs）：只把 refs.dat 换成块压缩的 refs.blk，不动字典/倒排/段名。
+    /// 老段想省空间靠它；重启 serve 后才真正释放旧 refs.dat 占的空间
+    Repack {
+        #[arg(long, default_value = "db")]
+        db: PathBuf,
+        /// 只处理这些段（目录名片段，可重复）；默认所有已登记段
+        #[arg(long = "part", num_args = 1..)]
+        part: Vec<String>,
+        /// 目标编码：deflate（压）/ raw（还原成明文）
+        #[arg(long, default_value = "deflate")]
+        codec: String,
+        /// 只算能省多少，不写盘
+        #[arg(long)]
+        dry_run: bool,
+        /// 并行段数（默认 4；每段一条 zlib 流，8 核可以给 8）
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
     },
     /// 核对导入完整性：源目录里的文件和库里记录的文件逐条对齐，看有没有漏
     Files {
@@ -1469,6 +1488,43 @@ fn main() -> Result<()> {
                 st.parts, st.files, st.skipped
             );
             println!("提示：未封段（没有 manifest.json、正在写的那一代）会自动跳过，等它封段后再跑一次即可。");
+        }
+        Cmd::Repack { db, part, codec, dry_run, jobs } => {
+            let opts = repack::RepackOpts {
+                db: db.clone(),
+                parts: part,
+                codec: seg_db::RefCodec::parse(&codec),
+                dry_run,
+                jobs,
+            };
+            let stats = repack::run(&opts)?;
+            let (mut b, mut a) = (0u64, 0u64);
+            let mut skipped = 0;
+            for st in &stats {
+                b += st.before;
+                a += st.after;
+                if st.skipped {
+                    skipped += 1;
+                }
+            }
+            if dry_run {
+                println!(
+                    "\n干跑：记录表合计 {:.2} GB → 约 {:.2} GB（省 {:.2} GB），没落盘",
+                    b as f64 / 1e9,
+                    a as f64 / 1e9,
+                    (b.saturating_sub(a)) as f64 / 1e9
+                );
+            } else {
+                println!(
+                    "\n完成：记录表合计 {:.2} GB → {:.2} GB（省 {:.2} GB）· {} 段已处理 · {} 段本来就是目标编码",
+                    b as f64 / 1e9,
+                    a as f64 / 1e9,
+                    (b.saturating_sub(a)) as f64 / 1e9,
+                    stats.len() - skipped,
+                    skipped
+                );
+                println!("提示：正在跑的 serve 仍握着旧 refs.dat 的 fd，重启后才会真正释放那部分磁盘空间。");
+            }
         }
         Cmd::Clean { db, part, kinds, dry_run, keep_old, force } => {
             let kinds = clean::CleanOpts::kinds_from(&kinds)?;

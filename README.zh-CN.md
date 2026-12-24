@@ -1214,6 +1214,26 @@ ID = kind(8bit) | 段号(8bit) | 段内序号(48bit)
 db4 段 12 实测（7.19 GB `refs.dat` / 2.71 亿条）：64 MB 样本 gzip-6 后 1.8%、zlib-6 后 3.1~3.3%，
 块大小影响很小（64 KB 3.22%、256 KB 3.10%、1 MB 3.08%）。
 
+#### 已有的段怎么压：`repack`
+
+段封好就是只读的，`clean` 又只按原编码重写，所以**老段不会因为升级二进制就自动变小**。
+`repack` 就是补这一步：只把记录表换容器，字典/倒排/`refs.idx`/段名/`PARTS`/`CURRENT` 全不动。
+
+```bash
+./target/release/pii-graph repack --db ./data/db4 --dry-run          # 先看能省多少
+./target/release/pii-graph repack --db ./data/db4 --jobs 6           # 实压（每段一条 zlib 流）
+./target/release/pii-graph repack --db ./data/db4 --part gen-1797…   # 只压一段
+./target/release/pii-graph repack --db ./data/db4 --codec raw        # 反悔：还原成明文
+```
+
+- 逐段读 `refs`、按记录边界重新切块、写 `refs.blk`/`refs.bix`，原地落位：
+  升级先落 blk/bix → 改 `manifest.json` → 删 `refs.dat`；还原反过来。**任何时刻崩溃，读侧看到的都是一对自洽的文件**
+- `refs.idx` 存的是**解压后**的逻辑偏移，所以一个字节都不用改
+- 只读 refs、不碰字典和倒排，所以比 `clean` 全量重写快一个数量级；磁盘峰值 ≈ 压缩后大小（几 GB）
+- 正在跑的 `serve` 不会读到半个文件（它握着旧 `refs.dat` 的 fd，内容一致），但**要重启 serve，`df` 里的空间才真正还回来**
+  （macOS 上 unlink 不会释放仍被打开的 inode）
+- 单线程 zlib-6 大约 10~15 MB/s，`--jobs` 开满核后主要吃磁盘读；80 GB 的记录表约 20 分钟
+
 ### 重跑与「有没有漏数据」
 
 同一条 `build` 命令可以反复跑，**不会重复导入**：每个段封盘时把本次吃进去的文件清单写进

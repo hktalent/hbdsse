@@ -5173,6 +5173,54 @@ impl RefSeqReader {
             }
         }
     }
+
+    fn u8_raw(&mut self, out: &mut Vec<u8>) -> Result<Option<u8>> {
+        let Some(b) = self.u8()? else {
+            return Ok(None);
+        };
+        out.push(b);
+        Ok(Some(b))
+    }
+
+    fn vu_raw(&mut self, out: &mut Vec<u8>) -> Result<Option<u64>> {
+        let mut n = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let Some(c) = self.u8()? else {
+                return Ok(None);
+            };
+            out.push(c);
+            n |= ((c & 0x7f) as u64) << shift;
+            if c & 0x80 == 0 {
+                return Ok(Some(n));
+            }
+            shift += 7;
+            if shift > 63 {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// 读一条完整记录，原始字节原样写进 `out`（格式 `[记录号增量][n][(类型, 实体号)×n]`）。
+    /// repack 这类「只换容器、不动内容」的搬运靠它，不用重新序列化。
+    /// 返回 false 表示到底了（含"残尾"，残尾直接丢，和不完整段的处理一致）。
+    pub fn record_raw_into(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+        if self.vu_raw(out)?.is_none() {
+            return Ok(false);
+        }
+        let Some(n) = self.u8_raw(out)? else {
+            return Ok(false);
+        };
+        for _ in 0..n {
+            if self.u8_raw(out)?.is_none() {
+                return Ok(false);
+            }
+            if self.vu_raw(out)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 pub struct SegDb {
@@ -5937,7 +5985,12 @@ impl SegDb {
                     ents += 1;
                 }
                 carry.extend_from_slice(&data[p..]);
-                if carry.len() > 8 << 20 {
+                // 上限不能写死：真实库里存在"一个值占了全段 96%"的热点实体
+                // （某个姓名/电话有 2.6 亿条命中，光 delta 流就几百 MB），
+                // 死上限会把这种段误判成截断。按当前实体的命中数给额度。
+                let need = self.counts[ki].get(ents).map(|c| *c as usize).unwrap_or(0);
+                let cap = need.saturating_mul(10).saturating_add(8 << 20).min(1 << 30);
+                if carry.len() > cap {
                     truncated += 1;
                     break;
                 }

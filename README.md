@@ -1407,6 +1407,30 @@ so **old and new parts coexist in one `--db`** and `parts` merges them as usual.
 Measured on db4 part 12 (7.19 GB `refs.dat`, 271 M records): a 64 MB sample goes to 1.8% with gzip-6 and
 3.1–3.3% with zlib-6, and the block size barely matters (3.22% at 64 KB, 3.10% at 256 KB, 3.08% at 1 MB).
 
+#### Compressing parts you already have: `repack`
+
+A part is immutable once sealed, and `clean` rewrites the table in the part's own codec, so **upgrading
+the binary never shrinks existing parts by itself**. `repack` does exactly that one step: it only swaps
+the record-table container — dictionaries, postings, `refs.idx`, part names, `PARTS` and `CURRENT` stay put.
+
+```bash
+./target/release/pii-graph repack --db ./data/db4 --dry-run          # how much would it save
+./target/release/pii-graph repack --db ./data/db4 --jobs 6           # do it (one zlib stream per part)
+./target/release/pii-graph repack --db ./data/db4 --part gen-1797…   # just one part
+./target/release/pii-graph repack --db ./data/db4 --codec raw        # undo: back to plain refs.dat
+```
+
+- Reads refs, re-blocks on record boundaries, writes `refs.blk`/`refs.bix` and swaps them in place:
+  upgrade does blk/bix → `manifest.json` → delete `refs.dat`; downgrade does the reverse, so **a crash
+  at any point leaves the part readable**
+- `refs.idx` holds **decoded** logical offsets, so it is not touched at all
+- Only refs is read: no dictionary or posting rewrite, so it is an order of magnitude faster than a full
+  `clean`, and the extra disk is just the compressed table (a few GB)
+- A running `serve` keeps reading through its old `refs.dat` fd (same bytes), but **restart it before the
+  freed space shows up in `df`** (macOS keeps unlinked but open inodes allocated)
+- One zlib-6 stream runs at 10–15 MB/s; with `--jobs` you hit the disk read instead. 80 GB of record
+  table ≈ 20 minutes
+
 ### Re-importing just a few files: `--redo`
 
 Dedupe keys on the path, so re-parsing files that are already in the DB used to require `--reset`
