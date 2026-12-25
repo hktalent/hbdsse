@@ -5448,6 +5448,16 @@ pub fn current_stamp(root: &Path) -> String {
     read_current(root).unwrap_or_default()
 }
 
+/// 同 current_stamp，但区分「文件不存在」和「读失败」：
+/// fd 耗尽时读 CURRENT 会失败，报「不是段库」会把排查带偏
+pub fn current_stamp_checked(root: &Path) -> Result<String> {
+    match fs::read_to_string(root.join(CURRENT)) {
+        Ok(sind) => Ok(sind.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::anyhow!("读 {} 失败：{e}", root.join(CURRENT).display())),
+    }
+}
+
 impl SegDb {
     pub fn open(root: &Path) -> Result<Self> {
         let dir: &Path = &data_dir(root);

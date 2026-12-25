@@ -174,8 +174,12 @@ pub fn gen_dir_active(dir: &Path) -> bool {
 
 pub fn read_parts(root: &Path) -> Result<Vec<(u8, String)>> {
     let p = root.join(PARTS);
-    let Ok(txt) = std::fs::read_to_string(&p) else {
-        return Ok(Vec::new());
+    // 只有"真的不存在"才算空库；读失败（EMFILE/权限/IO）必须原样报出来，
+    // 否则 fd 耗尽会被误报成「不是段库（既没有 PARTS，也没有 CURRENT）」
+    let txt = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => anyhow::bail!("读段清单失败 {}：{e}", p.display()),
     };
     let mut v = Vec::new();
     for line in txt.lines() {
@@ -214,7 +218,7 @@ fn write_parts(root: &Path, list: &[(u8, String)]) -> Result<()> {
 pub fn list_or_seed(root: &Path) -> Result<Vec<(u8, String)>> {
     let mut v = read_parts(root)?;
     if v.is_empty() {
-        let cur = seg::current_stamp(root);
+        let cur = seg::current_stamp_checked(root)?;
         if !cur.is_empty() {
             v.push((0, cur));
         }

@@ -871,7 +871,34 @@ fn open_graph_store(
     }
 }
 
+/// 把进程的 fd 软上限抬到硬上限。
+/// 段库每个段常驻 6 个字典 + 6 个倒排 + 1 个记录表 ≈ 13 个 fd，13 段就 170 个；
+/// 热重载时新旧两套并存会翻倍，macOS 默认软上限 256 必爆（EMFILE -> 「不是段库」误报）。
+fn raise_fd_limit() {
+    unsafe {
+        let mut lim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return;
+        }
+        if lim.rlim_cur >= lim.rlim_max {
+            return;
+        }
+        let mut want = if lim.rlim_max == libc::RLIM_INFINITY { 65536 } else { lim.rlim_max };
+        for _ in 0..5 {
+            lim.rlim_cur = want;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == 0 {
+                return;
+            }
+            if want <= 1024 {
+                return;
+            }
+            want /= 4;
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    raise_fd_limit();
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Impls { family } => {
@@ -1094,6 +1121,7 @@ fn main() -> Result<()> {
                 let hot_note = hot_info.clone();
                 std::thread::spawn(move || {
                     let mut cur = parts::parts_stamp(&root);
+                    let mut tries = 0u32;
                     eprintln!("热加载：监视 {}（{} 段）", root.display(), if cur.is_empty() { "扁平布局".to_string() } else { cur.clone() });
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1123,10 +1151,25 @@ fn main() -> Result<()> {
                                     h.pending = false;
                                     h.error = None;
                                 }
+                                tries = 0;
                                 cur = now;
                             }
                             Err(e) => {
-                                eprintln!("新段清单装载失败，继续用旧的：{e}");
+                                // 失败后不能每 2 秒重试一次：每次重试都要重新打开
+                                // 整库（13 段 × 13 个 fd），在 fd 紧张时等于把错误放大。
+                                // 前 3 次（多半是瞬时 IO/EMFILE）继续试，之后把签名推上去停下，
+                                // 等段清单真的再变一次，或重启 serve。
+                                tries += 1;
+                                eprintln!(
+                                    "新段清单装载失败（第 {} 次），继续用旧的：{e}",
+                                    tries
+                                );
+                                if tries >= 3 {
+                                    cur = now;
+                                    eprintln!(
+                                        "  ← 同一次变更重试 3 次都失败，先不再重试；改动段清单或重启 serve 后会重新装载"
+                                    );
+                                }
                                 if let Ok(mut h) = hot_note.lock() {
                                     h.error = Some(e.to_string());
                                     h.pending = true;
