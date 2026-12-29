@@ -3,6 +3,7 @@
 mod api;
 mod audit;
 mod auth;
+mod callin;
 mod clean;
 mod demo;
 mod dmp;
@@ -176,6 +177,18 @@ enum Cmd {
         /// 默认回环 + 私网 + docker 网关，因为 cloudflared 在容器里回源
         #[arg(long)]
         trust_proxies: Option<String>,
+        /// 关掉「来电联动」：默认开，只有 127.0.0.1 直连 + 指定帐号才会拿到号码
+        #[arg(long)]
+        no_callin: bool,
+        /// 通话记录库路径（默认 macOS 的 ~/Library/Application Support/CallHistoryDB/CallHistory.storedata）
+        #[arg(long)]
+        callin_db: Option<PathBuf>,
+        /// 允许看来电号码的帐号（默认 xxyxx）
+        #[arg(long, default_value = "xxyxx")]
+        callin_user: String,
+        /// 「当前来电」的时间窗口（秒，默认 60）
+        #[arg(long, default_value_t = 60)]
+        callin_window: i64,
     },
     /// 构建 v2 段：解析 → 外部排序 → 顺序写出（无随机写，无悬崖）
     Build {
@@ -1062,6 +1075,10 @@ fn main() -> Result<()> {
             attack_days,
             guard_file,
             trust_proxies,
+            no_callin,
+            callin_db,
+            callin_user,
+            callin_window,
         } => {
             // 帐号文件放在库旁边，与导入进程互不影响
             let (auth_store, init_pwd) = auth::AuthStore::load_or_init(&db)?;
@@ -1206,8 +1223,41 @@ fn main() -> Result<()> {
                 trusted.len(),
                 guard_store.path().display()
             );
+            // 来电联动：本机直连 + 指定帐号才生效，号码只在内存里活 60 秒
+            let callin = if no_callin {
+                eprintln!("来电联动：已关闭（--no-callin）");
+                None
+            } else {
+                let ci = std::sync::Arc::new(callin::CallIn::new(
+                    callin_db.clone().unwrap_or_else(callin::default_db),
+                    callin_window,
+                ));
+                eprintln!(
+                    "来电联动：开启（帐号 {} · 窗口 {} 秒 · 仅 127.0.0.1 直连）· {} · {}",
+                    callin_user,
+                    callin_window,
+                    ci.db().display(),
+                    ci.probe()
+                );
+                if ci.probe().contains("完全磁盘访问权限") {
+                    eprintln!(
+                        "  ← 想用来电联动，需要给这个程序（或启动它的终端）勾选「完全磁盘访问权限」，然后重启 serve"
+                    );
+                }
+                Some(ci)
+            };
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            rt.block_on(api::serve(st, db.clone(), web, port, auth, guard_store, hot_info.clone()))?;
+            rt.block_on(api::serve(
+                st,
+                db.clone(),
+                web,
+                port,
+                auth,
+                guard_store,
+                hot_info.clone(),
+                callin,
+                callin_user,
+            ))?;
         }
         Cmd::Build {
             db,

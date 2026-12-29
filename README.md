@@ -842,6 +842,46 @@ obvious what sits in front. Switching back to 2D keeps the 2D coordinates; the s
 the graph itself changes (search, expand, delete), never on a mode toggle. Everything lives in the single
 `web/index.html`: no 3D library, no network access.
 
+#### Incoming-call linkage: the phone rings, the number is looked up
+
+When an iPhone and a Mac relay calls, macOS records them in `CallHistory.storedata`. `serve` watches that
+database by default: **if an incoming call landed within the last minute, a bar appears at the top of the page
+and that number is searched automatically** (once per call; the bar's `查询` button re-runs it).
+
+| Rule | Detail |
+|---|---|
+| Loopback only | The TCP peer must be loopback **and** no forwarding header may claim an external origin (`cf-connecting-ip` / `true-client-ip` / `x-real-ip` / `x-forwarded-for`); `Host` must be `127.0.0.1` / `localhost` / `[::1]`. Requests through a domain name or a cloudflared tunnel only ever get `{"on":false,"why":"remote"}` |
+| One account | `xxyxx` by default, change with `--callin-user`; anything else gets `{"on":false,"why":"user"}` |
+| Window | `--callin-window` seconds (60 by default); older calls are not "current" |
+| Incoming only | `ZORIGINATED = 0`, falling back to `ZCALLTYPE = 1` on older schemas |
+| Nothing persisted | The number lives in process memory until the next poll (2 s server cache, 3 s client poll), never written to disk, audit log or stdout; logs carry a `138****0000` mask |
+
+```bash
+pii-graph serve --db ./data/db4 --seg --web ./web --port 8811 \
+  --callin-user xxyxx --callin-window 60        # defaults, may be omitted
+pii-graph serve ... --no-callin                 # disable
+pii-graph serve ... --callin-db /path/CallHistory.storedata
+```
+
+**Grant permission first.** `~/Library/Application Support/CallHistoryDB/` is TCC-protected; without it `open`
+fails with `Operation not permitted`. Add the program that runs `pii-graph` (the terminal you launch it from, or
+the `pii-graph` binary itself when started by Finder/launchd) to System Settings → Privacy & Security →
+Full Disk Access, then restart `serve`. Startup prints the verdict:
+
+```
+来电联动：开启（帐号 xxyxx · 窗口 60 秒 · 仅 127.0.0.1 直连）· ~/Library/.../CallHistory.storedata · 可读
+```
+
+Reads go through `/usr/bin/sqlite3 -readonly -json` — a child process that inherits the parent's TCC grant, so
+the binary needs no linked sqlite and can read concurrently with the system's writer. To check by hand:
+
+```bash
+sqlite3 -readonly -json ~/Library/Application\ Support/CallHistoryDB/CallHistory.storedata \
+  "SELECT ZADDRESS, ZDATE, ZDURATION, ZCALLTYPE FROM ZCALLRECORD ORDER BY ZDATE DESC LIMIT 3;"
+```
+
+`ZDATE` is Core Data time (seconds since 2001-01-01); add `978307200` and format as unixepoch.
+
 ### HTTP API
 
 | Endpoint | Purpose |
@@ -851,6 +891,7 @@ the graph itself changes (search, expand, delete), never on a mode toggle. Every
 | `GET /api/graph?seed=<hex id>&depth=1&fanout=40` | subgraph from a node (click-to-expand) |
 | `GET /api/node/{hex}` | node detail + grouped neighbours |
 | `GET /api/neighbors/{hex}?kind=phone&limit=50&offset=0` | paged neighbours |
+| `GET /api/call-in` | incoming number from the last minute (**only** for loopback + the `--callin-user` account; otherwise `on:false`) |
 | `GET /api/stats` | totals per kind, record count, link count |
 | `GET /api/health` | liveness |
 

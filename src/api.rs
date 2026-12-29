@@ -50,6 +50,10 @@ pub struct AppState {
     pub guard: Arc<Guard>,
     /// 热加载进度（只读展示）
     pub hot: Arc<std::sync::Mutex<HotInfo>>,
+    /// 来电联动（`--no-callin` 时为 None）
+    pub callin: Option<Arc<crate::callin::CallIn>>,
+    /// 只有这个帐号 + 本机直连才看得到来电号码
+    pub callin_user: String,
 }
 
 pub async fn serve(
@@ -60,8 +64,10 @@ pub async fn serve(
     auth: Arc<AuthStore>,
     guard: Arc<Guard>,
     hot: Arc<std::sync::Mutex<HotInfo>>,
+    callin: Option<Arc<crate::callin::CallIn>>,
+    callin_user: String,
 ) -> Result<()> {
-    let state = Arc::new(AppState { store, auth, guard, hot });
+    let state = Arc::new(AppState { store, auth, guard, hot, callin, callin_user });
 
     let index = web_dir.join("index.html");
     let static_srv = ServeDir::new(&web_dir).not_found_service(ServeFile::new(index));
@@ -72,6 +78,7 @@ pub async fn serve(
         .route("/api/logout", post(logout))
         .route("/api/save-file", post(save_file))
         .route("/api/me", get(me))
+        .route("/api/call-in", get(call_in))
         .route("/api/users", get(users_list).post(user_create))
         .route("/api/users/{name}", delete(user_delete))
         .route("/api/users/{name}/password", post(user_password))
@@ -352,6 +359,106 @@ async fn me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
         }))
         .into_response(),
         None => unauthorized(),
+    }
+}
+
+/* ---------------- 来电联动（本机直连 + 指定帐号） ---------------- */
+
+/// 取 Host 头里的主机名（去端口、去方括号、小写）
+fn host_of(headers: &HeaderMap) -> Option<String> {
+    let h = headers.get(axum::http::header::HOST)?.to_str().ok()?.trim();
+    if h.is_empty() {
+        return None;
+    }
+    // 先按「:端口」切，再处理 IPv6（[::1]:8811）
+    let mut host = h;
+    if let Some(idx) = h.rfind(':') {
+        let port = &h[idx + 1..];
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            host = &h[..idx];
+        }
+    }
+    let host = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    Some(host)
+}
+
+/// 这个请求是不是「本机直连」。
+///
+/// cloudflared 回源也是从 127.0.0.1 打进来的，所以光看 TCP 对端不够：
+/// 只要出现任何一个指向非回环地址的转发头，就判定为「从隧道转发来的」，一律拒绝。
+/// 再看 Host：走 xxsg.51pwn.com 这种域名进来的也拒绝（哪怕对端是回环）。
+pub fn local_direct(headers: &HeaderMap, peer: IpAddr) -> bool {
+    if !peer.is_loopback() {
+        return false;
+    }
+    for name in ["cf-connecting-ip", "true-client-ip", "x-real-ip"] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            if let Some(ip) = header_ip(v) {
+                if !ip.is_loopback() {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in v.split(',') {
+            if let Some(ip) = header_ip(part) {
+                if !ip.is_loopback() {
+                    return false;
+                }
+            }
+        }
+    }
+    match host_of(headers) {
+        None => true,
+        Some(h) => matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1"),
+    }
+}
+
+fn header_ip(v: &str) -> Option<IpAddr> {
+    let s = v.trim().trim_matches('"').trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let (host, _) = s.rsplit_once(':')?;
+    host.trim_matches(|c| c == '[' || c == ']').parse().ok()
+}
+
+/// 当前来电号码：只给「本机直连 + 指定帐号」，其余情况只回 on=false。
+async fn call_in(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(ci) = st.callin.clone() else {
+        return Json(json!({"on": false, "why": "off"})).into_response();
+    };
+    let Some((_, sess)) = session_of(&st, &headers) else {
+        return unauthorized();
+    };
+    if sess.name != st.callin_user {
+        return Json(json!({"on": false, "why": "user"})).into_response();
+    }
+    if !local_direct(&headers, peer.ip()) {
+        return Json(json!({"on": false, "why": "remote"})).into_response();
+    }
+    let window = ci.window();
+    let res = tokio::task::spawn_blocking(move || ci.latest()).await;
+    match res {
+        Ok(Ok(Some(c))) => Json(json!({"on": true, "window": window, "call": c})).into_response(),
+        Ok(Ok(None)) => Json(json!({"on": true, "window": window, "call": null})).into_response(),
+        Ok(Err(e)) => Json(json!({
+            "on": true,
+            "window": window,
+            "call": null,
+            "error": format!("{e:#}"),
+        }))
+        .into_response(),
+        Err(e) => Json(json!({"on": true, "window": window, "call": null, "error": e.to_string()}))
+            .into_response(),
     }
 }
 
@@ -1123,5 +1230,70 @@ mod save_file_tests {
         assert_eq!(mtime, secs);
         assert_eq!(std::fs::read(&p2).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /* ---------- 来电联动的门槛 ---------- */
+
+    fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn callin_gate_allows_only_plain_loopback() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let host = ("host", "127.0.0.1:8811");
+        assert!(local_direct(&hm(&[host]), lo));
+        assert!(local_direct(&hm(&[("host", "localhost:8811")]), lo));
+        assert!(local_direct(&hm(&[("host", "[::1]:8811")]), "::1".parse().unwrap()));
+        // 没写 Host（HTTP/1.0 / 某些客户端）也放行，反正对端是回环
+        assert!(local_direct(&hm(&[]), lo));
+        // 转发头全是回环，仍然算本机
+        assert!(local_direct(
+            &hm(&[host, ("x-forwarded-for", "127.0.0.1")]),
+            lo
+        ));
+    }
+
+    #[test]
+    fn callin_gate_rejects_tunnel_and_domain() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let host = ("host", "127.0.0.1:8811");
+        // 非回环对端：直接局域网访问也不行
+        assert!(!local_direct(&hm(&[host]), "192.168.0.9".parse().unwrap()));
+        // cloudflared 回源：对端是回环，但带着外部访客的转发头
+        assert!(!local_direct(
+            &hm(&[host, ("cf-connecting-ip", "203.0.113.5")]),
+            lo
+        ));
+        assert!(!local_direct(
+            &hm(&[host, ("x-forwarded-for", "203.0.113.5, 127.0.0.1")]),
+            lo
+        ));
+        assert!(!local_direct(
+            &hm(&[host, ("true-client-ip", "203.0.113.5")]),
+            lo
+        ));
+        // 走域名进来（哪怕解析到 127.0.0.1）：不给
+        assert!(!local_direct(&hm(&[("host", "xxsg.example.com")]), lo));
+        assert!(!local_direct(&hm(&[("host", "example.com:8811")]), lo));
+        // 带端口的局域网 IP 也不行
+        assert!(!local_direct(&hm(&[("host", "192.168.0.9:8811")]), lo));
+    }
+
+    #[test]
+    fn host_header_parsing() {
+        assert_eq!(host_of(&hm(&[("host", "127.0.0.1:8811")])).as_deref(), Some("127.0.0.1"));
+        assert_eq!(host_of(&hm(&[("host", "[::1]:8811")])).as_deref(), Some("::1"));
+        assert_eq!(host_of(&hm(&[("host", "LocalHost")])).as_deref(), Some("localhost"));
+        // IPv6 不带端口：别把 ::1 的最后一段当成端口切掉
+        assert_eq!(host_of(&hm(&[("host", "[::1]")])).as_deref(), Some("::1"));
+        assert_eq!(host_of(&hm(&[])), None);
     }
 }

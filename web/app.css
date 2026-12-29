@@ -338,3 +338,25 @@
     .navpop .navitem.on:active{background:#1b2f4d;color:#dbeaff}
     input:focus,select:focus,textarea:focus{box-shadow:0 0 0 1px rgba(96,170,255,.85),0 0 14px rgba(96,170,255,.7);border-color:#5aa4ff}
   }
+
+  /* 来电联动条：本机直连 + 指定帐号时，刚响过的来电在这里冒出来并自动查询。
+     压在顶栏下面居中，不占布局（画布尺寸不变）。 */
+  #callin{position:fixed;left:50%;top:calc(var(--header-h) + 10px);transform:translateX(-50%);
+    z-index:46;display:flex;align-items:center;gap:10px;max-width:min(94vw,760px);
+    padding:8px 10px 8px 12px;background:#0c1f18f2;border:1px solid #2f7a5a;border-radius:10px;
+    box-shadow:0 10px 30px #0009;color:#d9f5e8;font-size:13px;
+    -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
+  #callin[hidden]{display:none}
+  #callin .ci-ic{font-size:15px;line-height:1;animation:ciPulse 1.6s ease-in-out infinite}
+  @keyframes ciPulse{0%,100%{opacity:1}50%{opacity:.45}}
+  #callin .ci-tx{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #callin .ci-tx b{color:#63d29a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.3px}
+  #callin .ci-sub{color:#8fa9a0;margin-left:8px;font-size:12px}
+  #callin button{padding:4px 10px;font-size:12px;background:#16342a;border-color:#2f7a5a}
+  #callin button:hover{background:#1c4436}
+  #callin #callinX{background:transparent;border:0;color:#8fa9a0;font-size:17px;padding:0 4px;line-height:1}
+  #callin #callinX:hover{color:#d9f5e8}
+  @media (max-width:640px){
+    #callin{max-width:calc(100vw - 16px);top:calc(var(--header-h) + 6px);font-size:12px;padding:7px 8px}
+    #callin .ci-sub{display:none}
+  }

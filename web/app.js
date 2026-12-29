@@ -61,6 +61,7 @@ function applyI18n(){
   T('#mode3d', t('t.mode3d')); T('#tglLeft', t('t.left')); T('#tglRight', t('t.right'));
   T('#fit', t('fit.title'));
   T('#iBtn', t('t.info'));
+  T('#callinX', t('callin.closeTitle')); T('#callinGo', t('callin.goTitle'));
   const np = nextLangPack();
   const lb = document.getElementById('langBtn'); if (lb){ lb.textContent = np.short || np.name || np.code; lb.title = t('t.lang'); }
   const q = document.getElementById('q'); if (q) q.placeholder = t('q.placeholder');
@@ -4240,6 +4241,63 @@ document.getElementById('secBlockForm').addEventListener('submit', async ev=>{
   }catch(e){ err.textContent = e.message; }
 });
 
+/* ---------- 来电联动：本机直连 + 指定帐号才拿得到「刚响过的来电」 ---------- */
+/* 后端把三个条件都判完了（回环直连 / 帐号 / 窗口内），前端只负责：
+   轮询 → 冒一条提示 → 自动查一次。拿不到（on:false）就彻底停轮询，
+   不给远端访问留下任何多余请求。 */
+const CALLIN = { seen: '', timer: 0, closed: false, on: false, err: '' };
+
+function callinHide(){
+  const el = document.getElementById('callin');
+  if (el) el.hidden = true;
+}
+
+function callinShow(c){
+  const el = document.getElementById('callin');
+  if (!el) return;
+  const tx = el.querySelector('.ci-tx');
+  const ago = c.ago <= 1 ? t('callin.justNow') : t('callin.ago', { n: c.ago });
+  tx.innerHTML =
+    `<b>${esc(c.phone)}</b> · ${esc(ago)}` +
+    (c.duration > 0 ? ` · ${esc(t('callin.talked', { n: c.duration }))}` : '') +
+    `<span class="ci-sub">${esc(t('callin.sub'))}</span>`;
+  el.hidden = false;
+  const go = document.getElementById('callinGo');
+  if (go) go.onclick = () => doSearch(c.query);
+}
+
+async function pollCallIn(){
+  clearTimeout(CALLIN.timer);
+  if (CALLIN.closed) return;
+  let d;
+  try{
+    d = await api('/api/call-in');
+  }catch(e){
+    if (e && /未登录|unauthorized/i.test(e.message || '')) return;  // 掉登录了：等重新登录后整页重载
+    CALLIN.timer = setTimeout(pollCallIn, 6000);
+    return;
+  }
+  if (!d || d.on !== true) return;   // 远端 / 别的帐号 / 已关闭：不再问
+  CALLIN.on = true;
+  if (d.call){
+    const key = `${d.call.phone}@${d.call.at}`;
+    if (key !== CALLIN.seen){
+      CALLIN.seen = key;
+      callinShow(d.call);
+      doSearch(d.call.query);        // 同一个来电只自动查一次
+    }
+  } else if (d.error && d.error !== CALLIN.err){
+    // 读不到库（多半是没给完全磁盘访问权限）：说一次就够，别每轮刷
+    CALLIN.err = d.error;
+    flash(t('callin.err') + d.error);
+  }
+  CALLIN.timer = setTimeout(pollCallIn, 3000);
+}
+
+if (document.getElementById('callinX')){
+  document.getElementById('callinX').onclick = () => { CALLIN.closed = true; callinHide(); };
+}
+
 /* ---------- 启动 ---------- */
 async function loadStats(){
   const el = document.getElementById('stats');
@@ -4340,6 +4398,7 @@ async function startApp(){
 
   loadViewPrefs();
   applyPanels();
+  pollCallIn();          // 来电联动：后端判定不该给就自己停掉
   applyI18n();          // 按已保存的语言刷一遍静态文案（此时 ME 已就绪，用户框也会被翻译）
   renderKinds();
   document.getElementById('kindsBtn').onclick = (ev)=>{ ev.stopPropagation(); openKinds(); };

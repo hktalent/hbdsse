@@ -752,6 +752,47 @@ pii-graph tools --date "2020-01-01" --input data/*.txt --dry-run   # 先看会�
 一眼就能分出谁在前面、谁在后面。切回二维时原来的坐标还在，球面位置只在图变了（查询、展开、删除）
 之后才重算，切换本身不重排。实现全部在这一个 `web/index.html` 里，不引外部三维库、不联网。
 
+#### 来电联动：手机响了，电脑上自动把这个号码查出来
+
+iPhone 与 Mac 联动接电话时，macOS 会把通话记进 `CallHistory.storedata`。`serve` 默认就盯着这个库：
+**只要当前这一分钟内有一通来电，页面顶部就冒一条提示，并自动把这个号码查一遍**（同一个来电只自动查一次，
+点提示条上的「查询」可以重查）。
+
+| 条件 | 说明 |
+|---|---|
+| 必须是本机直连 | TCP 对端回环，**并且**没有任何指向外部地址的转发头（`cf-connecting-ip` / `true-client-ip` / `x-real-ip` / `x-forwarded-for`）；`Host` 也必须是 `127.0.0.1` / `localhost` / `[::1]`。走 `xxsg.xxx.com` 域名或 cloudflared 隧道进来的请求，一律只回 `{"on":false,"why":"remote"}`，永远不会拿到号码 |
+| 必须是指定帐号 | 默认 `xxyxx`，用 `--callin-user` 改。帐号不对只回 `{"on":false,"why":"user"}` |
+| 窗口 | `--callin-window` 秒（默认 60）：只有这么新的来电才算「当前来电」，过时不提示 |
+| 只看呼入 | 优先按 `ZORIGINATED = 0` 过滤；老库没有这一列时退回 `ZCALLTYPE = 1` |
+| 号码不落盘 | 只在进程内存里活到下一次轮询（服务端缓存 2 秒，前端 3 秒问一次），不写审计、不进日志；日志里只打前 3 后 4 位掩码 |
+
+```bash
+pii-graph serve --db ./data/db4 --seg --web ./web --port 8811 \
+  --callin-user xxyxx --callin-window 60        # 默认值，可以整段省略
+pii-graph serve ... --no-callin                 # 关掉
+pii-graph serve ... --callin-db /path/CallHistory.storedata
+```
+
+**要先给权限。** `~/Library/Application Support/CallHistoryDB/` 属于受 TCC 保护的系统数据，没授权时
+`open` 直接返回 `Operation not permitted`。到「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里，把
+**运行 `pii-graph` 的那个程序**加进去并勾选（从终端启动就勾终端，从 Finder/launchd 启动就勾 `pii-graph`
+本体），然后重启 `serve`。启动日志会自检并直接告诉你结论：
+
+```
+来电联动：开启（帐号 xxyxx · 窗口 60 秒 · 仅 127.0.0.1 直连）· ~/Library/.../CallHistory.storedata · 可读
+来电联动：开启（...）· ... · 打不开：Operation not permitted (os error 1)（多半是没给「完全磁盘访问权限」）
+```
+
+读库用的是 `/usr/bin/sqlite3 -readonly -json`（子进程，跟着父进程的 TCC 授权走），所以**不用给主程序链一份
+sqlite**；库被系统占着写也不会互相干扰。看不通时先手工验一条：
+
+```bash
+sqlite3 -readonly -json ~/Library/Application\ Support/CallHistoryDB/CallHistory.storedata \
+  "SELECT ZADDRESS, ZDATE, ZDURATION, ZCALLTYPE FROM ZCALLRECORD ORDER BY ZDATE DESC LIMIT 3;"
+```
+
+`ZDATE` 是 Core Data 的时间（2001-01-01 起的秒数），换成可读时间要 `+978307200` 再按 unixepoch 格式化。
+
 ### HTTP API
 
 | 接口 | 用途 |
@@ -761,6 +802,7 @@ pii-graph tools --date "2020-01-01" --input data/*.txt --dry-run   # 先看会�
 | `GET /api/graph?seed=<hex id>&depth=1&fanout=40` | 按节点取子图（点击展开用这个） |
 | `GET /api/node/{hex}` | 节点详情 + 分组邻居 |
 | `GET /api/neighbors/{hex}?kind=phone&limit=50&offset=0` | 分页取邻居 |
+| `GET /api/call-in` | 最近一分钟内的来电号码（**仅** 127.0.0.1 直连 + `--callin-user` 帐号；否则只回 `on:false`） |
 | `GET /api/stats` | 各类型总数、记录数、链接数 |
 | `GET /api/health` | 存活检查 |
 

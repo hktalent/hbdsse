@@ -1,0 +1,340 @@
+//! 来电联动：从 macOS 的通话记录库（CallHistory.storedata）里取「刚刚响过的来电」，
+//! 交给前端自动发起一次查询。
+//!
+//! 三条硬约束，缺一条都不暴露号码（判定在 `api::local_direct`）：
+//! 1. 必须是本机直连（TCP 对端回环，且没有任何声称外部来源的转发头）；
+//! 2. 登录帐号必须等于配置的那个（默认 `xxyxx`）；
+//! 3. 只有窗口内（默认 60 秒）的来电才算「当前来电」。
+//!
+//! 号码只在内存里活着：不落盘、不进审计、日志只打掩码。
+//! 读库走 `/usr/bin/sqlite3 -readonly`（子进程，跟着父进程的 TCC 权限走），
+//! 不需要在主程序里链一份 sqlite。
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+
+/// Core Data 的时间起点是 2001-01-01T00:00:00Z，和 Unix 纪元差这么多秒
+const CD_EPOCH: f64 = 978_307_200.0;
+
+/// 库在用户目录下的固定位置（iOS 与 macOS 都用这个路径）
+pub fn default_db() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join("Library")
+        .join("Application Support")
+        .join("CallHistoryDB")
+        .join("CallHistory.storedata")
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CallRec {
+    /// 号码原文（只做空白与括号归一，保留 + 前缀）
+    pub phone: String,
+    /// 拿去查图的号码：中国手机号剥掉 +86/86 前缀，其他原样
+    pub query: String,
+    /// 来电时刻（Unix 秒）
+    pub at: i64,
+    /// 距现在多少秒
+    pub ago: i64,
+    /// 通话时长（秒；0 通常是未接/响一声）
+    pub duration: i64,
+    /// 原始 ZCALLTYPE，仅展示
+    pub call_type: i64,
+}
+
+pub struct CallIn {
+    db: PathBuf,
+    window: i64,
+    /// 同一秒内多个请求只查一次库（前端 3 秒一轮询，不缓存就是每轮 fork 一次 sqlite3）
+    ttl: Duration,
+    cache: Mutex<Option<(Instant, std::result::Result<Option<CallRec>, String>)>>,
+    /// 最近一次已经打过日志的来电（phone@at），避免同一个来电刷屏
+    logged: Mutex<Option<String>>,
+}
+
+impl CallIn {
+    pub fn new(db: PathBuf, window_secs: i64) -> Self {
+        CallIn {
+            db,
+            window: window_secs.max(1),
+            ttl: Duration::from_secs(2),
+            cache: Mutex::new(None),
+            logged: Mutex::new(None),
+        }
+    }
+
+    pub fn db(&self) -> &Path {
+        &self.db
+    }
+
+    pub fn window(&self) -> i64 {
+        self.window
+    }
+
+    /// 启动时自检：库在不在、能不能读。返回一句人话给启动日志（不含任何号码）。
+    pub fn probe(&self) -> String {
+        match std::fs::File::open(&self.db) {
+            Ok(_) => "可读".to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "库不存在（这台机器上没有通话记录）".to_string(),
+            Err(e) => format!("打不开：{e}（多半是没给「完全磁盘访问权限」）"),
+        }
+    }
+
+    /// 窗口内最新的一个来电。`Ok(None)` = 这一分钟内没来电。
+    pub fn latest(&self) -> Result<Option<CallRec>> {
+        if let Ok(g) = self.cache.lock() {
+            if let Some((t, v)) = g.as_ref() {
+                if t.elapsed() < self.ttl {
+                    return match v {
+                        Ok(Some(c)) => Ok(Some(c.clone())),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(anyhow::anyhow!("{e}")),
+                    };
+                }
+            }
+        }
+        let r = self.query();
+        let stash = match &r {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        if let Ok(mut g) = self.cache.lock() {
+            *g = Some((Instant::now(), stash));
+        }
+        if let Ok(Some(c)) = &r {
+            let key = format!("{}@{}", c.phone, c.at);
+            let mut lg = self.logged.lock().unwrap_or_else(|e| e.into_inner());
+            if lg.as_deref() != Some(key.as_str()) {
+                eprintln!(
+                    "来电联动：取到来电 {}（{} 秒前 · 通话 {} 秒），已交给前端查询",
+                    mask_phone(&c.phone),
+                    c.ago,
+                    c.duration
+                );
+                *lg = Some(key);
+            }
+        }
+        r
+    }
+
+    fn query(&self) -> Result<Option<CallRec>> {
+        if !self.db.exists() {
+            bail!(
+                "找不到通话记录库 {}（这台机器上没有通话记录，或系统版本不同）",
+                self.db.display()
+            );
+        }
+        // 先自己开一次，把「没权限」和「格式不对」区分开：
+        // sqlite3 子进程失败时只会说 unable to open database，信息量不够。
+        if let Err(e) = std::fs::File::open(&self.db) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                bail!(
+                    "没有权限读通话记录库。到「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里，\
+                     把运行 pii-graph 的程序（pii-graph 本体，或启动它的终端 / iTerm）加进去并勾选，然后重启 serve"
+                );
+            }
+            return Err(e).with_context(|| format!("打不开通话记录库 {}", self.db.display()));
+        }
+
+        let cols = self.columns()?;
+        // 来电判定优先用 ZORIGINATED（Core Data 布尔，0 = 呼入）；
+        // 老一点的库没有这列，就退回 ZCALLTYPE（Apple 的枚举里 1 是呼入）。
+        let incoming = if cols.iter().any(|c| c == "ZORIGINATED") {
+            " AND ZORIGINATED = 0"
+        } else if cols.iter().any(|c| c == "ZCALLTYPE") {
+            " AND ZCALLTYPE = 1"
+        } else {
+            ""
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let cut = (now - self.window) as f64 - CD_EPOCH;
+        let sql = format!(
+            "SELECT ZADDRESS AS addr, ZDATE AS dt, ZDURATION AS dur, ZCALLTYPE AS ct \
+             FROM ZCALLRECORD \
+             WHERE ZADDRESS IS NOT NULL AND ZADDRESS <> '' AND ZDATE >= {cut:.3}{incoming} \
+             ORDER BY ZDATE DESC LIMIT 8;"
+        );
+        let out = self.sqlite(&sql)?;
+        let txt = String::from_utf8_lossy(&out);
+        let txt = txt.trim();
+        if txt.is_empty() {
+            return Ok(None);
+        }
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(txt).with_context(|| format!("通话记录查询结果不是 JSON：{txt}"))?;
+        for r in rows {
+            let raw = r["addr"].as_str().unwrap_or("").to_string();
+            let phone = clean_phone(&raw);
+            if phone.is_empty() {
+                continue;
+            }
+            let dt = r["dt"].as_f64().unwrap_or(0.0);
+            let at = (dt + CD_EPOCH).round() as i64;
+            // 时钟偏一点、或 Core Data 里存的是毫秒，都别把窗口判断搞错
+            if at > now + 5 {
+                continue;
+            }
+            let ago = (now - at).max(0);
+            if ago > self.window {
+                continue;
+            }
+            return Ok(Some(CallRec {
+                query: query_phone(&phone),
+                phone,
+                at,
+                ago,
+                duration: r["dur"].as_f64().unwrap_or(0.0).round() as i64,
+                call_type: r["ct"].as_i64().unwrap_or(0),
+            }));
+        }
+        Ok(None)
+    }
+
+    fn columns(&self) -> Result<Vec<String>> {
+        let out = self.sqlite("PRAGMA table_info(ZCALLRECORD);")?;
+        let txt = String::from_utf8_lossy(&out);
+        let rows: Vec<serde_json::Value> = serde_json::from_str(txt.trim()).unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r["name"].as_str().map(|s| s.to_string()))
+            .collect())
+    }
+
+    fn sqlite(&self, sql: &str) -> Result<Vec<u8>> {
+        let bin = if Path::new("/usr/bin/sqlite3").exists() {
+            "/usr/bin/sqlite3"
+        } else {
+            "sqlite3"
+        };
+        let out = Command::new(bin)
+            .arg("-readonly")
+            .arg("-json")
+            .arg(&self.db)
+            .arg(sql)
+            .output()
+            .with_context(|| format!("调用 {bin} 失败"))?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            bail!("读通话记录失败：{}", msg.trim());
+        }
+        Ok(out.stdout)
+    }
+}
+
+/// 旧格式号码里常见全角/半角括号、连字符、空格；统一掉，只留数字和 + 前缀
+pub fn clean_phone(raw: &str) -> String {
+    let s = raw.trim();
+    let mut out = String::with_capacity(s.len());
+    for (i, ch) in s.chars().enumerate() {
+        if ch.is_ascii_digit() {
+            out.push(ch);
+        } else if ch == '+' && i == 0 {
+            out.push('+');
+        }
+    }
+    out
+}
+
+/// 拿去查图的号码：中国手机号剥掉 +86 / 86 前缀（库里存的是 11 位），其余原样
+pub fn query_phone(p: &str) -> String {
+    let d = p.strip_prefix('+').unwrap_or(p);
+    if d.len() == 13 && d.starts_with("86") {
+        return d[2..].to_string();
+    }
+    if d.len() == 15 && d.starts_with("0086") {
+        return d[4..].to_string();
+    }
+    d.to_string()
+}
+
+/// 日志里只留前 3 位和后 4 位
+pub fn mask_phone(p: &str) -> String {
+    let d: Vec<char> = p.chars().filter(|c| c.is_ascii_digit()).collect();
+    if d.len() < 7 {
+        return "*".repeat(d.len());
+    }
+    let head: String = d.iter().take(3).collect();
+    let tail: String = d.iter().skip(d.len() - 4).collect();
+    format!("{head}****{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_normalization_is_shape_only() {
+        // 全用合成号码：真实号码不许进代码与测试
+        assert_eq!(clean_phone(" 138 0000 0000 "), "13800000000");
+        assert_eq!(clean_phone("138-0000-0000"), "13800000000");
+        assert_eq!(clean_phone("(010) 0000 0000"), "01000000000");
+        assert_eq!(clean_phone("+86 138 0000 0000"), "+8613800000000");
+        // + 只在开头有意义，中间的丢掉（转接号里会出现）
+        assert_eq!(clean_phone("10086+1"), "100861");
+        assert_eq!(query_phone("+8613800000000"), "13800000000");
+        assert_eq!(query_phone("8613800000000"), "13800000000");
+        assert_eq!(query_phone("008613800000000"), "13800000000");
+        assert_eq!(query_phone("13800000000"), "13800000000");
+        assert_eq!(query_phone("01000000000"), "01000000000");
+    }
+
+    #[test]
+    fn mask_keeps_only_head_and_tail() {
+        assert_eq!(mask_phone("13800000000"), "138****0000");
+        assert_eq!(mask_phone("123"), "***");
+    }
+
+    /// 用一个合成库把「读库 → 挑来电 → 归一号码」整条路跑通。
+    /// 里面全是合成号码，真实通话记录一个字节都不进测试。
+    #[test]
+    fn latest_picks_recent_incoming_only() {
+        if !Path::new("/usr/bin/sqlite3").exists() {
+            return; // 没有 sqlite3 CLI 就跳过（macOS 自带，Linux 上可能没有）
+        }
+        let dir = std::env::temp_dir().join(format!("pii-callin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("CallHistory.storedata");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let recent = (now - 5) as f64 - CD_EPOCH;
+        let old = (now - 3600) as f64 - CD_EPOCH;
+        let sql = format!(
+            "CREATE TABLE ZCALLRECORD (ZADDRESS TEXT, ZDATE REAL, ZDURATION INTEGER, ZCALLTYPE INTEGER, ZORIGINATED INTEGER);\
+             INSERT INTO ZCALLRECORD VALUES ('+86 138 0000 0000', {recent:.3}, 42, 1, 0);\
+             INSERT INTO ZCALLRECORD VALUES ('13900000000', {recent:.3}, 0, 2, 1);\
+             INSERT INTO ZCALLRECORD VALUES ('13700000000', {old:.3}, 7, 1, 0);"
+        );
+        let st = Command::new("/usr/bin/sqlite3").arg(&db).arg(&sql).status().unwrap();
+        assert!(st.success());
+
+        let ci = CallIn::new(db.clone(), 60);
+        let c = ci.latest().unwrap().expect("应该取到窗口内的来电");
+        assert_eq!(c.phone, "+8613800000000");
+        assert_eq!(c.query, "13800000000"); // 中国手机号剥掉 +86 再去查
+        assert_eq!(c.duration, 42);
+        assert!(c.ago >= 4 && c.ago <= 8, "ago = {}", c.ago);
+
+        // 窗口收窄到 3 秒：5 秒前那条已经过期，不能算「当前来电」
+        let tight = CallIn::new(db, 3);
+        assert!(tight.latest().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_db_is_a_clear_error() {
+        let ci = CallIn::new(PathBuf::from("/nonexistent/CallHistory.storedata"), 60);
+        let e = format!("{:#}", ci.latest().unwrap_err());
+        assert!(e.contains("找不到通话记录库"), "{e}");
+    }
+}
