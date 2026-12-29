@@ -842,19 +842,31 @@ obvious what sits in front. Switching back to 2D keeps the 2D coordinates; the s
 the graph itself changes (search, expand, delete), never on a mode toggle. Everything lives in the single
 `web/index.html`: no 3D library, no network access.
 
-#### Incoming-call linkage: the phone rings, the number is looked up
+#### Incoming-call linkage: the last 10 callers' name / age / address, right under the search box
 
 When an iPhone and a Mac relay calls, macOS records them in `CallHistory.storedata`. `serve` watches that
-database by default: **if an incoming call landed within the last minute, a bar appears at the top of the page
-and that number is searched automatically** (once per call; the bar's `查询` button re-runs it).
+database by default: it takes the **last 10 distinct numbers** (repeat calls from the same person collapse to
+the newest one), looks each of them up in the graph and renders one card per person under the search box:
+
+```
+Time:    2026-12-29 16:50:49
+Name:    刘敏  28 yrs
+Phone:   15006239823  ⧉        <- click the icon to copy
+Address: 四川省成都市…演示新村6栋3单元104室
+```
+
+A new incoming call immediately puts its card **first** (with a pulsing "On call" badge) and searches that
+number automatically; clicking any card searches it. `⌃` collapses the panel (remembered in localStorage),
+`×` hides it for the session.
 
 | Rule | Detail |
 |---|---|
 | Loopback only | The TCP peer must be loopback **and** no forwarding header may claim an external origin (`cf-connecting-ip` / `true-client-ip` / `x-real-ip` / `x-forwarded-for`); `Host` must be `127.0.0.1` / `localhost` / `[::1]`. Requests through a domain name or a cloudflared tunnel only ever get `{"on":false,"why":"remote"}` |
 | One account | `xxyxx` by default, change with `--callin-user`; anything else gets `{"on":false,"why":"user"}` |
-| Window | `--callin-window` seconds (60 by default); older calls are not "current" |
+| Window | `--callin-window` seconds (60 by default); only calls that fresh are marked "On call" and auto-searched — older ones are still listed, just with their timestamp |
 | Incoming only | `ZORIGINATED = 0`, falling back to `ZCALLTYPE = 1` on older schemas |
-| Nothing persisted | The number lives in process memory until the next poll (2 s server cache, 3 s client poll), never written to disk, audit log or stdout; logs carry a `138****0000` mask |
+| Nothing persisted | Numbers live in process memory only (2 s call cache, 5 s client poll; the number→person aggregation is cached 5 min, at most 1024 entries), never written to disk, audit log or stdout; logs carry a `138****0000` mask |
+| Where age comes from | The birth date of the ID-card neighbour one hop away (18-digit only; legacy 15-digit codes are never padded). No linked ID card → name and address only |
 
 ```bash
 pii-graph serve --db ./data/db4 --seg --web ./web --port 8811 \
@@ -891,7 +903,7 @@ sqlite3 -readonly -json ~/Library/Application\ Support/CallHistoryDB/CallHistory
 | `GET /api/graph?seed=<hex id>&depth=1&fanout=40` | subgraph from a node (click-to-expand) |
 | `GET /api/node/{hex}` | node detail + grouped neighbours |
 | `GET /api/neighbors/{hex}?kind=phone&limit=50&offset=0` | paged neighbours |
-| `GET /api/call-in` | incoming number from the last minute (**only** for loopback + the `--callin-user` account; otherwise `on:false`) |
+| `GET /api/calls?limit=10` | the last 10 incoming numbers plus each caller's name / age / address from the graph (**only** for loopback + the `--callin-user` account; otherwise `on:false` with no numbers at all) |
 | `GET /api/stats` | totals per kind, record count, link count |
 | `GET /api/health` | liveness |
 

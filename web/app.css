@@ -341,22 +341,56 @@
 
   /* 来电联动条：本机直连 + 指定帐号时，刚响过的来电在这里冒出来并自动查询。
      压在顶栏下面居中，不占布局（画布尺寸不变）。 */
-  #callin{position:fixed;left:50%;top:calc(var(--header-h) + 10px);transform:translateX(-50%);
-    z-index:46;display:flex;align-items:center;gap:10px;max-width:min(94vw,760px);
-    padding:8px 10px 8px 12px;background:#0c1f18f2;border:1px solid #2f7a5a;border-radius:10px;
-    box-shadow:0 10px 30px #0009;color:#d9f5e8;font-size:13px;
-    -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
-  #callin[hidden]{display:none}
-  #callin .ci-ic{font-size:15px;line-height:1;animation:ciPulse 1.6s ease-in-out infinite}
-  @keyframes ciPulse{0%,100%{opacity:1}50%{opacity:.45}}
-  #callin .ci-tx{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  #callin .ci-tx b{color:#63d29a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.3px}
-  #callin .ci-sub{color:#8fa9a0;margin-left:8px;font-size:12px}
-  #callin button{padding:4px 10px;font-size:12px;background:#16342a;border-color:#2f7a5a}
-  #callin button:hover{background:#1c4436}
-  #callin #callinX{background:transparent;border:0;color:#8fa9a0;font-size:17px;padding:0 4px;line-height:1}
-  #callin #callinX:hover{color:#d9f5e8}
+  /* 最近来电卡片：贴在搜索框正下方（body.empty 时跟着居中的大搜索框一起走）。
+     只在 127.0.0.1 直连 + 被允许的帐号下由脚本显示，号码来自服务端。 */
+  #callcards{position:absolute;top:calc(100% + 6px);left:0;right:0;z-index:47;
+    display:flex;flex-direction:column;background:#0a141cf2;border:1px solid #24404f;
+    border-radius:10px;box-shadow:0 16px 40px #000a;color:var(--fg);font-size:13px;
+    overflow:hidden;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
+  #callcards[hidden]{display:none}
+  .cc-head{display:flex;align-items:center;gap:8px;padding:7px 10px;
+    border-bottom:1px solid #1d3542;background:#0d1a24}
+  .cc-ic{font-size:14px;line-height:1}
+  .cc-title{font-weight:600;letter-spacing:.3px}
+  .cc-n{color:#8fa9a0;font-size:12px}
+  .cc-head button{background:transparent;border:1px solid #24404f;border-radius:6px;
+    color:#8fa9a0;font-size:13px;line-height:1.2;padding:2px 8px;cursor:pointer}
+  .cc-head button:hover{color:#d9f5e8;border-color:#2f7a5a}
+  #ccTgl{margin-left:auto}
+  .cc-body{display:flex;flex-direction:column;min-height:0;max-height:min(50vh,480px);overflow:auto}
+  body.empty .cc-body{max-height:min(36vh,400px)}
+  #callcards.collapsed .cc-body{display:none}
+  #callcards.collapsed #ccTgl{transform:rotate(180deg)}
+  .cc-list{display:flex;flex-direction:column;gap:8px;padding:8px}
+  .cc-card{border:1px solid #21323d;border-radius:9px;padding:8px 10px;background:#0c1620;
+    cursor:pointer;transition:border-color .15s,background .15s}
+  .cc-card:hover{border-color:#2f6fbf;background:#0f1b26}
+  .cc-card.cur{border-color:#2f7a5a;box-shadow:inset 0 0 0 1px #2f7a5a55}
+  .cc-card.fresh{animation:ccIn .5s ease-out}
+  @keyframes ccIn{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
+  .cc-r{display:flex;align-items:baseline;gap:8px;margin-top:4px;min-width:0}
+  .cc-r:first-child{margin-top:0}
+  .cc-k{flex:0 0 46px;color:#7f96a8;font-size:12px}
+  .cc-v{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  .cc-tag{font-size:11px;padding:0 6px;border-radius:999px;line-height:16px}
+  .cc-ago{color:#7f96a8;font-size:11px}
+  .cc-cur{color:#63d29a;border:1px solid #2f7a5a;background:#0d2b21;font-size:11px;
+    padding:0 6px;border-radius:999px;line-height:16px;animation:ccPulse 1.8s ease-in-out infinite}
+  @keyframes ccPulse{0%,100%{opacity:1}50%{opacity:.5}}
+  .cc-name{font-weight:600;font-size:14px;color:#e8f4ff}
+  .cc-age{color:#9fd0b4;font-size:12px}
+  .cc-phone{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.6px;
+    color:#7fd4ff;font-size:14px}
+  .cc-cp{background:transparent;border:0;color:#7f96a8;font-size:14px;padding:0 2px;
+    cursor:pointer;line-height:1}
+  .cc-cp:hover{color:#7fd4ff}
+  .cc-addr{color:#c9d6e0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cc-miss{color:#7f96a8;font-style:italic}
+  .cc-note{padding:0 10px 8px;color:#8fa9a0;font-size:11px;line-height:1.6}
+  .cc-empty{padding:12px;color:#8fa9a0;font-size:12px}
   @media (max-width:640px){
-    #callin{max-width:calc(100vw - 16px);top:calc(var(--header-h) + 6px);font-size:12px;padding:7px 8px}
-    #callin .ci-sub{display:none}
+    #callcards{font-size:12px}
+    body.empty .cc-body{max-height:min(30vh,300px)}
+    .cc-k{flex:0 0 40px;font-size:11px}
+    .cc-addr{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
   }

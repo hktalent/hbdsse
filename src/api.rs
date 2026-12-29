@@ -54,6 +54,9 @@ pub struct AppState {
     pub callin: Option<Arc<crate::callin::CallIn>>,
     /// 只有这个帐号 + 本机直连才看得到来电号码
     pub callin_user: String,
+    /// 号码 → 关联出的「姓名/年龄/地址」，避免每轮轮询都重跑十几次图查询。
+    /// 号码只在这里活几分钟，不落盘。
+    pub callcards: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, Person)>>>,
 }
 
 pub async fn serve(
@@ -67,7 +70,15 @@ pub async fn serve(
     callin: Option<Arc<crate::callin::CallIn>>,
     callin_user: String,
 ) -> Result<()> {
-    let state = Arc::new(AppState { store, auth, guard, hot, callin, callin_user });
+    let state = Arc::new(AppState {
+        store,
+        auth,
+        guard,
+        hot,
+        callin,
+        callin_user,
+        callcards: Arc::new(std::sync::Mutex::new(HashMap::new())),
+    });
 
     let index = web_dir.join("index.html");
     let static_srv = ServeDir::new(&web_dir).not_found_service(ServeFile::new(index));
@@ -78,7 +89,7 @@ pub async fn serve(
         .route("/api/logout", post(logout))
         .route("/api/save-file", post(save_file))
         .route("/api/me", get(me))
-        .route("/api/call-in", get(call_in))
+        .route("/api/calls", get(calls))
         .route("/api/users", get(users_list).post(user_create))
         .route("/api/users/{name}", delete(user_delete))
         .route("/api/users/{name}/password", post(user_password))
@@ -427,11 +438,21 @@ fn header_ip(v: &str) -> Option<IpAddr> {
     host.trim_matches(|c| c == '[' || c == ']').parse().ok()
 }
 
-/// 当前来电号码：只给「本机直连 + 指定帐号」，其余情况只回 on=false。
-async fn call_in(
+/// 关联结果缓存多久。同一批号码会被前端每 5 秒问一次，图查询没必要跟着跑。
+const CALL_CARD_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Deserialize)]
+struct CallsQ {
+    limit: Option<usize>,
+}
+
+/// 最近来电（默认 10 个不同号码）+ 每个人的姓名 / 年龄 / 地址。
+/// 只给「本机直连 + 指定帐号」，其余情况只回 on=false，一个号码都不带。
+async fn calls(
     State(st): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    Query(q): Query<CallsQ>,
 ) -> Response {
     let Some(ci) = st.callin.clone() else {
         return Json(json!({"on": false, "why": "off"})).into_response();
@@ -445,21 +466,119 @@ async fn call_in(
     if !local_direct(&headers, peer.ip()) {
         return Json(json!({"on": false, "why": "remote"})).into_response();
     }
+    let limit = q.limit.unwrap_or(10).clamp(1, 20);
     let window = ci.window();
-    let res = tokio::task::spawn_blocking(move || ci.latest()).await;
+    let store = match st.store.read() {
+        Ok(g) => g.clone(),
+        Err(_) => return Json(json!({"on": false, "why": "store"})).into_response(),
+    };
+    let cache = st.callcards.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<serde_json::Value>> {
+        let recs = ci.recent(limit)?;
+        Ok(recs
+            .into_iter()
+            .map(|c| {
+                let p = person_of(&*store, &c.query, &c.phone, &cache);
+                json!({
+                    "phone": c.phone,
+                    "query": c.query,
+                    "at": c.at,
+                    "at_str": c.at_str,
+                    "ago": c.ago,
+                    "duration": c.duration,
+                    "call_type": c.call_type,
+                    "current": c.current,
+                    "name": p.0,
+                    "age": p.1,
+                    "address": p.2,
+                    "others": p.3,
+                    "matched": p.4,
+                })
+            })
+            .collect())
+    })
+    .await;
     match res {
-        Ok(Ok(Some(c))) => Json(json!({"on": true, "window": window, "call": c})).into_response(),
-        Ok(Ok(None)) => Json(json!({"on": true, "window": window, "call": null})).into_response(),
-        Ok(Err(e)) => Json(json!({
-            "on": true,
-            "window": window,
-            "call": null,
-            "error": format!("{e:#}"),
-        }))
-        .into_response(),
-        Err(e) => Json(json!({"on": true, "window": window, "call": null, "error": e.to_string()}))
+        Ok(Ok(v)) => Json(json!({"on": true, "window": window, "calls": v})).into_response(),
+        Ok(Err(e)) => Json(json!({"on": true, "window": window, "calls": [], "error": format!("{e:#}")}))
             .into_response(),
+        Err(e) => {
+            Json(json!({"on": true, "window": window, "calls": [], "error": e.to_string()})).into_response()
+        }
     }
+}
+
+/// 带缓存的「号码 → 人物」。返回 (姓名, 年龄, 地址, 同名/同址候选数, 是否命中)。
+type Person = (Option<String>, Option<u32>, Option<String>, usize, bool);
+
+fn person_of(
+    store: &dyn GraphStore,
+    phone: &str,
+    raw: &str,
+    cache: &std::sync::Mutex<HashMap<String, (std::time::Instant, Person)>>,
+) -> Person {
+    if let Ok(g) = cache.lock() {
+        if let Some((t, p)) = g.get(phone) {
+            if t.elapsed() < CALL_CARD_TTL {
+                return p.clone();
+            }
+        }
+    }
+    let p = person_of_uncached(store, phone, raw);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() > 1024 {
+            g.clear(); // 号码不落盘不堆内存：超过一千个直接全部丢掉重来
+        }
+        g.insert(phone.to_string(), (std::time::Instant::now(), p.clone()));
+    }
+    p
+}
+
+/// 号码 → 图里的一层邻居 → 取权重最高的姓名 / 地址，年龄从身份证邻居的出生日期算。
+/// 全是"最近一次快照"的语义：号码在库里关联多人时，给命中最多的那个，并给出候选数。
+fn person_of_uncached(store: &dyn GraphStore, phone: &str, raw: &str) -> Person {
+    let mut seeds = match graph::search(store, phone, Some(Kind::Phone), 1) {
+        Ok(v) => v,
+        Err(_) => return (None, None, None, 0, false),
+    };
+    // 库里可能存成 +8613…；剥过前缀的没命中，就拿原号再试一次
+    if seeds.is_empty() && raw != phone {
+        seeds = graph::search(store, raw, Some(Kind::Phone), 1).unwrap_or_default();
+    }
+    let Some(seed) = seeds.into_iter().next() else {
+        return (None, None, None, 0, false);
+    };
+    let Some(id) = unhex(&seed.id) else {
+        return (None, None, None, 0, false);
+    };
+    let sg = match graph::subgraph(store, &[id], 1, 40, None) {
+        Ok(s) => s,
+        Err(_) => return (None, None, None, 0, true),
+    };
+    let mut names: Vec<&graph::NodeView> = Vec::new();
+    let mut addrs: Vec<&graph::NodeView> = Vec::new();
+    let mut ages: Vec<u32> = Vec::new();
+    for n in sg.nodes.iter().filter(|n| n.level == 1) {
+        match n.kind {
+            "name" => names.push(n),
+            "address" => addrs.push(n),
+            "idcard" => {
+                if let Some(a) = crate::callin::age_from_idcard(&n.label) {
+                    ages.push(a);
+                }
+            }
+            _ => {}
+        }
+    }
+    // 同号可能挂着多个姓名/地址（脏数据或一号多人），命中最多的那个最可信
+    names.sort_by(|a, b| b.hits.cmp(&a.hits));
+    addrs.sort_by(|a, b| b.hits.cmp(&a.hits));
+    let name = names.first().map(|n| n.label.clone());
+    let others = names.len().saturating_sub(1);
+    let address = addrs.first().map(|n| n.label.clone());
+    // 多个身份证时取最小的那个（同一号码挂多张证，多半是把别人也编进来了）
+    let age = ages.iter().min().copied();
+    (name, age, address, others, true)
 }
 
 /* ---------------- 导出图片保存（前端右键菜单） ---------------- */

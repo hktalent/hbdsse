@@ -7,12 +7,12 @@
 <meta name="theme-color" content="#0b0f14" />
 <title>HBDSSE · 人员关系图谱</title>
 <!-- 样式与语言包拆成独立静态文件，带 v= 版本号便于浏览器长期缓存；改动它们后请同步递增 v -->
-  <link rel="stylesheet" href="./app.css?v=20261229a" />
+  <link rel="stylesheet" href="./app.css?v=20261229b" />
   <!-- 静态脚本全部外链并 defer：并行下载、浏览器/CDN 可长期缓存；改文件后同步递增 v -->
-  <script src="./i18n/zh.js?v=20261229a" charset="utf-8" defer></script>
-  <script src="./i18n/en.js?v=20261229a" charset="utf-8" defer></script>
+  <script src="./i18n/zh.js?v=20261229b" charset="utf-8" defer></script>
+  <script src="./i18n/en.js?v=20261229b" charset="utf-8" defer></script>
   <script src="./region.js?v=1" charset="utf-8" defer></script>
-  <script src="./app.js?v=20261229a" charset="utf-8" defer></script>
+  <script src="./app.js?v=20261229b" charset="utf-8" defer></script>
   <script src="./footer.js?v=20261227a" charset="utf-8" defer></script>
 </head>
 <body>
@@ -46,6 +46,20 @@
       </div>
       <div class="qwrap">
         <input id="q" name="q" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" inputmode="search" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
+        <!-- 最近来电卡片：只在 127.0.0.1 直连且登录被允许的帐号时才显示（判定在服务端） -->
+        <div id="callcards" hidden>
+          <div class="cc-head">
+            <span class="cc-ic" id="ccIc">📞</span>
+            <span class="cc-title" id="ccTitle">最近来电</span>
+            <span class="cc-n" id="ccN"></span>
+            <button id="ccTgl" type="button" title="收起 / 展开">⌃</button>
+            <button id="ccX" type="button" title="本次会话不再显示">×</button>
+          </div>
+          <div class="cc-body" id="ccBody">
+            <div class="cc-list" id="ccList"></div>
+            <div class="cc-note" id="ccNote"></div>
+          </div>
+        </div>
       </div>
       <button id="go">查询</button>
     </div>
@@ -83,13 +97,6 @@
       </div>
     </div>
   </header>
-<!-- 来电联动：只在 127.0.0.1 直连、且登录的是被允许的帐号时才会出现 -->
-<div id="callin" hidden>
-  <span class="ci-ic">📞</span>
-  <span class="ci-tx"></span>
-  <button id="callinGo" type="button">查询</button>
-  <button id="callinX" type="button" title="关闭">×</button>
-</div>
 
   <aside id="left">
     <div class="sec" id="leftHitsSec">命中实体</div>

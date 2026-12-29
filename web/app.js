@@ -61,7 +61,12 @@ function applyI18n(){
   T('#mode3d', t('t.mode3d')); T('#tglLeft', t('t.left')); T('#tglRight', t('t.right'));
   T('#fit', t('fit.title'));
   T('#iBtn', t('t.info'));
-  T('#callinX', t('callin.closeTitle')); T('#callinGo', t('callin.goTitle'));
+  S('#ccTitle', t('calls.title'));
+  const ccx = document.getElementById('ccX'); if (ccx) ccx.title = t('calls.closeTitle');
+  const cct = document.getElementById('ccTgl'); if (cct) cct.title = t('calls.tglTitle');
+  const ccn = document.getElementById('ccNote'); if (ccn) ccn.textContent = t('calls.note');
+  // 卡片文案都靠 JS 渲染，切语言后重画一遍（有数据才重画）
+  if (typeof CALLS !== 'undefined' && CALLS.got && CALLS.sig) CALLS.sig = '';
   const np = nextLangPack();
   const lb = document.getElementById('langBtn'); if (lb){ lb.textContent = np.short || np.name || np.code; lb.title = t('t.lang'); }
   const q = document.getElementById('q'); if (q) q.placeholder = t('q.placeholder');
@@ -4245,58 +4250,140 @@ document.getElementById('secBlockForm').addEventListener('submit', async ev=>{
 /* 后端把三个条件都判完了（回环直连 / 帐号 / 窗口内），前端只负责：
    轮询 → 冒一条提示 → 自动查一次。拿不到（on:false）就彻底停轮询，
    不给远端访问留下任何多余请求。 */
-const CALLIN = { seen: '', timer: 0, closed: false, on: false, err: '' };
+/* ---------- 最近来电卡片 ----------
+   服务端只在「127.0.0.1 直连 + 指定帐号」时才回 on:true 并带上号码，
+   其余情况（隧道转发 / 别的帐号 / 关掉了）连号码都拿不到，这里直接停轮询。
+   每张卡片：来电时间 / 姓名(年龄) / 电话(可拷贝) / 地址；新来电排在最前面并自动查一次。 */
+const CALLS = { timer: 0, closed: false, on: false, seen: '', got: false, sig: '', err: '', fresh: '' };
+const CALLS_LIMIT = 10;
 
-function callinHide(){
-  const el = document.getElementById('callin');
+function callsPanel(){ return document.getElementById('callcards'); }
+
+function callsHide(){
+  const el = callsPanel();
   if (el) el.hidden = true;
 }
 
-function callinShow(c){
-  const el = document.getElementById('callin');
-  if (!el) return;
-  const tx = el.querySelector('.ci-tx');
-  const ago = c.ago <= 1 ? t('callin.justNow') : t('callin.ago', { n: c.ago });
-  tx.innerHTML =
-    `<b>${esc(c.phone)}</b> · ${esc(ago)}` +
-    (c.duration > 0 ? ` · ${esc(t('callin.talked', { n: c.duration }))}` : '') +
-    `<span class="ci-sub">${esc(t('callin.sub'))}</span>`;
-  el.hidden = false;
-  const go = document.getElementById('callinGo');
-  if (go) go.onclick = () => doSearch(c.query);
+/* 一张卡片。c.at_str 已经是本地时区的 `YYYY-MM-DD HH:MM:SS`，前端不再算时区。 */
+function callCard(c, fresh){
+  const div = document.createElement('div');
+  div.className = 'cc-card' + (c.current ? ' cur' : '') + (fresh ? ' fresh' : '');
+  div.dataset.q = c.query;
+  div.title = t('calls.openTitle');
+  const name = c.name
+    ? `<span class="cc-name">${esc(c.name)}</span>`
+    : `<span class="cc-miss">${esc(t('calls.noName'))}</span>`;
+  const age = c.age != null ? `<span class="cc-age">${esc(t('calls.age', { n: c.age }))}</span>` : '';
+  const more = c.others > 0 ? `<span class="cc-ago">+${c.others}</span>` : '';
+  const addr = c.address
+    ? `<span class="cc-addr" title="${esc(c.address)}">${esc(c.address)}</span>`
+    : `<span class="cc-miss">${esc(c.matched ? t('calls.noAddr') : t('calls.noHit'))}</span>`;
+  const cur = c.current ? `<span class="cc-cur">${esc(t('calls.now'))}</span>` : '';
+  div.innerHTML =
+    `<div class="cc-r"><span class="cc-k">${esc(t('calls.time'))}</span>` +
+      `<span class="cc-v">${esc(c.at_str || '')}</span>${cur}</div>` +
+    `<div class="cc-r"><span class="cc-k">${esc(t('calls.name'))}</span>${name}${age}${more}</div>` +
+    `<div class="cc-r"><span class="cc-k">${esc(t('calls.phone'))}</span>` +
+      `<span class="cc-phone">${esc(c.phone)}</span>` +
+      `<button class="cc-cp" type="button" title="${esc(t('calls.copy'))}" aria-label="${esc(t('calls.copy'))}">⧉</button></div>` +
+    `<div class="cc-r"><span class="cc-k">${esc(t('calls.addr'))}</span>${addr}</div>`;
+  const cp = div.querySelector('.cc-cp');
+  cp.addEventListener('click', async ev => {
+    ev.stopPropagation();
+    const ok = await copyText(c.phone);
+    flash(ok ? t('calls.copied') + c.phone : (t('copy.fail') || '×'));
+  });
+  div.addEventListener('click', () => { if (c.query) doSearch(c.query); });
+  return div;
 }
 
-async function pollCallIn(){
-  clearTimeout(CALLIN.timer);
-  if (CALLIN.closed) return;
+function callsRender(list){
+  const panel = callsPanel();
+  const box = document.getElementById('ccList');
+  const note = document.getElementById('ccNote');
+  if (!panel || !box) return;
+  box.textContent = '';
+  if (!list.length){
+    const d = document.createElement('div');
+    d.className = 'cc-empty';
+    d.textContent = t('calls.empty');
+    box.appendChild(d);
+  } else {
+    for (const c of list) box.appendChild(callCard(c, CALLS.fresh === `${c.query}@${c.at}`));
+  }
+  CALLS.fresh = '';
+  const n = document.getElementById('ccN');
+  if (n) n.textContent = list.length ? t('calls.n', { n: list.length }) : '';
+  if (note) note.textContent = t('calls.note');
+  panel.hidden = false;
+}
+
+async function pollCalls(){
+  clearTimeout(CALLS.timer);
+  if (CALLS.closed) return;
   let d;
   try{
-    d = await api('/api/call-in');
+    d = await api('/api/calls?limit=' + CALLS_LIMIT);
   }catch(e){
     if (e && /未登录|unauthorized/i.test(e.message || '')) return;  // 掉登录了：等重新登录后整页重载
-    CALLIN.timer = setTimeout(pollCallIn, 6000);
+    CALLS.timer = setTimeout(pollCalls, 8000);
     return;
   }
-  if (!d || d.on !== true) return;   // 远端 / 别的帐号 / 已关闭：不再问
-  CALLIN.on = true;
-  if (d.call){
-    const key = `${d.call.phone}@${d.call.at}`;
-    if (key !== CALLIN.seen){
-      CALLIN.seen = key;
-      callinShow(d.call);
-      doSearch(d.call.query);        // 同一个来电只自动查一次
+  if (!d || d.on !== true) return;   // 隧道转发 / 别的帐号 / 已关闭：不再问，号码也不会到这里
+  CALLS.on = true;
+  const list = d.calls || [];
+  if (d.error){
+    // 读不到通话记录库（多半是没给完全磁盘访问权限）：说一次就好，别铺一个空面板骗人
+    if (d.error !== CALLS.err){
+      CALLS.err = d.error;
+      flash(t('calls.err') + d.error);
     }
-  } else if (d.error && d.error !== CALLIN.err){
-    // 读不到库（多半是没给完全磁盘访问权限）：说一次就够，别每轮刷
-    CALLIN.err = d.error;
-    flash(t('callin.err') + d.error);
+    CALLS.timer = setTimeout(pollCalls, 15000);
+    return;
   }
-  CALLIN.timer = setTimeout(pollCallIn, 3000);
+  // 只按"会变的字段"判重：ago 这种每轮都变的字段不参与，否则每 5 秒重画一次
+  const sig = JSON.stringify(list.map(c => [c.phone, c.at, c.name, c.age, c.address, c.others, c.matched, c.current]));
+  const top = list[0];
+  const topKey = top ? `${top.query}@${top.at}` : '';
+  if (!CALLS.got){
+    // 首次拿到：把历史列表铺出来，但不劫持用户当前的查询
+    CALLS.got = true;
+    CALLS.seen = topKey;
+  } else if (topKey && topKey !== CALLS.seen){
+    // 新来电：置顶 + 标"来电中" + 立刻查一次
+    CALLS.seen = topKey;
+    CALLS.fresh = topKey;
+    callsRender(list);
+    CALLS.sig = sig;
+    if (top.query) doSearch(top.query);
+    CALLS.timer = setTimeout(pollCalls, 5000);
+    return;
+  }
+  if (sig !== CALLS.sig){
+    CALLS.sig = sig;
+    callsRender(list);
+  } else if (document.getElementById('callcards').hidden){
+    document.getElementById('callcards').hidden = false;
+  }
+  CALLS.timer = setTimeout(pollCalls, 5000);
 }
 
-if (document.getElementById('callinX')){
-  document.getElementById('callinX').onclick = () => { CALLIN.closed = true; callinHide(); };
-}
+(function bindCalls(){
+  const panel = callsPanel();
+  if (!panel) return;
+  const x = document.getElementById('ccX');
+  if (x) x.onclick = () => { CALLS.closed = true; callsHide(); };
+  const tgl = document.getElementById('ccTgl');
+  if (tgl){
+    const collapsed = localStorage.getItem('pii.calls.collapsed') === '1';
+    panel.classList.toggle('collapsed', collapsed);
+    tgl.onclick = () => {
+      const v = !panel.classList.contains('collapsed');
+      panel.classList.toggle('collapsed', v);
+      localStorage.setItem('pii.calls.collapsed', v ? '1' : '0');
+    };
+  }
+})();
 
 /* ---------- 启动 ---------- */
 async function loadStats(){
@@ -4398,7 +4485,7 @@ async function startApp(){
 
   loadViewPrefs();
   applyPanels();
-  pollCallIn();          // 来电联动：后端判定不该给就自己停掉
+  pollCalls();           // 最近来电卡片：后端判定不该给就自己停掉（隧道/别的帐号一律不再问）
   applyI18n();          // 按已保存的语言刷一遍静态文案（此时 ME 已就绪，用户框也会被翻译）
   renderKinds();
   document.getElementById('kindsBtn').onclick = (ev)=>{ ev.stopPropagation(); openKinds(); };

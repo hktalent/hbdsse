@@ -1,10 +1,11 @@
-//! 来电联动：从 macOS 的通话记录库（CallHistory.storedata）里取「刚刚响过的来电」，
-//! 交给前端自动发起一次查询。
+//! 来电联动：从 macOS 的通话记录库（CallHistory.storedata）里取最近的来电，
+//! 交给前端在搜索框下方排成卡片，并对每个号码自动查图、聚合姓名 / 年龄 / 地址。
 //!
 //! 三条硬约束，缺一条都不暴露号码（判定在 `api::local_direct`）：
 //! 1. 必须是本机直连（TCP 对端回环，且没有任何声称外部来源的转发头）；
 //! 2. 登录帐号必须等于配置的那个（默认 `xxyxx`）；
-//! 3. 只有窗口内（默认 60 秒）的来电才算「当前来电」。
+//! 3. 只有窗口内（默认 60 秒）的那条才算「正在来电」，会被顶到最前面并自动查询；
+//!    更早的历史号码也会列出来（同样只在内网直连 + 指定帐号下），但只标时间不闪。
 //!
 //! 号码只在内存里活着：不落盘、不进审计、日志只打掩码。
 //! 读库走 `/usr/bin/sqlite3 -readonly`（子进程，跟着父进程的 TCC 权限走），
@@ -38,20 +39,29 @@ pub struct CallRec {
     pub query: String,
     /// 来电时刻（Unix 秒）
     pub at: i64,
+    /// 来电时刻，本地时区的 `YYYY-MM-DD HH:MM:SS`（界面直接印，不在前端算时区）
+    pub at_str: String,
     /// 距现在多少秒
     pub ago: i64,
     /// 通话时长（秒；0 通常是未接/响一声）
     pub duration: i64,
     /// 原始 ZCALLTYPE，仅展示
     pub call_type: i64,
+    /// 是否落在窗口内（= 刚响过/正在响，前端据此置顶 + 自动查询）
+    pub current: bool,
 }
+
+/// 一次通话记录扫描最多拉多少行来做「按号码去重」的原料。
+/// 号码重复快（同一个客户连打几次）时 10 个不同的人可能要往上翻几十行。
+const RAW_ROWS: usize = 120;
 
 pub struct CallIn {
     db: PathBuf,
     window: i64,
     /// 同一秒内多个请求只查一次库（前端 3 秒一轮询，不缓存就是每轮 fork 一次 sqlite3）
     ttl: Duration,
-    cache: Mutex<Option<(Instant, std::result::Result<Option<CallRec>, String>)>>,
+    /// (取数时刻, 请求的条数, 结果)；请求条数更小时直接截断复用
+    cache: Mutex<Option<(Instant, usize, std::result::Result<Vec<CallRec>, String>)>>,
     /// 最近一次已经打过日志的来电（phone@at），避免同一个来电刷屏
     logged: Mutex<Option<String>>,
 }
@@ -84,44 +94,48 @@ impl CallIn {
         }
     }
 
-    /// 窗口内最新的一个来电。`Ok(None)` = 这一分钟内没来电。
-    pub fn latest(&self) -> Result<Option<CallRec>> {
+    /// 最近 `limit` 个**不同号码**，按时间倒序（同一个人连打几次只留最近那条）。
+    /// 每条带 `current` 标记：落在窗口内的那条就是"刚响的来电"。
+    pub fn recent(&self, limit: usize) -> Result<Vec<CallRec>> {
+        let limit = limit.clamp(1, 30);
         if let Ok(g) = self.cache.lock() {
-            if let Some((t, v)) = g.as_ref() {
-                if t.elapsed() < self.ttl {
+            if let Some((t, n, v)) = g.as_ref() {
+                if t.elapsed() < self.ttl && *n >= limit {
                     return match v {
-                        Ok(Some(c)) => Ok(Some(c.clone())),
-                        Ok(None) => Ok(None),
+                        Ok(v) => Ok(v.iter().take(limit).cloned().collect()),
                         Err(e) => Err(anyhow::anyhow!("{e}")),
                     };
                 }
             }
         }
-        let r = self.query();
+        let r = self.query(limit);
         let stash = match &r {
             Ok(v) => Ok(v.clone()),
             Err(e) => Err(format!("{e:#}")),
         };
         if let Ok(mut g) = self.cache.lock() {
-            *g = Some((Instant::now(), stash));
+            *g = Some((Instant::now(), limit, stash));
         }
-        if let Ok(Some(c)) = &r {
-            let key = format!("{}@{}", c.phone, c.at);
-            let mut lg = self.logged.lock().unwrap_or_else(|e| e.into_inner());
-            if lg.as_deref() != Some(key.as_str()) {
-                eprintln!(
-                    "来电联动：取到来电 {}（{} 秒前 · 通话 {} 秒），已交给前端查询",
-                    mask_phone(&c.phone),
-                    c.ago,
-                    c.duration
-                );
-                *lg = Some(key);
+        if let Ok(v) = &r {
+            // 只给"当前来电"刷一次日志，历史号码不进日志
+            if let Some(c) = v.iter().find(|c| c.current) {
+                let key = format!("{}@{}", c.phone, c.at);
+                let mut lg = self.logged.lock().unwrap_or_else(|e| e.into_inner());
+                if lg.as_deref() != Some(key.as_str()) {
+                    eprintln!(
+                        "来电联动：来 {}（{} 秒前 · 通话 {} 秒），已交给前端查询并分析关联",
+                        mask_phone(&c.phone),
+                        c.ago,
+                        c.duration
+                    );
+                    *lg = Some(key);
+                }
             }
         }
         r
     }
 
-    fn query(&self) -> Result<Option<CallRec>> {
+    fn query(&self, limit: usize) -> Result<Vec<CallRec>> {
         if !self.db.exists() {
             bail!(
                 "找不到通话记录库 {}（这台机器上没有通话记录，或系统版本不同）",
@@ -154,25 +168,33 @@ impl CallIn {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let cut = (now - self.window) as f64 - CD_EPOCH;
+        // 不限时间窗：最近 limit 个"人"可能分布在几天里，用窗口切会把卡片清空。
+        // 只按时间倒序拉一批原始行，再在内存里按号码去重。
         let sql = format!(
             "SELECT ZADDRESS AS addr, ZDATE AS dt, ZDURATION AS dur, ZCALLTYPE AS ct \
              FROM ZCALLRECORD \
-             WHERE ZADDRESS IS NOT NULL AND ZADDRESS <> '' AND ZDATE >= {cut:.3}{incoming} \
-             ORDER BY ZDATE DESC LIMIT 8;"
+             WHERE ZADDRESS IS NOT NULL AND ZADDRESS <> ''{incoming} \
+             ORDER BY ZDATE DESC LIMIT {RAW_ROWS};"
         );
         let out = self.sqlite(&sql)?;
         let txt = String::from_utf8_lossy(&out);
         let txt = txt.trim();
         if txt.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let rows: Vec<serde_json::Value> =
             serde_json::from_str(txt).with_context(|| format!("通话记录查询结果不是 JSON：{txt}"))?;
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut out_v: Vec<CallRec> = Vec::with_capacity(limit);
         for r in rows {
             let raw = r["addr"].as_str().unwrap_or("").to_string();
             let phone = clean_phone(&raw);
             if phone.is_empty() {
+                continue;
+            }
+            let query = query_phone(&phone);
+            // 同一个号码只保留最近那一条（通话记录里同号连打很常见）
+            if !seen.insert(query.clone()) {
                 continue;
             }
             let dt = r["dt"].as_f64().unwrap_or(0.0);
@@ -182,19 +204,21 @@ impl CallIn {
                 continue;
             }
             let ago = (now - at).max(0);
-            if ago > self.window {
-                continue;
-            }
-            return Ok(Some(CallRec {
-                query: query_phone(&phone),
+            out_v.push(CallRec {
+                at_str: crate::tools::format_local(at),
+                current: ago <= self.window,
+                query,
                 phone,
                 at,
                 ago,
                 duration: r["dur"].as_f64().unwrap_or(0.0).round() as i64,
                 call_type: r["ct"].as_i64().unwrap_or(0),
-            }));
+            });
+            if out_v.len() >= limit {
+                break;
+            }
         }
-        Ok(None)
+        Ok(out_v)
     }
 
     fn columns(&self) -> Result<Vec<String>> {
@@ -265,6 +289,44 @@ pub fn mask_phone(p: &str) -> String {
     format!("{head}****{tail}")
 }
 
+/// 本地今天的 (年, 月, 日)
+fn today_ymd() -> (i32, u32, u32) {
+    #[cfg(unix)]
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&t, &mut tm).is_null() {
+            return (tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32);
+        }
+    }
+    (1970, 1, 1)
+}
+
+/// 18 位身份证 → 周岁（按本地今天算，生日没到就减 1）。
+/// 15 位老号一律不补位（用户明确要求过），返回 None。
+pub fn age_from_idcard(id: &str) -> Option<u32> {
+    let d: Vec<u8> = id.bytes().filter(|b| b.is_ascii_digit()).collect();
+    if d.len() != 18 {
+        return None;
+    }
+    let num = |a: usize, b: usize| -> Option<i32> {
+        std::str::from_utf8(&d[a..b]).ok()?.parse::<i32>().ok()
+    };
+    let (y, m, day) = (num(6, 10)?, num(10, 12)?, num(12, 14)?);
+    if !(1900..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (ty, tm, td) = today_ymd();
+    let mut age = ty - y;
+    if (tm as i32, td as i32) < (m, day) {
+        age -= 1;
+    }
+    if !(0..=130).contains(&age) {
+        return None;
+    }
+    Some(age as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,10 +353,23 @@ mod tests {
         assert_eq!(mask_phone("123"), "***");
     }
 
-    /// 用一个合成库把「读库 → 挑来电 → 归一号码」整条路跑通。
+    #[test]
+    fn age_comes_from_18_digit_birthdate() {
+        // 合成号：11010119900307xxxx（1990-03-07）
+        assert_eq!(age_from_idcard("110101199003071234"), Some(36));
+        assert_eq!(age_from_idcard("110101201001011234"), Some(16));
+        // 15 位老号不补位
+        assert_eq!(age_from_idcard("110101900307123"), None);
+        // 非法月份 / 太早的年份
+        assert_eq!(age_from_idcard("110101199013071234"), None);
+        assert_eq!(age_from_idcard("110101180003071234"), None);
+        assert_eq!(age_from_idcard(""), None);
+    }
+
+    /// 用一个合成库把「读库 → 去重 → 标记当前来电 → 归一号码」整条路跑通。
     /// 里面全是合成号码，真实通话记录一个字节都不进测试。
     #[test]
-    fn latest_picks_recent_incoming_only() {
+    fn recent_dedupes_and_marks_current() {
         if !Path::new("/usr/bin/sqlite3").exists() {
             return; // 没有 sqlite3 CLI 就跳过（macOS 自带，Linux 上可能没有）
         }
@@ -307,26 +382,39 @@ mod tests {
             .unwrap()
             .as_secs() as i64;
         let recent = (now - 5) as f64 - CD_EPOCH;
+        let mid = (now - 1800) as f64 - CD_EPOCH;
         let old = (now - 3600) as f64 - CD_EPOCH;
         let sql = format!(
             "CREATE TABLE ZCALLRECORD (ZADDRESS TEXT, ZDATE REAL, ZDURATION INTEGER, ZCALLTYPE INTEGER, ZORIGINATED INTEGER);\
              INSERT INTO ZCALLRECORD VALUES ('+86 138 0000 0000', {recent:.3}, 42, 1, 0);\
              INSERT INTO ZCALLRECORD VALUES ('13900000000', {recent:.3}, 0, 2, 1);\
+             INSERT INTO ZCALLRECORD VALUES ('+8613800000000', {mid:.3}, 9, 1, 0);\
              INSERT INTO ZCALLRECORD VALUES ('13700000000', {old:.3}, 7, 1, 0);"
         );
         let st = Command::new("/usr/bin/sqlite3").arg(&db).arg(&sql).status().unwrap();
         assert!(st.success());
 
         let ci = CallIn::new(db.clone(), 60);
-        let c = ci.latest().unwrap().expect("应该取到窗口内的来电");
-        assert_eq!(c.phone, "+8613800000000");
-        assert_eq!(c.query, "13800000000"); // 中国手机号剥掉 +86 再去查
-        assert_eq!(c.duration, 42);
-        assert!(c.ago >= 4 && c.ago <= 8, "ago = {}", c.ago);
+        let v = ci.recent(10).unwrap();
+        // 只留呼入（ZORIGINATED = 0）：139 那条是呼出不进列表
+        assert_eq!(v.len(), 2, "{v:?}");
+        // 138 有两行（5 秒前 + 30 分钟前），去重后只保留最近那条，且排第一
+        assert_eq!(v[0].query, "13800000000");
+        assert_eq!(v[0].duration, 42, "去重要留最近那条");
+        assert!(v[0].current, "5 秒前应算当前来电");
+        assert!(v[0].at_str.len() == 19, "{}", v[0].at_str);
+        assert!(v[0].at_str.starts_with(&crate::tools::format_local(now)[..4]));
+        // 更早的号码也要列出来，但不是"当前来电"
+        assert_eq!(v[1].query, "13700000000");
+        assert!(!v[1].current);
 
-        // 窗口收窄到 3 秒：5 秒前那条已经过期，不能算「当前来电」
+        // 窗口收窄到 3 秒：5 秒前那条不再算当前来电，但仍在列表里
         let tight = CallIn::new(db, 3);
-        assert!(tight.latest().unwrap().is_none());
+        let t = tight.recent(10).unwrap();
+        assert!(t.iter().all(|c| !c.current), "{t:?}");
+
+        // limit 生效
+        assert_eq!(ci.recent(1).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -334,7 +422,7 @@ mod tests {
     #[test]
     fn missing_db_is_a_clear_error() {
         let ci = CallIn::new(PathBuf::from("/nonexistent/CallHistory.storedata"), 60);
-        let e = format!("{:#}", ci.latest().unwrap_err());
+        let e = format!("{:#}", ci.recent(10).unwrap_err());
         assert!(e.contains("找不到通话记录库"), "{e}");
     }
 }
