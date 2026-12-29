@@ -535,7 +535,10 @@ fn person_of(
 }
 
 /// 号码 → 图里的一层邻居 → 取权重最高的姓名 / 地址，年龄从身份证邻居的出生日期算。
-/// 全是"最近一次快照"的语义：号码在库里关联多人时，给命中最多的那个，并给出候选数。
+///
+/// 这里刻意用 `neighbors_grouped`（每个号码只扫一遍共现表、按类型各留 top3），
+/// 而不是 depth=1/fanout=40 的子图 BFS：后者要对每个邻居再算一次度数，
+/// 在 42 亿条的库上乘 10 个号码会很慢。号码在库里关联多人时给命中最多的那个，并给出候选数。
 fn person_of_uncached(store: &dyn GraphStore, phone: &str, raw: &str) -> Person {
     let mut seeds = match graph::search(store, phone, Some(Kind::Phone), 1) {
         Ok(v) => v,
@@ -551,34 +554,25 @@ fn person_of_uncached(store: &dyn GraphStore, phone: &str, raw: &str) -> Person 
     let Some(id) = unhex(&seed.id) else {
         return (None, None, None, 0, false);
     };
-    let sg = match graph::subgraph(store, &[id], 1, 40, None) {
-        Ok(s) => s,
-        Err(_) => return (None, None, None, 0, true),
+    let Ok((groups, _)) = store.neighbors_grouped(id, 3, 5000) else {
+        return (None, None, None, 0, true);
     };
-    let mut names: Vec<&graph::NodeView> = Vec::new();
-    let mut addrs: Vec<&graph::NodeView> = Vec::new();
-    let mut ages: Vec<u32> = Vec::new();
-    for n in sg.nodes.iter().filter(|n| n.level == 1) {
-        match n.kind {
-            "name" => names.push(n),
-            "address" => addrs.push(n),
-            "idcard" => {
-                if let Some(a) = crate::callin::age_from_idcard(&n.label) {
-                    ages.push(a);
-                }
-            }
-            _ => {}
-        }
-    }
-    // 同号可能挂着多个姓名/地址（脏数据或一号多人），命中最多的那个最可信
-    names.sort_by(|a, b| b.hits.cmp(&a.hits));
-    addrs.sort_by(|a, b| b.hits.cmp(&a.hits));
-    let name = names.first().map(|n| n.label.clone());
+    // 分组内已经按共现权重降序；同号可能挂着多个姓名（一号多人/脏数据），取最可信的那个
+    let pick = |k: Kind| -> Vec<String> {
+        groups
+            .get(&(k as u8))
+            .map(|v| v.iter().map(|n| n.value.clone()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    let names = pick(Kind::Name);
+    let addrs = pick(Kind::Address);
+    let ages: Vec<u32> = pick(Kind::IdCard)
+        .iter()
+        .filter_map(|v| crate::callin::age_from_idcard(v))
+        .collect();
     let others = names.len().saturating_sub(1);
-    let address = addrs.first().map(|n| n.label.clone());
     // 多个身份证时取最小的那个（同一号码挂多张证，多半是把别人也编进来了）
-    let age = ages.iter().min().copied();
-    (name, age, address, others, true)
+    (names.first().cloned(), ages.iter().min().copied(), addrs.first().cloned(), others, true)
 }
 
 /* ---------------- 导出图片保存（前端右键菜单） ---------------- */
