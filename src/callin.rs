@@ -60,8 +60,8 @@ pub struct CallIn {
     window: i64,
     /// 同一秒内多个请求只查一次库（前端 3 秒一轮询，不缓存就是每轮 fork 一次 sqlite3）
     ttl: Duration,
-    /// (取数时刻, 请求的条数, 结果)；请求条数更小时直接截断复用
-    cache: Mutex<Option<(Instant, usize, std::result::Result<Vec<CallRec>, String>)>>,
+    /// (取数时刻, 请求的条数, 结果, 因非手机号被跳过几条)；请求条数更小时直接截断复用
+    cache: Mutex<Option<(Instant, usize, std::result::Result<Vec<CallRec>, String>, usize)>>,
     /// 最近一次已经打过日志的来电（phone@at），避免同一个来电刷屏
     logged: Mutex<Option<String>>,
 }
@@ -97,26 +97,36 @@ impl CallIn {
     /// 最近 `limit` 个**不同号码**，按时间倒序（同一个人连打几次只留最近那条）。
     /// 每条带 `current` 标记：落在窗口内的那条就是"刚响的来电"。
     pub fn recent(&self, limit: usize) -> Result<Vec<CallRec>> {
+        self.recent_ex(limit).map(|(v, _)| v)
+    }
+
+    /// 同 `recent`，额外告诉调用方「有多少条因为不是手机号被跳过了」。
+    /// 只回数量，不回号码——出了问题的手机需要知道原因，但日志里不该出现号码。
+    pub fn recent_ex(&self, limit: usize) -> Result<(Vec<CallRec>, usize)> {
         let limit = limit.clamp(1, 30);
         if let Ok(g) = self.cache.lock() {
-            if let Some((t, n, v)) = g.as_ref() {
+            if let Some((t, n, v, skipped)) = g.as_ref() {
                 if t.elapsed() < self.ttl && *n >= limit {
                     return match v {
-                        Ok(v) => Ok(v.iter().take(limit).cloned().collect()),
+                        Ok(v) => Ok((v.iter().take(limit).cloned().collect(), *skipped)),
                         Err(e) => Err(anyhow::anyhow!("{e}")),
                     };
                 }
             }
         }
         let r = self.query(limit);
+        let skipped = match &r {
+            Ok((_, k)) => *k,
+            Err(_) => 0,
+        };
         let stash = match &r {
-            Ok(v) => Ok(v.clone()),
+            Ok((v, _)) => Ok(v.clone()),
             Err(e) => Err(format!("{e:#}")),
         };
         if let Ok(mut g) = self.cache.lock() {
-            *g = Some((Instant::now(), limit, stash));
+            *g = Some((Instant::now(), limit, stash, skipped));
         }
-        if let Ok(v) = &r {
+        if let Ok((v, _)) = &r {
             // 只给"当前来电"刷一次日志，历史号码不进日志
             if let Some(c) = v.iter().find(|c| c.current) {
                 let key = format!("{}@{}", c.phone, c.at);
@@ -135,7 +145,7 @@ impl CallIn {
         r
     }
 
-    fn query(&self, limit: usize) -> Result<Vec<CallRec>> {
+    fn query(&self, limit: usize) -> Result<(Vec<CallRec>, usize)> {
         if !self.db.exists() {
             bail!(
                 "找不到通话记录库 {}（这台机器上没有通话记录，或系统版本不同）",
@@ -180,12 +190,13 @@ impl CallIn {
         let txt = String::from_utf8_lossy(&out);
         let txt = txt.trim();
         if txt.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let rows: Vec<serde_json::Value> =
             serde_json::from_str(txt).with_context(|| format!("通话记录查询结果不是 JSON：{txt}"))?;
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut out_v: Vec<CallRec> = Vec::with_capacity(limit);
+        let mut skipped = 0usize;
         for r in rows {
             let raw = r["addr"].as_str().unwrap_or("").to_string();
             let phone = clean_phone(&raw);
@@ -194,6 +205,7 @@ impl CallIn {
             }
             // 非手机号不查（座机/服务号在库里基本没有关联人，查了纯浪费）
             if !is_mobile(&phone) {
+                skipped += 1;
                 continue;
             }
             let query = query_phone(&phone);
@@ -222,7 +234,7 @@ impl CallIn {
                 break;
             }
         }
-        Ok(out_v)
+        Ok((out_v, skipped))
     }
 
     fn columns(&self) -> Result<Vec<String>> {

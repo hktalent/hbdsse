@@ -4257,7 +4257,7 @@ document.getElementById('secBlockForm').addEventListener('submit', async ev=>{
    服务端只在「127.0.0.1 直连 + 指定帐号」时才回 on:true 并带上号码，
    其余情况（隧道转发 / 别的帐号 / 关掉了）连号码都拿不到，这里直接停轮询。
    每张卡片：来电时间 / 姓名(年龄) / 电话(可拷贝) / 地址；新来电排在最前面并自动查一次。 */
-const CALLS = { timer: 0, closed: false, on: false, seen: '', got: false, sig: '', err: '', fresh: '', stale: false, last: [], hidden: {} };
+const CALLS = { timer: 0, closed: false, on: false, seen: '', got: false, sig: '', err: '', fresh: '', stale: false, last: [], hidden: {}, skipped: null };
 const CALLS_LIMIT = 10;
 
 /* 本地缓存：同一台机器的同一个帐号，刷新（含强制刷新）时先把上次的卡片直接画出来，
@@ -4421,7 +4421,13 @@ function callsRender(list, stale){
   } else if (tag){
     tag.remove();
   }
-  if (note) note.textContent = t('calls.note');
+  if (note){
+    const sk = CALLS.skipped;
+    const extra = (sk && (sk.nonMobile || sk.noPerson))
+      ? ' · ' + t('calls.skipped', { nonMobile: sk.nonMobile || 0, noPerson: sk.noPerson || 0 })
+      : '';
+    note.textContent = t('calls.note') + extra;
+  }
   panel.hidden = false;
 }
 
@@ -4459,6 +4465,7 @@ async function pollCalls(){
     return;
   }
   CALLS.on = true;
+  CALLS.skipped = d.skipped || null;
   const list = d.calls || [];
   if (d.error){
     // 读不到通话记录库（多半是没给完全磁盘访问权限）：说一次就好，别铺一个空面板骗人。

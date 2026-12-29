@@ -476,9 +476,10 @@ async fn calls(
         Err(_) => return Json(json!({"on": false, "why": "store"})).into_response(),
     };
     let cache = st.callcards.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<Vec<serde_json::Value>> {
-        let recs = ci.recent(take)?;
+    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<serde_json::Value>, usize, usize)> {
+        let (recs, non_mobile) = ci.recent_ex(take)?;
         let mut out: Vec<serde_json::Value> = Vec::with_capacity(limit);
+        let mut no_person = 0usize;
         for c in recs {
                 let p = person_of(&*store, &c.query, &c.phone, &cache);
                 let v = json!({
@@ -496,8 +497,9 @@ async fn calls(
                     "others": p.3,
                     "matched": p.4,
                 });
-                // 姓名、地址都没有：这张卡片没有任何信息量，不往前端送
+                // 姓名、地址都没有：这张卡片没有任何信息量，不往前端送（只计数，便于解释"为什么没出现"）
                 if v["name"].is_null() && v["address"].is_null() {
+                    no_person += 1;
                     continue;
                 }
                 out.push(v);
@@ -505,11 +507,18 @@ async fn calls(
                     break;
                 }
         }
-        Ok(out)
+        Ok((out, non_mobile, no_person))
     })
     .await;
     match res {
-        Ok(Ok(v)) => Json(json!({"on": true, "window": window, "calls": v})).into_response(),
+        Ok(Ok((v, non_mobile, no_person))) => Json(json!({
+            "on": true,
+            "window": window,
+            "calls": v,
+            // 只给数量：让界面能说清"这通为什么没成卡片"，且永远不带号码
+            "skipped": {"nonMobile": non_mobile, "noPerson": no_person}
+        }))
+        .into_response(),
         Ok(Err(e)) => Json(json!({"on": true, "window": window, "calls": [], "error": format!("{e:#}")}))
             .into_response(),
         Err(e) => {

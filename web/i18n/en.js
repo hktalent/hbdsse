@@ -120,6 +120,7 @@
     "calls.closeTitle": "Hide for this session",
     "calls.tglTitle": "Collapse / expand",
     "calls.cached": "cached",
+    "calls.skipped": "skipped {nonMobile} non-mobile and {noPerson} unmatched number(s)",
     "calls.del": "Hide this call (a new call from the same number will show again)",
     "calls.locked": "Call history DB is unreadable, so there are no cards yet: {err}",
     "fit.title": "Fit to view: zoom so all nodes are visible (or double-click empty space)",
