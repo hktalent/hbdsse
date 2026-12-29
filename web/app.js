@@ -4373,6 +4373,23 @@ function callsRender(list, stale){
   panel.hidden = false;
 }
 
+/* 读不到通话库时，把原因直接摆在卡片区里——只 flash 一下太容易被忽略，
+   用户会以为"没有来电"或"功能没生效"。已有卡片（含缓存）时不动它们。 */
+function callsNotice(msg){
+  const panel = callsPanel();
+  const box = document.getElementById('ccList');
+  if (!panel || !box) return;
+  if (box.querySelector('.cc-card')) return;
+  box.textContent = '';
+  const d = document.createElement('div');
+  d.className = 'cc-empty cc-warn';
+  d.textContent = msg;
+  box.appendChild(d);
+  const n = document.getElementById('ccN');
+  if (n) n.textContent = '';
+  panel.hidden = false;
+}
+
 async function pollCalls(){
   clearTimeout(CALLS.timer);
   if (CALLS.closed) return;
@@ -4397,6 +4414,7 @@ async function pollCalls(){
     if (d.error !== CALLS.err){
       CALLS.err = d.error;
       flash(t('calls.err') + d.error);
+      callsNotice(t('calls.locked', { err: d.error }));
     }
     CALLS.timer = setTimeout(pollCalls, 15000);
     return;
