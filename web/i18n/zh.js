@@ -119,6 +119,7 @@
     "calls.err": "来电联动读不到通话记录：",
     "calls.closeTitle": "本次会话不再显示",
     "calls.tglTitle": "收起 / 展开",
+    "calls.cached": "缓存",
     "fit.title": "适配视图：缩放到显示全部节点（也可双击空白）",
     "users.title": "帐号管理",
     "users.close": "关闭",

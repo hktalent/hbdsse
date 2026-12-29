@@ -865,7 +865,8 @@ number automatically; clicking any card searches it. `⌃` collapses the panel (
 | One account | `xxyxx` by default, change with `--callin-user`; anything else gets `{"on":false,"why":"user"}` |
 | Window | `--callin-window` seconds (60 by default); only calls that fresh are marked "On call" and auto-searched — older ones are still listed, just with their timestamp |
 | Incoming only | `ZORIGINATED = 0`, falling back to `ZCALLTYPE = 1` on older schemas |
-| Nothing persisted | Numbers live in process memory only (2 s call cache, 5 s client poll; the number→person aggregation is cached 5 min, at most 1024 entries), never written to disk, audit log or stdout; logs carry a `138****0000` mask |
+| Nothing persisted (server) | Numbers live in process memory only (2 s call cache, 5 s client poll; the number→person aggregation is cached 5 min, at most 1024 entries), never written to disk, audit log or stdout; logs carry a `138****0000` mask |
+| Browser-side cache | Only on loopback (`127.0.0.1` / `localhost` / `[::1]`) with the matching account, the current cards are kept in the browser's `localStorage` (key `pii.calls.cache`, fingerprint `loopback|<account>`, expires after 12 h). A hard refresh paints them immediately (tagged "cached") and re-fetches for real ~1.2 s later. Switching account, closing the panel with "×", logging out, or coming in through the domain drops that cache at once |
 | Where age comes from | The birth date of the ID-card neighbour one hop away (18-digit only; legacy 15-digit codes are never padded). No linked ID card → name and address only |
 
 ```bash

@@ -357,6 +357,8 @@
     color:#8fa9a0;font-size:13px;line-height:1.2;padding:2px 8px;cursor:pointer}
   .cc-head button:hover{color:#d9f5e8;border-color:#2f7a5a}
   #ccTgl{margin-left:auto}
+  .cc-stale{font-size:11px;color:#ffcf6b;border:1px solid #6b5a2a;background:#241f0d;
+    border-radius:999px;padding:0 6px;line-height:16px}
   .cc-body{display:flex;flex-direction:column;min-height:0;max-height:min(50vh,480px);overflow:auto}
   body.empty .cc-body{max-height:min(36vh,400px)}
   #callcards.collapsed .cc-body{display:none}

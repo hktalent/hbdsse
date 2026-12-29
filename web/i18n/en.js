@@ -119,6 +119,7 @@
     "calls.err": "Call linkage cannot read the call history: ",
     "calls.closeTitle": "Hide for this session",
     "calls.tglTitle": "Collapse / expand",
+    "calls.cached": "cached",
     "fit.title": "Fit to view: zoom so all nodes are visible (or double-click empty space)",
     "users.title": "Account management",
     "users.close": "Close",

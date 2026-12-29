@@ -65,6 +65,7 @@ function applyI18n(){
   const ccx = document.getElementById('ccX'); if (ccx) ccx.title = t('calls.closeTitle');
   const cct = document.getElementById('ccTgl'); if (cct) cct.title = t('calls.tglTitle');
   const ccn = document.getElementById('ccNote'); if (ccn) ccn.textContent = t('calls.note');
+  const _st = document.getElementById('ccStale'); if (_st) _st.textContent = t('calls.cached');
   // 卡片文案都靠 JS 渲染，切语言后重画一遍（有数据才重画）
   if (typeof CALLS !== 'undefined' && CALLS.got && CALLS.sig) CALLS.sig = '';
   const np = nextLangPack();
@@ -4062,6 +4063,8 @@ function renderUserbox(){
   const bs = document.getElementById('btnSecurity');
   if (bs) bs.onclick = openSecurity;
   document.getElementById('btnLogout').onclick = async ()=>{
+    // 退出登录就不要再把"上一个人的通话卡片"留在本地
+    if (typeof callsCacheDrop === 'function') callsCacheDrop();
     try{ await jpost('/api/logout'); }catch(e){}
     location.reload();
   };
@@ -4254,8 +4257,46 @@ document.getElementById('secBlockForm').addEventListener('submit', async ev=>{
    服务端只在「127.0.0.1 直连 + 指定帐号」时才回 on:true 并带上号码，
    其余情况（隧道转发 / 别的帐号 / 关掉了）连号码都拿不到，这里直接停轮询。
    每张卡片：来电时间 / 姓名(年龄) / 电话(可拷贝) / 地址；新来电排在最前面并自动查一次。 */
-const CALLS = { timer: 0, closed: false, on: false, seen: '', got: false, sig: '', err: '', fresh: '' };
+const CALLS = { timer: 0, closed: false, on: false, seen: '', got: false, sig: '', err: '', fresh: '', stale: false };
 const CALLS_LIMIT = 10;
+
+/* 本地缓存：同一台机器的同一个帐号，刷新（含强制刷新）时先把上次的卡片直接画出来，
+   不再立刻跑一次「读通话记录 + 10 次图查询」。指纹错了（换帐号）或过期就整份丢掉。 */
+const CALLS_CACHE_KEY = 'pii.calls.cache';
+const CALLS_CACHE_TTL = 12 * 3600 * 1000;
+
+function callsWho(){
+  // 只有本机直连才配谈缓存：走域名（cloudflared 隧道）进来的这一页永远不缓存、也不读缓存
+  const h = location.hostname;
+  const local = h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+  if (!local) return '';
+  const who = (typeof ME !== 'undefined' && ME && ME.name) ? ME.name : '';
+  return who ? `loopback|${who}` : '';
+}
+
+function callsCacheLoad(){
+  try{
+    const who = callsWho();
+    if (!who) return null;
+    const o = JSON.parse(localStorage.getItem(CALLS_CACHE_KEY) || 'null');
+    if (!o || o.v !== 1 || o.who !== who) return null;
+    if (!(Date.now() - o.at < CALLS_CACHE_TTL)) return null;
+    // 只认自己写进去的形状，脏了就当成没有
+    return Array.isArray(o.calls) ? o.calls : null;
+  }catch(e){ return null; }
+}
+
+function callsCacheSave(list){
+  const who = callsWho();
+  if (!who) return;
+  try{
+    localStorage.setItem(CALLS_CACHE_KEY, JSON.stringify({ v: 1, who, at: Date.now(), calls: list }));
+  }catch(e){}
+}
+
+function callsCacheDrop(){
+  try{ localStorage.removeItem(CALLS_CACHE_KEY); }catch(e){}
+}
 
 function callsPanel(){ return document.getElementById('callcards'); }
 
@@ -4297,11 +4338,12 @@ function callCard(c, fresh){
   return div;
 }
 
-function callsRender(list){
+function callsRender(list, stale){
   const panel = callsPanel();
   const box = document.getElementById('ccList');
   const note = document.getElementById('ccNote');
   if (!panel || !box) return;
+  CALLS.stale = !!stale;
   box.textContent = '';
   if (!list.length){
     const d = document.createElement('div');
@@ -4314,6 +4356,19 @@ function callsRender(list){
   CALLS.fresh = '';
   const n = document.getElementById('ccN');
   if (n) n.textContent = list.length ? t('calls.n', { n: list.length }) : '';
+  // 缓存态加一个"缓存"小标：一眼能看出这些卡片还没经过本轮的重新分析
+  let tag = document.getElementById('ccStale');
+  if (stale){
+    if (!tag && n && n.parentNode){
+      tag = document.createElement('span');
+      tag.id = 'ccStale';
+      tag.className = 'cc-stale';
+      n.parentNode.insertBefore(tag, n.nextSibling);
+    }
+    if (tag) tag.textContent = t('calls.cached');
+  } else if (tag){
+    tag.remove();
+  }
   if (note) note.textContent = t('calls.note');
   panel.hidden = false;
 }
@@ -4329,11 +4384,16 @@ async function pollCalls(){
     CALLS.timer = setTimeout(pollCalls, 8000);
     return;
   }
-  if (!d || d.on !== true) return;   // 隧道转发 / 别的帐号 / 已关闭：不再问，号码也不会到这里
+  if (!d || d.on !== true){
+    // 隧道转发 / 别的帐号 / 服务端关掉了：这一页不该有号码，本地缓存也一起扔掉
+    callsCacheDrop();
+    return;
+  }
   CALLS.on = true;
   const list = d.calls || [];
   if (d.error){
-    // 读不到通话记录库（多半是没给完全磁盘访问权限）：说一次就好，别铺一个空面板骗人
+    // 读不到通话记录库（多半是没给完全磁盘访问权限）：说一次就好，别铺一个空面板骗人。
+    // 已经用缓存画出来的卡片留着（标着"缓存"），别把用户眼前的列表也清掉。
     if (d.error !== CALLS.err){
       CALLS.err = d.error;
       flash(t('calls.err') + d.error);
@@ -4345,10 +4405,16 @@ async function pollCalls(){
   const sig = JSON.stringify(list.map(c => [c.phone, c.at, c.name, c.age, c.address, c.others, c.matched, c.current]));
   const top = list[0];
   const topKey = top ? `${top.query}@${top.at}` : '';
+  callsCacheSave(list);
   if (!CALLS.got){
     // 首次拿到：把历史列表铺出来，但不劫持用户当前的查询
     CALLS.got = true;
     CALLS.seen = topKey;
+    CALLS.sig = sig;
+    // 之前可能已经用缓存画过一版：这里无条件重画一次，把"缓存"标摘掉
+    callsRender(list);
+    CALLS.timer = setTimeout(pollCalls, 5000);
+    return;
   } else if (topKey && topKey !== CALLS.seen){
     // 新来电：置顶 + 标"来电中" + 立刻查一次
     CALLS.seen = topKey;
@@ -4372,7 +4438,7 @@ async function pollCalls(){
   const panel = callsPanel();
   if (!panel) return;
   const x = document.getElementById('ccX');
-  if (x) x.onclick = () => { CALLS.closed = true; callsHide(); };
+  if (x) x.onclick = () => { CALLS.closed = true; callsHide(); callsCacheDrop(); };
   const tgl = document.getElementById('ccTgl');
   if (tgl){
     const collapsed = localStorage.getItem('pii.calls.collapsed') === '1';
@@ -4485,7 +4551,17 @@ async function startApp(){
 
   loadViewPrefs();
   applyPanels();
-  pollCalls();           // 最近来电卡片：后端判定不该给就自己停掉（隧道/别的帐号一律不再问）
+  // 最近来电卡片：刷新页面时先把上次的卡片从本地缓存画出来（标"缓存"），
+  // 不立刻跑一次读库 + 10 次图查询；稍后再拉一次真数据覆盖掉缓存态。
+  const _cc = callsCacheLoad();
+  if (_cc && _cc.length){
+    callsRender(_cc, true);
+    const _top = _cc[0];
+    CALLS.got = true;                     // 已有列表：不算"首次拿到"，避免误判成新来电
+    CALLS.seen = _top ? `${_top.query}@${_top.at}` : '';
+    CALLS.sig = JSON.stringify(_cc.map(c => [c.phone, c.at, c.name, c.age, c.address, c.others, c.matched, c.current]));
+  }
+  setTimeout(pollCalls, _cc && _cc.length ? 1200 : 0);
   applyI18n();          // 按已保存的语言刷一遍静态文案（此时 ME 已就绪，用户框也会被翻译）
   renderKinds();
   document.getElementById('kindsBtn').onclick = (ev)=>{ ev.stopPropagation(); openKinds(); };
