@@ -357,6 +357,10 @@
     color:#8fa9a0;font-size:13px;line-height:1.2;padding:2px 8px;cursor:pointer}
   .cc-head button:hover{color:#d9f5e8;border-color:#2f7a5a}
   #ccTgl{margin-left:auto}
+  .cc-del{position:absolute;top:4px;right:4px;width:22px;height:22px;line-height:20px;text-align:center;
+    border:0;border-radius:50%;background:transparent;color:#8a8f99;font-size:12px;cursor:pointer;opacity:.55}
+  .cc-del:hover{background:#3a2020;color:#ff8a8a;opacity:1}
+  .cc-card:hover .cc-del{opacity:1}
   .cc-warn{color:#ffcf6b;text-align:left;white-space:pre-wrap;line-height:1.6;font-size:12.5px}
   .cc-stale{font-size:11px;color:#ffcf6b;border:1px solid #6b5a2a;background:#241f0d;
     border-radius:999px;padding:0 6px;line-height:16px}
@@ -365,7 +369,7 @@
   #callcards.collapsed .cc-body{display:none}
   #callcards.collapsed #ccTgl{transform:rotate(180deg)}
   .cc-list{display:flex;flex-direction:column;gap:8px;padding:8px}
-  .cc-card{border:1px solid #21323d;border-radius:9px;padding:8px 10px;background:#0c1620;
+  .cc-card{position:relative;border:1px solid #21323d;border-radius:9px;padding:8px 10px;background:#0c1620;
     cursor:pointer;transition:border-color .15s,background .15s}
   .cc-card:hover{border-color:#2f6fbf;background:#0f1b26}
   .cc-card.cur{border-color:#2f7a5a;box-shadow:inset 0 0 0 1px #2f7a5a55}

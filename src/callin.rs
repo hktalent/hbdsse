@@ -192,6 +192,10 @@ impl CallIn {
             if phone.is_empty() {
                 continue;
             }
+            // 非手机号不查（座机/服务号在库里基本没有关联人，查了纯浪费）
+            if !is_mobile(&phone) {
+                continue;
+            }
             let query = query_phone(&phone);
             // 同一个号码只保留最近那一条（通话记录里同号连打很常见）
             if !seen.insert(query.clone()) {
@@ -264,6 +268,14 @@ pub fn clean_phone(raw: &str) -> String {
         }
     }
     out
+}
+
+/// 只认中国大陆手机号：11 位、1 开头、第二位 3-9。座机（028…）、
+/// 400/95 号段、乱码一律当垃圾，不去查图（查了也是空命中，白烧 IO）。
+pub fn is_mobile(p: &str) -> bool {
+    let d = query_phone(p);
+    let b = d.as_bytes();
+    b.len() == 11 && b[0] == b'1' && (b'3'..=b'9').contains(&b[1]) && b[1..].iter().all(|c| c.is_ascii_digit())
 }
 
 /// 拿去查图的号码：中国手机号剥掉 +86 / 86 前缀（库里存的是 11 位），其余原样

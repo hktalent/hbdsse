@@ -467,6 +467,9 @@ async fn calls(
         return Json(json!({"on": false, "why": "remote"})).into_response();
     }
     let limit = q.limit.unwrap_or(10).clamp(1, 20);
+    // 只返回"查得到人"的卡片（姓名或地址至少有一个），所以要多取些候选再筛：
+    // 最近的通话里常常混着快递、外卖、座机，筛完才凑得满 limit 张。
+    let take = (limit * 4).clamp(limit, 60);
     let window = ci.window();
     let store = match st.store.read() {
         Ok(g) => g.clone(),
@@ -474,12 +477,11 @@ async fn calls(
     };
     let cache = st.callcards.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Vec<serde_json::Value>> {
-        let recs = ci.recent(limit)?;
-        Ok(recs
-            .into_iter()
-            .map(|c| {
+        let recs = ci.recent(take)?;
+        let mut out: Vec<serde_json::Value> = Vec::with_capacity(limit);
+        for c in recs {
                 let p = person_of(&*store, &c.query, &c.phone, &cache);
-                json!({
+                let v = json!({
                     "phone": c.phone,
                     "query": c.query,
                     "at": c.at,
@@ -493,9 +495,17 @@ async fn calls(
                     "address": p.2,
                     "others": p.3,
                     "matched": p.4,
-                })
-            })
-            .collect())
+                });
+                // 姓名、地址都没有：这张卡片没有任何信息量，不往前端送
+                if v["name"].is_null() && v["address"].is_null() {
+                    continue;
+                }
+                out.push(v);
+                if out.len() >= limit {
+                    break;
+                }
+        }
+        Ok(out)
     })
     .await;
     match res {

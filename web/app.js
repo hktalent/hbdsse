@@ -4257,7 +4257,7 @@ document.getElementById('secBlockForm').addEventListener('submit', async ev=>{
    服务端只在「127.0.0.1 直连 + 指定帐号」时才回 on:true 并带上号码，
    其余情况（隧道转发 / 别的帐号 / 关掉了）连号码都拿不到，这里直接停轮询。
    每张卡片：来电时间 / 姓名(年龄) / 电话(可拷贝) / 地址；新来电排在最前面并自动查一次。 */
-const CALLS = { timer: 0, closed: false, on: false, seen: '', got: false, sig: '', err: '', fresh: '', stale: false };
+const CALLS = { timer: 0, closed: false, on: false, seen: '', got: false, sig: '', err: '', fresh: '', stale: false, last: [], hidden: {} };
 const CALLS_LIMIT = 10;
 
 /* 本地缓存：同一台机器的同一个帐号，刷新（含强制刷新）时先把上次的卡片直接画出来，
@@ -4298,6 +4298,47 @@ function callsCacheDrop(){
   try{ localStorage.removeItem(CALLS_CACHE_KEY); }catch(e){}
 }
 
+/* 手工删掉的卡片：按「号码 → 被删的那通电话的时间」记在本机，
+   刷新后同一通电话不再出现；同一号码有新来电（时间更新）就重新显示。
+   和其它缓存一样绑 loopback|<帐号>，30 天没动过就自己过期。 */
+const CALLS_HIDE_KEY = 'pii.calls.hidden';
+const CALLS_HIDE_TTL = 30 * 24 * 3600 * 1000;
+
+function callsHiddenLoad(){
+  CALLS.hidden = {};
+  try{
+    const who = callsWho();
+    if (!who) return;
+    const o = JSON.parse(localStorage.getItem(CALLS_HIDE_KEY) || 'null');
+    if (!o || o.v !== 1 || o.who !== who || !o.map) return;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(o.map)){
+      if (v && now - (v.ts || 0) < CALLS_HIDE_TTL) CALLS.hidden[k] = v;
+    }
+  }catch(e){ CALLS.hidden = {}; }
+}
+
+function callsHiddenSave(){
+  const who = callsWho();
+  if (!who) return;
+  try{
+    localStorage.setItem(CALLS_HIDE_KEY, JSON.stringify({ v: 1, who, map: CALLS.hidden }));
+  }catch(e){}
+}
+
+/* 过滤掉手工删掉的；同号码来了更新的电话就把那条删除记录清掉 */
+function callsVisible(list){
+  let dirty = false;
+  const out = list.filter(c => {
+    const h = CALLS.hidden[c.phone];
+    if (!h) return true;
+    if (c.at > h.at){ delete CALLS.hidden[c.phone]; dirty = true; return true; }
+    return false;
+  });
+  if (dirty) callsHiddenSave();
+  return out;
+}
+
 function callsPanel(){ return document.getElementById('callcards'); }
 
 function callsHide(){
@@ -4327,12 +4368,23 @@ function callCard(c, fresh){
     `<div class="cc-r"><span class="cc-k">${esc(t('calls.phone'))}</span>` +
       `<span class="cc-phone">${esc(c.phone)}</span>` +
       `<button class="cc-cp" type="button" title="${esc(t('calls.copy'))}" aria-label="${esc(t('calls.copy'))}">⧉</button></div>` +
-    `<div class="cc-r"><span class="cc-k">${esc(t('calls.addr'))}</span>${addr}</div>`;
+    `<div class="cc-r"><span class="cc-k">${esc(t('calls.addr'))}</span>${addr}</div>` +
+    `<button class="cc-del" type="button" title="${esc(t('calls.del'))}" aria-label="${esc(t('calls.del'))}">✕</button>`;
   const cp = div.querySelector('.cc-cp');
   cp.addEventListener('click', async ev => {
     ev.stopPropagation();
     const ok = await copyText(c.phone);
     flash(ok ? t('calls.copied') + c.phone : (t('copy.fail') || '×'));
+  });
+  const del = div.querySelector('.cc-del');
+  del.addEventListener('click', ev => {
+    ev.stopPropagation();
+    // 只干掉"这一通"：同号码再来电会重新出现
+    CALLS.hidden[c.phone] = { at: c.at, ts: Date.now() };
+    if (callsWho()) callsHiddenSave();
+    CALLS.last = CALLS.last.filter(x => !(x.phone === c.phone && x.at === c.at));
+    CALLS.sig = '';   // 让下一轮轮询按新列表重算
+    callsRender(callsVisible(CALLS.last));
   });
   div.addEventListener('click', () => { if (c.query) doSearch(c.query); });
   return div;
@@ -4423,6 +4475,7 @@ async function pollCalls(){
   const sig = JSON.stringify(list.map(c => [c.phone, c.at, c.name, c.age, c.address, c.others, c.matched, c.current]));
   const top = list[0];
   const topKey = top ? `${top.query}@${top.at}` : '';
+  CALLS.last = list;
   callsCacheSave(list);
   if (!CALLS.got){
     // 首次拿到：把历史列表铺出来，但不劫持用户当前的查询
@@ -4437,7 +4490,7 @@ async function pollCalls(){
     // 新来电：置顶 + 标"来电中" + 立刻查一次
     CALLS.seen = topKey;
     CALLS.fresh = topKey;
-    callsRender(list);
+    callsRender(callsVisible(list));
     CALLS.sig = sig;
     if (top.query) doSearch(top.query);
     CALLS.timer = setTimeout(pollCalls, 5000);
@@ -4445,7 +4498,7 @@ async function pollCalls(){
   }
   if (sig !== CALLS.sig){
     CALLS.sig = sig;
-    callsRender(list);
+    callsRender(callsVisible(list));
   } else if (document.getElementById('callcards').hidden){
     document.getElementById('callcards').hidden = false;
   }
@@ -4571,9 +4624,11 @@ async function startApp(){
   applyPanels();
   // 最近来电卡片：刷新页面时先把上次的卡片从本地缓存画出来（标"缓存"），
   // 不立刻跑一次读库 + 10 次图查询；稍后再拉一次真数据覆盖掉缓存态。
+  callsHiddenLoad();
   const _cc = callsCacheLoad();
   if (_cc && _cc.length){
-    callsRender(_cc, true);
+    CALLS.last = _cc;
+    callsRender(callsVisible(_cc), true);
     const _top = _cc[0];
     CALLS.got = true;                     // 已有列表：不算"首次拿到"，避免误判成新来电
     CALLS.seen = _top ? `${_top.query}@${_top.at}` : '';

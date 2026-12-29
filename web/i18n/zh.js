@@ -120,6 +120,7 @@
     "calls.closeTitle": "本次会话不再显示",
     "calls.tglTitle": "收起 / 展开",
     "calls.cached": "缓存",
+    "calls.del": "不再显示这一通（同号码有新来电会再出现）",
     "calls.locked": "读不到通话记录库，所以还没有卡片：{err}",
     "fit.title": "适配视图：缩放到显示全部节点（也可双击空白）",
     "users.title": "帐号管理",
