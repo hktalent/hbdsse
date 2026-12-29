@@ -850,9 +850,9 @@ the newest one), looks each of them up in the graph and renders one card per per
 
 ```
 Time:    2026-12-29 16:50:49
-Name:    刘敏  28 yrs
-Phone:   15006239823  ⧉        <- click the icon to copy
-Address: 四川省成都市…演示新村6栋3单元104室
+Name:    Example Name  28 yrs
+Phone:   13800001234  ⧉        <- click the icon to copy
+Address: 1 Example Road, Some City (illustrative)
 ```
 
 A new incoming call immediately puts its card **first** (with a pulsing "On call" badge) and searches that

@@ -6,6 +6,27 @@
 *.redb
 *.redb.lock
 
+# 隐私红线：真实个人数据与运行时产物一律不进仓库
+# 库的账号文件、访问防护黑名单、进程号、日志
+*.auth.json
+*.guard.json
+*.pid
+*.log
+# 通话记录（macOS 的 CallHistory 库）、任何 sqlite 样本
+*.storedata
+CallHistory*
+*.sqlite
+*.sqlite3
+*.db
+# 导入用的原始数据文件（姓名/身份证/电话/地址的源数据）
+*.sql.zip
+*.dmp
+*.ibd
+# 抓包/截图之类的排查产物
+*.pcap
+*.pcapng
+screenshot*.png
+
 # macOS
 .DS_Store
 docs/.DS_Store
