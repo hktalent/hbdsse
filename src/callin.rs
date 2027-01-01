@@ -329,6 +329,11 @@ fn today_ymd() -> (i32, u32, u32) {
 /// 18 位身份证 → 周岁（按本地今天算，生日没到就减 1）。
 /// 15 位老号一律不补位（用户明确要求过），返回 None。
 pub fn age_from_idcard(id: &str) -> Option<u32> {
+    age_on(id, today_ymd())
+}
+
+/// 同 `age_from_idcard`，但从外部传入"今天"，测试才能不随日历漂移。
+fn age_on(id: &str, (ty, tm, td): (i32, u32, u32)) -> Option<u32> {
     let d: Vec<u8> = id.bytes().filter(|b| b.is_ascii_digit()).collect();
     if d.len() != 18 {
         return None;
@@ -340,7 +345,6 @@ pub fn age_from_idcard(id: &str) -> Option<u32> {
     if !(1900..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
         return None;
     }
-    let (ty, tm, td) = today_ymd();
     let mut age = ty - y;
     if (tm as i32, td as i32) < (m, day) {
         age -= 1;
@@ -379,15 +383,21 @@ mod tests {
 
     #[test]
     fn age_comes_from_18_digit_birthdate() {
-        // 合成号：11010119900307xxxx（1990-03-07）
-        assert_eq!(age_from_idcard("110101199003071234"), Some(36));
-        assert_eq!(age_from_idcard("110101201001011234"), Some(16));
+        // 合成号：11010119900307xxxx（1990-03-07）。
+        // "今天"由参数给定，别用真实当地时间——否则每到生日或跨年这条测试就自己变红。
+        assert_eq!(age_on("110101199003071234", (2026, 3, 6)), Some(35));
+        assert_eq!(age_on("110101199003071234", (2026, 3, 7)), Some(36)); // 生日当天算周岁
+        assert_eq!(age_on("110101199003071234", (2026, 3, 8)), Some(36));
+        assert_eq!(age_on("110101201001011234", (2026, 1, 1)), Some(16));
+        assert_eq!(age_on("110101201001011234", (2027, 1, 1)), Some(17));
         // 15 位老号不补位
         assert_eq!(age_from_idcard("110101900307123"), None);
         // 非法月份 / 太早的年份
         assert_eq!(age_from_idcard("110101199013071234"), None);
         assert_eq!(age_from_idcard("110101180003071234"), None);
         assert_eq!(age_from_idcard(""), None);
+        // 真实入口仍然只是"用今天算"，确保接得上
+        assert!(age_from_idcard("110101199003071234").is_some());
     }
 
     /// 用一个合成库把「读库 → 去重 → 标记当前来电 → 归一号码」整条路跑通。
