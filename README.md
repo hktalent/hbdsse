@@ -819,6 +819,24 @@ digits (no spaces, dashes or `+86`).
 | Desktop | only `touch*` events are bound, so mouse dragging, the right-click menu and copy are unchanged |
 | Canvas | the long-press magnifier and text selection are disabled (`-webkit-touch-callout` / `user-select`), so iOS does not pop a selection handle first |
 
+#### Scan a phone number on a phone
+
+On a phone the search box grows a scan icon on its right edge. On a desktop (wide viewport + mouse) the
+icon is not displayed at all, so the original input area does not move by a single pixel.
+
+| Detail | Behaviour |
+|---|---|
+| When it appears | viewport ≤ 860px, or a coarse pointer (`pointer: coarse`); the input reserves 38px on the right so the text never slides under the icon |
+| Trigger | tap the icon → a viewfinder opens and the rear camera starts (`facingMode: environment`) |
+| Codes understood | QR, Code 128 / 39 / 93, EAN-13 / 8, ITF, Codabar, PDF417, Data Matrix, Aztec. The native `BarcodeDetector` is used when present (faster, more symbologies); otherwise it falls back to `jsQR` (QR only) |
+| Picking the number | the first 11-digit mobile found in the decoded string. `tel:+8613800001234`, `TEL;CELL:13800001234`, `138 0000 1234`, `138-0000-1234`, full-width digits and a 13-digit `86`-prefixed form all work; it **never slides an 11-digit window out of a longer digit run**, so an 18-digit ID glued to a number cannot produce a fake one |
+| After a hit | the number is put in the search box and the query starts immediately; the toast shows it masked as `138****1234` |
+| No camera | an insecure page, a denied permission or a WebView without `getUserMedia` each get their own explanation, and `拍照 / 相册` lets you decode a photo instead |
+| No code found | "nothing decoded" and "decoded but no 11-digit mobile inside" are different messages; the viewfinder stays open so you can keep scanning |
+| Battery | the capture loop runs at ~6 fps and downscales to 480px before decoding; closing the sheet or backgrounding the tab stops the camera instantly, and it resumes when you come back |
+| Privacy | a decoded number stays in memory for the fill and the query only — never written to `localStorage`, never logged; every example here is synthetic |
+| Offline | the decoder ships as `web/vendor/jsqr.min.js` (130 KB, Apache-2.0, minified and committed), **loaded on the first scan tap only**, so the first paint does not carry it and no CDN is involved |
+
 #### Three-dimensional sphere view
 
 The **`🌐 3D`** button (shortcut `3`) swaps the 2D picture for a sphere **in place**: the node you searched

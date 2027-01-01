@@ -7,12 +7,12 @@
 <meta name="theme-color" content="#0b0f14" />
 <title>HBDSSE · 人员关系图谱</title>
 <!-- 样式与语言包拆成独立静态文件，带 v= 版本号便于浏览器长期缓存；改动它们后请同步递增 v -->
-  <link rel="stylesheet" href="./app.css?v=20261229g" />
+  <link rel="stylesheet" href="./app.css?v=20270101c" />
   <!-- 静态脚本全部外链并 defer：并行下载、浏览器/CDN 可长期缓存；改文件后同步递增 v -->
-  <script src="./i18n/zh.js?v=20261229g" charset="utf-8" defer></script>
-  <script src="./i18n/en.js?v=20261229g" charset="utf-8" defer></script>
+  <script src="./i18n/zh.js?v=20270101c" charset="utf-8" defer></script>
+  <script src="./i18n/en.js?v=20270101c" charset="utf-8" defer></script>
   <script src="./region.js?v=1" charset="utf-8" defer></script>
-  <script src="./app.js?v=20261229g" charset="utf-8" defer></script>
+  <script src="./app.js?v=20270101c" charset="utf-8" defer></script>
   <script src="./footer.js?v=20261227a" charset="utf-8" defer></script>
 </head>
 <body>
@@ -46,6 +46,13 @@
       </div>
       <div class="qwrap">
         <input id="q" name="q" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" inputmode="search" placeholder="搜姓名 / 电话 / 身份证 / 地址，回车查询（如：赵六）" />
+        <!-- 扫码：只有移动端才显示（CSS 决定），识别到 11 位手机号后填进上面这个框 -->
+        <button id="scanBtn" type="button" aria-label="扫码识别手机号" title="扫码识别手机号">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 8V6.5A2.5 2.5 0 0 1 6.5 4H8M16 4h1.5A2.5 2.5 0 0 1 20 6.5V8M20 16v1.5a2.5 2.5 0 0 1-2.5 2.5H16M8 20H6.5A2.5 2.5 0 0 1 4 17.5V16"/>
+            <path d="M4.5 12h15"/>
+          </svg>
+        </button>
         <!-- 最近来电卡片：只在 127.0.0.1 直连且登录被允许的帐号时才显示（判定在服务端） -->
         <div id="callcards" hidden>
           <div class="cc-head">
@@ -191,6 +198,22 @@
         回环地址永不封禁。解封后失败计数一起清零，管理员可通过此处「解封」放行。
       </div>
     </div>
+  </div>
+</div>
+
+<!-- 扫码取号：摄像头实时识别二维码/条形码，拿到 11 位手机号就填进搜索框 -->
+<div id="scanMask" class="mask" hidden>
+  <div class="scan-card">
+    <div class="scan-hd"><b id="scanTitle">扫码识别手机号</b><button id="scanX" type="button" title="关闭">×</button></div>
+    <div class="scan-vw">
+      <video id="scanVid" playsinline muted autoplay></video>
+      <div class="scan-frame"></div>
+    </div>
+    <div class="scan-ft">
+      <span id="scanMsg">把二维码 / 条形码放进取景框</span>
+      <button id="scanPick" type="button">拍照 / 相册</button>
+    </div>
+    <input id="scanFile" type="file" accept="image/*" capture="environment" hidden />
   </div>
 </div>
 

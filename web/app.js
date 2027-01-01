@@ -63,6 +63,17 @@ function applyI18n(){
   T('#iBtn', t('t.info'));
   S('#ccTitle', t('calls.title'));
   const ccx = document.getElementById('ccX'); if (ccx) ccx.title = t('calls.closeTitle');
+  // 扫码界面
+  const sb = document.getElementById('scanBtn');
+  if (sb){ sb.title = t('scan.title'); sb.setAttribute('aria-label', t('scan.title')); }
+  S('#scanTitle', t('scan.title'));
+  S('#scanPick', t('scan.pick'));
+  const sx = document.getElementById('scanX'); if (sx) sx.title = t('scan.close');
+  // 提示语只在"没在扫"/"还是初始提示"时跟着语言变，别覆盖正在显示的识别结果
+  const sm = document.getElementById('scanMsg');
+  if (sm && (!sm.textContent || sm.textContent === (SCAN.said || '') )){
+    if (!SCAN.open || !SCAN.said) sm.textContent = t('scan.hint');
+  }
   const cct = document.getElementById('ccTgl'); if (cct) cct.title = t('calls.tglTitle');
   const ccn = document.getElementById('ccNote'); if (ccn) ccn.textContent = t('calls.note');
   const _st = document.getElementById('ccStale'); if (_st) _st.textContent = t('calls.cached');
@@ -4624,6 +4635,7 @@ document.addEventListener('click', ev => {
 
 let APP_STARTED = false;
 async function startApp(){
+  bindScan();
   if (APP_STARTED) return;
   APP_STARTED = true;
 
@@ -4726,6 +4738,245 @@ async function startApp(){
     if (!box) return;
     try{ box.focus({preventScroll:true}); }catch(e){ box.focus(); }
   });
+}
+
+/* ===== 扫码取号：摄像头识别二维码 / 条形码 → 取出 11 位手机号填进搜索框 =====
+   设计取舍：
+   - 只有移动端才露按钮（CSS 判断），桌面端保持原样；
+   - 解码器（jsQR）按需加载，首屏不背这 130 KB；
+   - 有原生 BarcodeDetector 就用（快、支持多种码制），没有才回退 jsQR（只认 QR）；
+   - 摄像头拿不到（非 https / 无权限 / 浏览器不给）时，用「拍照 / 相册」兜底。
+   隐私：识别到的号码只在内存里用一下（填框 + 查询），不写 localStorage、不打日志。 */
+const SCAN = { open:false, stream:null, timer:0, det:undefined, cv:null, buf:null, loading:null, said:'' };
+
+/* 全角数字 → 半角；再从任意文本里挑出第一个手机号（支持 tel:+86 前缀、带分隔符） */
+function scanMobileOf(text){
+  if (!text) return '';
+  const s = String(text).replace(/[\uFF10-\uFF19]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
+  const ok = d => /^1[3-9]\d{9}$/.test(d) ? d : '';
+  const pick = arr => {
+    for (const tk of arr){
+      if (tk.length === 11){ const h = ok(tk); if (h) return h; }
+      if (tk.length === 13 && tk.slice(0,2) === '86'){ const h = ok(tk.slice(2)); if (h) return h; }
+    }
+    return '';
+  };
+  // 第一遍：按分隔符切出来的整块数字（tel:+8613800001234 / vCard 里的一堆 TEL）
+  const a = pick(s.match(/\d+/g) || []);
+  if (a) return a;
+  // 第二遍：号码被空格、短横、括号拆开（138 0000 1234）。只合并这些"软分隔"，
+  // 保留 / ; : , 当硬边界——否则 18 位身份证和号码会被粘成一条长数字，反而抽出假号码。
+  // 注意：整块长度必须正好 11（或 13 带 86），不在长数字里滑窗硬切，避免误报。
+  return pick(s.replace(/[\s\u00a0\-()\uff08\uff09]/g, '').match(/\d+/g) || []);
+}
+
+/* 打码展示：138****1234 */
+function scanMaskNum(n){
+  n = String(n || ''); return n.length === 11 ? n.slice(0,3) + '****' + n.slice(7) : n;
+}
+
+function scanSay(msg, warn){
+  const el = document.getElementById('scanMsg');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('warn', !!warn);
+  SCAN.said = msg || '';
+}
+
+/* 解码器懒加载：只有真的点扫码才去取 vendor/jsqr.min.js */
+function scanEnsureDecoder(){
+  if (window.jsQR) return Promise.resolve(true);
+  if (SCAN.loading) return SCAN.loading;
+  SCAN.loading = new Promise(resolve => {
+    const s = document.createElement('script');
+    s.src = './vendor/jsqr.min.js';
+    s.async = true;
+    s.onload = () => resolve(!!window.jsQR);
+    s.onerror = () => resolve(false);
+    document.head.appendChild(s);
+  });
+  return SCAN.loading;
+}
+
+function scanDetector(){
+  if (SCAN.det !== undefined) return SCAN.det;
+  SCAN.det = null;
+  try{
+    // 不传 formats = 用它自己支持的码制全集；传了但某个码制不支持会抛错，没必要冒这风险
+    if ('BarcodeDetector' in window) SCAN.det = new window.BarcodeDetector();
+  }catch(e){ SCAN.det = null; }
+  return SCAN.det;
+}
+
+/* 从一块 canvas 里解出文本：先原生，再 jsQR */
+async function scanDecodeCanvas(cv){
+  const det = scanDetector();
+  if (det){
+    try{
+      const r = await det.detect(cv);
+      if (r && r.length) return r.map(x => x.rawValue || '').filter(Boolean).join('\n');
+    }catch(e){ /* 原生失败就往下走 */ }
+  }
+  let ctx = SCAN.buf;
+  if (!ctx) ctx = SCAN.buf = document.createElement('canvas').getContext('2d', { willReadFrequently:true });
+  const c2 = ctx.canvas;
+  if (c2.width !== cv.width || c2.height !== cv.height){ c2.width = cv.width; c2.height = cv.height; }
+  ctx.drawImage(cv, 0, 0);
+  const img = ctx.getImageData(0, 0, c2.width, c2.height);
+  if (await scanEnsureDecoder()){
+    const r = window.jsQR(img.data, img.width, img.height, { inversionAttempts:'attemptBoth' });
+    if (r && r.data) return r.data;
+  }
+  return '';
+}
+
+/* 拿到一段文本：能抽出手机号就收工，抽不到就提示并继续扫 */
+function scanHit(text){
+  const num = scanMobileOf(text);
+  if (!num){
+    if (SCAN.said !== t('scan.noNumber')) scanSay(t('scan.noNumber'), true);
+    return false;
+  }
+  scanClose();
+  const q = document.getElementById('q');
+  if (q){
+    q.value = num;
+    q.dispatchEvent(new Event('input', { bubbles:true }));
+  }
+  flash(t('scan.found', { n: scanMaskNum(num) }));
+  try{ doSearch(num); }catch(e){}
+  return true;
+}
+
+/* 取景循环：约 6 帧/秒，画面缩到 480 内再解，省电也够快 */
+function scanTick(){
+  if (!SCAN.open) return;
+  const v = document.getElementById('scanVid');
+  try{
+    if (v && v.readyState >= 2 && v.videoWidth){
+      const cv = SCAN.cv || (SCAN.cv = document.createElement('canvas'));
+      const max = 480;
+      const k = Math.min(1, max / Math.max(v.videoWidth, v.videoHeight));
+      cv.width = Math.max(1, Math.round(v.videoWidth * k));
+      cv.height = Math.max(1, Math.round(v.videoHeight * k));
+      cv.getContext('2d', { willReadFrequently:true }).drawImage(v, 0, 0, cv.width, cv.height);
+      scanDecodeCanvas(cv).then(txt => { if (txt && SCAN.open) scanHit(txt); }).catch(() => {});
+    }
+  }catch(e){}
+  SCAN.timer = setTimeout(scanTick, 160);
+}
+
+async function scanOpen(){
+  const mask = document.getElementById('scanMask');
+  if (!mask || SCAN.open) return;
+  SCAN.open = true;
+  SCAN.said = '';
+  mask.hidden = false;
+  scanSay(t('scan.hint'), false);
+
+  if (!window.isSecureContext){
+    scanSay(t('scan.insecure'), true);
+    return;
+  }
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)){
+    scanSay(t('scan.noCam'), true);
+    return;
+  }
+  if (!scanDetector()) scanEnsureDecoder();   // 没有原生解码器就先把 jsQR 拉下来，和授弹窗并行
+  await scanCamera();
+}
+
+/* 开摄像头 + 起取景循环；切回前台时也走这里 */
+async function scanCamera(){
+  if (!SCAN.open || SCAN.stream) return;
+  try{
+    SCAN.stream = await navigator.mediaDevices.getUserMedia({
+      audio:false,
+      video:{ facingMode:{ ideal:'environment' }, width:{ ideal:1280 }, height:{ ideal:1280 } }
+    });
+    if (!SCAN.open){                                  // 等待授权时用户已经关掉了
+      SCAN.stream.getTracks().forEach(x => x.stop());
+      SCAN.stream = null;
+      return;
+    }
+    const v = document.getElementById('scanVid');
+    v.srcObject = SCAN.stream;
+    await v.play().catch(() => {});
+    scanSay(t('scan.hint'), false);
+    scanTick();
+  }catch(e){
+    scanSay(t('scan.noCam'), true);
+  }
+}
+
+function scanStop(){
+  if (SCAN.timer){ clearTimeout(SCAN.timer); SCAN.timer = 0; }
+  const v = document.getElementById('scanVid');
+  if (v){
+    try{ v.pause(); }catch(e){}
+    try{ v.srcObject = null; }catch(e){}
+  }
+  if (SCAN.stream){
+    try{ SCAN.stream.getTracks().forEach(x => x.stop()); }catch(e){}
+    SCAN.stream = null;
+  }
+}
+
+function scanClose(){
+  SCAN.open = false;
+  scanStop();
+  const mask = document.getElementById('scanMask');
+  if (mask) mask.hidden = true;
+}
+
+/* 拍照 / 相册兜底：解一张静态图 */
+async function scanFilePicked(file){
+  if (!file) return;
+  scanSay(t('scan.decoding'), false);
+  try{
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
+    const cv = document.createElement('canvas');
+    const max = 1000;
+    const k = Math.min(1, max / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    cv.width = Math.max(1, Math.round((img.naturalWidth || 1) * k));
+    cv.height = Math.max(1, Math.round((img.naturalHeight || 1) * k));
+    cv.getContext('2d', { willReadFrequently:true }).drawImage(img, 0, 0, cv.width, cv.height);
+    URL.revokeObjectURL(url);
+    const txt = await scanDecodeCanvas(cv);
+    if (!txt){
+      scanSay(t('scan.fail'), true);
+      return;
+    }
+    if (!scanHit(txt)) scanSay(t('scan.noNumber'), true);
+  }catch(e){
+    scanSay(t('scan.fail'), true);
+  }
+}
+
+function bindScan(){
+  const btn = document.getElementById('scanBtn');
+  const mask = document.getElementById('scanMask');
+  if (!btn || !mask) return;
+  btn.addEventListener('click', e => { e.preventDefault(); scanOpen(); });
+  const x = document.getElementById('scanX');
+  if (x) x.addEventListener('click', scanClose);
+  mask.addEventListener('click', e => { if (e.target === mask) scanClose(); });
+  const pick = document.getElementById('scanPick');
+  const file = document.getElementById('scanFile');
+  if (pick && file) pick.addEventListener('click', () => file.click());
+  if (file) file.addEventListener('change', () => {
+    const f = file.files && file.files[0];
+    file.value = '';
+    if (f) scanFilePicked(f);
+  });
+  // 切到后台就把摄像头关掉，别白耗电；切回来还开着就重开
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden){ if (SCAN.open) scanStop(); }
+    else if (SCAN.open && !SCAN.stream) scanCamera();
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !mask.hidden) scanClose(); });
 }
 
 (async () => {
