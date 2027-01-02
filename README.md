@@ -125,8 +125,17 @@ What you get on screen, in words:
 - **Long-press to call on a phone** — on a touch screen, **hold a phone node** and the dialler
   opens with that number (landlines too, `400`/`800` service numbers excluded); same gesture in
   2D and inside the 3D sphere, and the desktop mouse is untouched.
+- **Scan or OCR a number on a phone** — the search box grows a scan icon on narrow / touch
+  screens. It decodes QR codes and barcodes **and** OCRs an 11-digit mobile printed on a card,
+  receipt or screen, fills the box and searches at once; `Camera / Album` works when there is no
+  live camera, and the icon is hidden on desktop.
+- **Incoming-call cards (loopback + one account)** — when the UI is opened over `127.0.0.1` and
+  signed in as the designated account, recent incoming callers appear as name / age / address
+  cards directly under the search box, newest first; numbers live only in memory and cards can
+  be dismissed by hand (see the dedicated section below).
 - **Operational tooling** — `stats`, `size-scan` (real bytes per table), `compact`
-  (reclaim B-tree holes), `bench-kv` (raw engine throughput).
+  (reclaim B-tree holes), `bench-kv` (raw engine throughput), and `tools --date` to rewrite the
+  modification / creation timestamps of multiple files at once (preview with `--dry-run`).
 
 ## Architecture
 
