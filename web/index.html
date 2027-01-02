@@ -7,12 +7,12 @@
 <meta name="theme-color" content="#0b0f14" />
 <title>HBDSSE · 人员关系图谱</title>
 <!-- 样式与语言包拆成独立静态文件，带 v= 版本号便于浏览器长期缓存；改动它们后请同步递增 v -->
-  <link rel="stylesheet" href="./app.css?v=20270101c" />
+  <link rel="stylesheet" href="./app.css?v=20270102a" />
   <!-- 静态脚本全部外链并 defer：并行下载、浏览器/CDN 可长期缓存；改文件后同步递增 v -->
-  <script src="./i18n/zh.js?v=20270101c" charset="utf-8" defer></script>
-  <script src="./i18n/en.js?v=20270101c" charset="utf-8" defer></script>
+  <script src="./i18n/zh.js?v=20270102a" charset="utf-8" defer></script>
+  <script src="./i18n/en.js?v=20270102a" charset="utf-8" defer></script>
   <script src="./region.js?v=1" charset="utf-8" defer></script>
-  <script src="./app.js?v=20270101c" charset="utf-8" defer></script>
+  <script src="./app.js?v=20270102a" charset="utf-8" defer></script>
   <script src="./footer.js?v=20261227a" charset="utf-8" defer></script>
 </head>
 <body>
@@ -201,10 +201,14 @@
   </div>
 </div>
 
-<!-- 扫码取号：摄像头实时识别二维码/条形码，拿到 11 位手机号就填进搜索框 -->
+<!-- 扫码 / 识字取号：二维码条形码，或纸面屏幕上的印刷号码；拿到 11 位手机号就填进搜索框 -->
 <div id="scanMask" class="mask" hidden>
   <div class="scan-card">
     <div class="scan-hd"><b id="scanTitle">扫码识别手机号</b><button id="scanX" type="button" title="关闭">×</button></div>
+    <div class="scan-modes" role="tablist">
+      <button type="button" data-mode="code" class="on">扫码</button>
+      <button type="button" data-mode="text">识字</button>
+    </div>
     <div class="scan-vw">
       <video id="scanVid" playsinline muted autoplay></video>
       <div class="scan-frame"></div>
@@ -213,7 +217,8 @@
       <span id="scanMsg">把二维码 / 条形码放进取景框</span>
       <button id="scanPick" type="button">拍照 / 相册</button>
     </div>
-    <input id="scanFile" type="file" accept="image/*" capture="environment" hidden />
+    <!-- 不加 capture：让系统选择器同时提供拍照与相册（含截图）；加了 capture 会被部分浏览器直接拉相机 -->
+    <input id="scanFile" type="file" accept="image/*" hidden />
   </div>
 </div>
 

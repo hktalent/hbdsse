@@ -416,6 +416,15 @@
   .scan-hd{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--line)}
   .scan-hd b{color:#cfe3ff;font-size:14px}
   .scan-hd button{padding:2px 10px}
+  /* 扫码 / 识字 模式切换 */
+  .scan-modes{display:flex;gap:6px;padding:8px 14px 0}
+  .scan-modes button{flex:1 1 0;padding:7px 0;border-radius:8px;font-size:13px;
+    color:#9fb3c8;background:#111a26;border:1px solid var(--line);cursor:pointer}
+  .scan-modes button.on{color:#eaf3ff;background:#1b2b3d;border-color:#2f6fbf}
+  /* 识字模式取景框换成绿色，和扫码的蓝色区分 */
+  #scanMask[data-mode="text"] .scan-frame{border-color:#3fbf8fcc}
+  #scanMask[data-mode="text"] .scan-frame::after{
+    background:linear-gradient(90deg,transparent,#5fe0b0,transparent)}
   .scan-vw{position:relative;width:100%;aspect-ratio:1/1;background:#000;overflow:hidden}
   .scan-vw video{width:100%;height:100%;object-fit:cover;display:block}
   /* 取景框 + 扫描线：只是提示"把码放这里"，真正识别全画面都认 */

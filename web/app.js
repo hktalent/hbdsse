@@ -69,10 +69,13 @@ function applyI18n(){
   S('#scanTitle', t('scan.title'));
   S('#scanPick', t('scan.pick'));
   const sx = document.getElementById('scanX'); if (sx) sx.title = t('scan.close');
+  document.querySelectorAll('.scan-modes button').forEach(b => {
+    b.textContent = b.dataset.mode === 'text' ? t('scan.modeText') : t('scan.modeCode');
+  });
   // 提示语只在"没在扫"/"还是初始提示"时跟着语言变，别覆盖正在显示的识别结果
   const sm = document.getElementById('scanMsg');
   if (sm && (!sm.textContent || sm.textContent === (SCAN.said || '') )){
-    if (!SCAN.open || !SCAN.said) sm.textContent = t('scan.hint');
+    if (!SCAN.open || !SCAN.said) sm.textContent = SCAN.mode === 'text' ? t('scan.textHint') : t('scan.hint');
   }
   const cct = document.getElementById('ccTgl'); if (cct) cct.title = t('calls.tglTitle');
   const ccn = document.getElementById('ccNote'); if (ccn) ccn.textContent = t('calls.note');
@@ -4740,19 +4743,27 @@ async function startApp(){
   });
 }
 
-/* ===== 扫码取号：摄像头识别二维码 / 条形码 → 取出 11 位手机号填进搜索框 =====
-   设计取舍：
-   - 只有移动端才露按钮（CSS 判断），桌面端保持原样；
-   - 解码器（jsQR）按需加载，首屏不背这 130 KB；
-   - 有原生 BarcodeDetector 就用（快、支持多种码制），没有才回退 jsQR（只认 QR）；
-   - 摄像头拿不到（非 https / 无权限 / 浏览器不给）时，用「拍照 / 相册」兜底。
-   隐私：识别到的号码只在内存里用一下（填框 + 查询），不写 localStorage、不打日志。 */
-const SCAN = { open:false, stream:null, timer:0, det:undefined, cv:null, buf:null, loading:null, said:'' };
+/* ===== 扫码 / 识字取号 =====
+   两条识别通道，最终都归一到 11 位手机号：
+   1) 二维码 / 条形码：原生 BarcodeDetector 优先，jsQR 兜底（仅 QR）；
+   2) 纸面 / 屏幕上的印刷数字：Tesseract.js（本地 vendor，首次切到「识字」或
+      拍照识别不到码时才加载，不进首屏）。
+   摄像头拿不到时，两条路都还能用「拍照 / 相册」对静态图识别。
+   隐私：号码只在内存里用于填框与查询，不写 localStorage、不打日志。 */
+const SCAN = {
+  open:false, mode:'code', stream:null, timer:0,
+  det:undefined, cv:null, buf:null,
+  jsqrLoading:null, ocrLoading:null, ocrWorker:null, ocrBusy:false,
+  said:''
+};
 
 /* 全角数字 → 半角；再从任意文本里挑出第一个手机号（支持 tel:+86 前缀、带分隔符） */
 function scanMobileOf(text){
   if (!text) return '';
-  const s = String(text).replace(/[\uFF10-\uFF19]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
+  const s = String(text).replace(/[＀-￯]/g, ch => {
+    const code = ch.charCodeAt(0);
+    return code >= 0xFF10 && code <= 0xFF19 ? String.fromCharCode(code - 0xFEE0) : ch;
+  });
   const ok = d => /^1[3-9]\d{9}$/.test(d) ? d : '';
   const pick = arr => {
     for (const tk of arr){
@@ -4767,7 +4778,25 @@ function scanMobileOf(text){
   // 第二遍：号码被空格、短横、括号拆开（138 0000 1234）。只合并这些"软分隔"，
   // 保留 / ; : , 当硬边界——否则 18 位身份证和号码会被粘成一条长数字，反而抽出假号码。
   // 注意：整块长度必须正好 11（或 13 带 86），不在长数字里滑窗硬切，避免误报。
-  return pick(s.replace(/[\s\u00a0\-()\uff08\uff09]/g, '').match(/\d+/g) || []);
+  return pick(s.replace(/[\s \-()（）]/g, '').match(/\d+/g) || []);
+}
+
+/* OCR 文本专用：普通抽取失败后，把常见的形近误识归一（O/Q→0、I/l/|/!→1、
+   S→5、B→8、Z→2、g→9），并去掉数字之间的 . _ 分隔（138.0000.1234）。
+   仍然要求整块恰好 11 位，避免把大段英文/编号误判成手机号。 */
+function scanMobileOfOcr(raw){
+  if (!raw) return '';
+  const direct = scanMobileOf(raw);
+  if (direct) return direct;
+  const fixed = String(raw)
+    .replace(/[OoQq]/g, '0')
+    .replace(/[Il|!]/g, '1')
+    .replace(/[Ss]/g, '5')
+    .replace(/[B]/g, '8')
+    .replace(/[Zz]/g, '2')
+    .replace(/[gG]/g, '9')
+    .replace(/(\d)[._](?=\d)/g, '$1');
+  return scanMobileOf(fixed);
 }
 
 /* 打码展示：138****1234 */
@@ -4783,19 +4812,23 @@ function scanSay(msg, warn){
   SCAN.said = msg || '';
 }
 
-/* 解码器懒加载：只有真的点扫码才去取 vendor/jsqr.min.js */
-function scanEnsureDecoder(){
-  if (window.jsQR) return Promise.resolve(true);
-  if (SCAN.loading) return SCAN.loading;
-  SCAN.loading = new Promise(resolve => {
+function scanLoadScript(src){
+  return new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = './vendor/jsqr.min.js';
-    s.async = true;
-    s.onload = () => resolve(!!window.jsQR);
-    s.onerror = () => resolve(false);
+    s.src = src; s.async = true;
+    s.onload = () => resolve(true);
+    s.onerror = () => reject(new Error('load script failed: ' + src));
     document.head.appendChild(s);
   });
-  return SCAN.loading;
+}
+
+/* 二维码解码器懒加载：只有真的点扫码才去取 vendor/jsqr.min.js */
+function scanEnsureDecoder(){
+  if (window.jsQR) return Promise.resolve(true);
+  if (SCAN.jsqrLoading) return SCAN.jsqrLoading;
+  SCAN.jsqrLoading = scanLoadScript('./vendor/jsqr.min.js')
+    .then(() => !!window.jsQR).catch(() => false);
+  return SCAN.jsqrLoading;
 }
 
 function scanDetector(){
@@ -4808,7 +4841,7 @@ function scanDetector(){
   return SCAN.det;
 }
 
-/* 从一块 canvas 里解出文本：先原生，再 jsQR */
+/* 从一块 canvas 里解出条码文本：先原生，再 jsQR */
 async function scanDecodeCanvas(cv){
   const det = scanDetector();
   if (det){
@@ -4830,13 +4863,61 @@ async function scanDecodeCanvas(cv){
   return '';
 }
 
-/* 拿到一段文本：能抽出手机号就收工，抽不到就提示并继续扫 */
-function scanHit(text){
-  const num = scanMobileOf(text);
-  if (!num){
-    if (SCAN.said !== t('scan.noNumber')) scanSay(t('scan.noNumber'), true);
-    return false;
+/* OCR 引擎懒加载：Tesseract worker + WASM 内核 + 英文数字模型，全部同源 vendor。
+   只识别数字，用稀疏文本排版（PSM 11），模型用 best_int 量化版（约 2.8 MB）。 */
+async function scanOcrWorker(){
+  if (SCAN.ocrWorker) return SCAN.ocrWorker;
+  if (SCAN.ocrLoading) return SCAN.ocrLoading;
+  SCAN.ocrLoading = (async () => {
+    const base = new URL('vendor/', document.baseURI).href;
+    if (!window.Tesseract){
+      await scanLoadScript(base + 'tesseract/tesseract.min.js');
+    }
+    if (!window.Tesseract) throw new Error('tesseract unavailable');
+    const worker = await window.Tesseract.createWorker('eng', 1, {
+      workerPath: base + 'tesseract/worker.min.js',
+      corePath: base + 'tesseract/',          // worker 按 SIMD/LSTM 自动挑里面的 .wasm.js
+      langPath: base + 'tessdata',
+      gzip: true
+    });
+    try{
+      const PSM = window.Tesseract.PSM || {};
+      await worker.setParameters({
+        tessedit_pageseg_mode: PSM.SPARSE_TEXT || '11',
+        preserve_interword_spaces: '1',
+        user_defined_dpi: '300'
+      });
+    }catch(e){ /* 参数设置失败不影响默认识别 */ }
+    SCAN.ocrWorker = worker;
+    return worker;
+  })();
+  try{
+    return await SCAN.ocrLoading;
+  }catch(e){
+    SCAN.ocrLoading = null;
+    throw e;
   }
+}
+
+async function scanOcrCanvas(cv){
+  const worker = await scanOcrWorker();
+  const { data } = await worker.recognize(cv);
+  return (data && data.text) || '';
+}
+
+/* 关闭浮层时释放 WASM worker（移动端可占上百 MB）；模型文件已被强缓存，下次秒载 */
+async function scanOcrTerminate(){
+  const w = SCAN.ocrWorker;
+  SCAN.ocrWorker = null;
+  SCAN.ocrLoading = null;
+  SCAN.ocrBusy = false;
+  if (w){ try{ await w.terminate(); }catch(e){} }
+}
+
+/* 拿到一段文本：能抽出手机号就收工（填框 + 查询），抽不到返回 false 由调用方提示 */
+function scanHit(text, fromOcr){
+  const num = fromOcr ? scanMobileOfOcr(text) : scanMobileOf(text);
+  if (!num) return false;
   scanClose();
   const q = document.getElementById('q');
   if (q){
@@ -4848,22 +4929,82 @@ function scanHit(text){
   return true;
 }
 
-/* 取景循环：约 6 帧/秒，画面缩到 480 内再解，省电也够快 */
-function scanTick(){
-  if (!SCAN.open) return;
+/* 从视频当前帧画一块指定长边的 canvas；没画面返回 null */
+function scanVideoFrame(max, highRes){
   const v = document.getElementById('scanVid');
+  if (!v || v.readyState < 2 || !v.videoWidth) return null;
+  const cv = highRes ? (SCAN.ocrCv || (SCAN.ocrCv = document.createElement('canvas')))
+                     : (SCAN.cv || (SCAN.cv = document.createElement('canvas')));
+  const k = Math.min(1, max / Math.max(v.videoWidth, v.videoHeight));
+  cv.width = Math.max(1, Math.round(v.videoWidth * k));
+  cv.height = Math.max(1, Math.round(v.videoHeight * k));
+  cv.getContext('2d', { willReadFrequently:true }).drawImage(v, 0, 0, cv.width, cv.height);
+  return cv;
+}
+
+/* 扫码取景循环：约 6 帧/秒，480px 内解码 */
+function scanCodeTick(){
+  if (!SCAN.open || SCAN.mode !== 'code') return;
   try{
-    if (v && v.readyState >= 2 && v.videoWidth){
-      const cv = SCAN.cv || (SCAN.cv = document.createElement('canvas'));
-      const max = 480;
-      const k = Math.min(1, max / Math.max(v.videoWidth, v.videoHeight));
-      cv.width = Math.max(1, Math.round(v.videoWidth * k));
-      cv.height = Math.max(1, Math.round(v.videoHeight * k));
-      cv.getContext('2d', { willReadFrequently:true }).drawImage(v, 0, 0, cv.width, cv.height);
-      scanDecodeCanvas(cv).then(txt => { if (txt && SCAN.open) scanHit(txt); }).catch(() => {});
+    const cv = scanVideoFrame(480, false);
+    if (cv){
+      scanDecodeCanvas(cv)
+        .then(txt => {
+          if (txt && SCAN.open && SCAN.mode === 'code' && !scanHit(txt, false)){
+            if (SCAN.said !== t('scan.noNumber')) scanSay(t('scan.noNumber'), true);
+          }
+        })
+        .catch(() => {});
     }
   }catch(e){}
-  SCAN.timer = setTimeout(scanTick, 160);
+  if (SCAN.open && SCAN.mode === 'code') SCAN.timer = setTimeout(scanCodeTick, 160);
+}
+
+/* 识字循环：OCR 较慢，串行执行、帧间隔放大，避免占满 CPU */
+async function scanTextTick(){
+  if (!SCAN.open || SCAN.mode !== 'text') return;
+  if (!SCAN.ocrBusy){
+    const cv = scanVideoFrame(1280, true);
+    if (cv){
+      SCAN.ocrBusy = true;
+      scanSay(SCAN.ocrWorker ? t('scan.ocrBusy') : t('scan.ocrLoading'), false);
+      try{
+        const text = await scanOcrCanvas(cv);
+        if (SCAN.open && SCAN.mode === 'text'){
+          if (!scanHit(text, true)) scanSay(t('scan.textNoNumber'), true);
+        }
+      }catch(e){
+        if (SCAN.open && SCAN.mode === 'text') scanSay(t('scan.ocrFail'), true);
+      }finally{
+        SCAN.ocrBusy = false;
+      }
+    }
+  }
+  if (SCAN.open && SCAN.mode === 'text') SCAN.timer = setTimeout(scanTextTick, 900);
+}
+
+function scanKickLoop(){
+  if (SCAN.timer){ clearTimeout(SCAN.timer); SCAN.timer = 0; }
+  if (!SCAN.open) return;
+  if (SCAN.mode === 'text') scanTextTick(); else scanCodeTick();
+}
+
+function scanSetMode(mode){
+  if (mode !== 'code' && mode !== 'text') return;
+  SCAN.mode = mode;
+  const mask = document.getElementById('scanMask');
+  if (mask) mask.dataset.mode = mode;
+  document.querySelectorAll('.scan-modes button').forEach(b => {
+    b.classList.toggle('on', b.dataset.mode === mode);
+  });
+  if (mode === 'text'){
+    scanSay(t('scan.textHint'), false);
+    scanOcrWorker().catch(() => {});   // 预热；失败会在识别时给出提示
+  }else{
+    scanSay(t('scan.hint'), false);
+    scanEnsureDecoder();
+  }
+  scanKickLoop();
 }
 
 async function scanOpen(){
@@ -4872,7 +5013,7 @@ async function scanOpen(){
   SCAN.open = true;
   SCAN.said = '';
   mask.hidden = false;
-  scanSay(t('scan.hint'), false);
+  scanSetMode(SCAN.mode || 'code');
 
   if (!window.isSecureContext){
     scanSay(t('scan.insecure'), true);
@@ -4882,11 +5023,10 @@ async function scanOpen(){
     scanSay(t('scan.noCam'), true);
     return;
   }
-  if (!scanDetector()) scanEnsureDecoder();   // 没有原生解码器就先把 jsQR 拉下来，和授弹窗并行
   await scanCamera();
 }
 
-/* 开摄像头 + 起取景循环；切回前台时也走这里 */
+/* 开摄像头；切回前台时也走这里 */
 async function scanCamera(){
   if (!SCAN.open || SCAN.stream) return;
   try{
@@ -4902,10 +5042,11 @@ async function scanCamera(){
     const v = document.getElementById('scanVid');
     v.srcObject = SCAN.stream;
     await v.play().catch(() => {});
-    scanSay(t('scan.hint'), false);
-    scanTick();
+    scanKickLoop();
   }catch(e){
-    scanSay(t('scan.noCam'), true);
+    // 没有摄像头不影响「拍照 / 相册」与 OCR，停在当前模式的提示上即可
+    if (SCAN.mode === 'text') scanSay(t('scan.noCam'), true);
+    else scanSay(t('scan.noCam'), true);
   }
 }
 
@@ -4925,31 +5066,61 @@ function scanStop(){
 function scanClose(){
   SCAN.open = false;
   scanStop();
+  scanOcrTerminate();
   const mask = document.getElementById('scanMask');
   if (mask) mask.hidden = true;
 }
 
-/* 拍照 / 相册兜底：解一张静态图 */
+/* 拍照 / 相册：先解条码，没有手机号再走 OCR（一张图两条路都试） */
 async function scanFilePicked(file){
   if (!file) return;
   scanSay(t('scan.decoding'), false);
+  let cv = null;
   try{
     const url = URL.createObjectURL(file);
     const img = new Image();
     await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
-    const cv = document.createElement('canvas');
-    const max = 1000;
+    cv = document.createElement('canvas');
+    const max = 1600;   // OCR 需要更多像素，上限比实时帧高
     const k = Math.min(1, max / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
     cv.width = Math.max(1, Math.round((img.naturalWidth || 1) * k));
     cv.height = Math.max(1, Math.round((img.naturalHeight || 1) * k));
     cv.getContext('2d', { willReadFrequently:true }).drawImage(img, 0, 0, cv.width, cv.height);
     URL.revokeObjectURL(url);
-    const txt = await scanDecodeCanvas(cv);
-    if (!txt){
+  }catch(e){
+    scanSay(t('scan.fail'), true);
+    return;
+  }
+  try{
+    // 按当前模式决定先跑哪条通道；只有首选通道"什么都没读出来"时才跨通道兜底，
+    // 避免扫到不含手机号的二维码时还白白下载/运行 7MB 的 OCR 引擎。
+    const textFirst = SCAN.mode === 'text';
+    let codeText = '', ocrText = '', ocrError = false;
+
+    const decodeCode = async () => {
+      try{ codeText = await scanDecodeCanvas(cv); }catch(e){ codeText = ''; }
+      return scanHit(codeText, false);
+    };
+    const decodeOcr = async () => {
+      scanSay(SCAN.ocrWorker ? t('scan.ocrBusy') : t('scan.ocrLoading'), false);
+      try{ ocrText = await scanOcrCanvas(cv); }
+      catch(e){ ocrError = true; return false; }
+      return scanHit(ocrText, true);
+    };
+
+    if (textFirst){
+      if (await decodeOcr()) return;
+      if (ocrError){ scanSay(t('scan.ocrFail'), true); return; }
+      if ((ocrText || '').trim()){ scanSay(t('scan.textNoNumber'), true); return; }
+      if (await decodeCode()) return;
       scanSay(t('scan.fail'), true);
-      return;
+    }else{
+      if (await decodeCode()) return;
+      if ((codeText || '').trim()){ scanSay(t('scan.noNumber'), true); return; }
+      if (await decodeOcr()) return;
+      if (ocrError){ scanSay(t('scan.ocrFail'), true); return; }
+      scanSay((ocrText || '').trim() ? t('scan.textNoNumber') : t('scan.fail'), true);
     }
-    if (!scanHit(txt)) scanSay(t('scan.noNumber'), true);
   }catch(e){
     scanSay(t('scan.fail'), true);
   }
@@ -4963,6 +5134,9 @@ function bindScan(){
   const x = document.getElementById('scanX');
   if (x) x.addEventListener('click', scanClose);
   mask.addEventListener('click', e => { if (e.target === mask) scanClose(); });
+  document.querySelectorAll('.scan-modes button').forEach(b => {
+    b.addEventListener('click', () => scanSetMode(b.dataset.mode));
+  });
   const pick = document.getElementById('scanPick');
   const file = document.getElementById('scanFile');
   if (pick && file) pick.addEventListener('click', () => file.click());
